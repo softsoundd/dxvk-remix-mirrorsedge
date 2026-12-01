@@ -34,10 +34,7 @@
 
 namespace dxvk {
   DxvkDLSS::DxvkDLSS(DxvkDevice* device) : CommonDeviceObject(device) {
-    // Trigger DLSS context creation
-    if (!m_dlssContext) {
-      m_dlssContext = device->getCommon()->metaNGXContext().createDLSSContext();
-    };
+    // Feature contexts are created on first use, after asynchronous NGX initialization.
   }
 
   DxvkDLSS::~DxvkDLSS() { }
@@ -67,6 +64,10 @@ namespace dxvk {
 
   bool DxvkDLSS::supportsDLSS() const {
     return m_device->getCommon()->metaNGXContext().supportsDLSS();
+  }
+
+  bool DxvkDLSS::isSupportChecked() const {
+    return m_device->getCommon()->metaNGXContext().isInitializationComplete();
   }
 
   bool DxvkDLSS::isEnabled() const {
@@ -128,10 +129,19 @@ namespace dxvk {
     if (!m_dlssContext) {
       m_dlssContext = m_device->getCommon()->metaNGXContext().createDLSSContext();
     }
-    const auto optimalSettings = m_dlssContext->queryOptimalSettings(displaySize, perfQuality);
 
-    mInputSize[0] = outRenderSize[0] = optimalSettings.optimalRenderSize[0];
-    mInputSize[1] = outRenderSize[1] = optimalSettings.optimalRenderSize[1];
+    NGXDLSSContext::OptimalSettings optimalSettings;
+    if (m_dlssContext && m_dlssContext->queryOptimalSettings(displaySize, perfQuality, optimalSettings)) {
+      mInputSize[0] = optimalSettings.optimalRenderSize[0];
+      mInputSize[1] = optimalSettings.optimalRenderSize[1];
+    } else {
+      // The display size is always a valid DLSS input size.
+      mInputSize[0] = displaySize[0];
+      mInputSize[1] = displaySize[1];
+    }
+
+    outRenderSize[0] = mInputSize[0];
+    outRenderSize[1] = mInputSize[1];
 
     mDLSSOutputSize[0] = displaySize[0];
     mDLSSOutputSize[1] = displaySize[1];

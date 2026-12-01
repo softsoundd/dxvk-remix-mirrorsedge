@@ -1207,8 +1207,15 @@ namespace dxvk {
     }
 
     switch (RtxOptions::upscalerType()) {
-    case UpscalerType::DLSS:
-      return device != nullptr && device->getCommon()->metaNGXContext().supportsDLSS();
+    case UpscalerType::DLSS: {
+      if (device == nullptr) {
+        return false;
+      }
+
+      // Jitter stays on while NGX is still initializing, so the first DLSS frame is not treated as unsupported.
+      NGXContext& ngxContext = device->getCommon()->metaNGXContext();
+      return !ngxContext.isInitializationComplete() || ngxContext.supportsDLSS();
+    }
     case UpscalerType::TAAU:
     case UpscalerType::XeSS:
       return true;
@@ -1864,6 +1871,12 @@ namespace dxvk {
     if (!feature.context) {
       feature.context = ngxContext.createDLSSContext();
       feature.needsInitialize = true;
+    }
+
+    if (!feature.context) {
+      m_statusReason = "DLSS context creation failed";
+      ONCE(Logger::err("[RTX NGX Passthrough] DLSS context creation failed; presenting the game's unmodified output."));
+      return false;
     }
 
     const DxvkDLSS::DLSSPreset selectedPreset = DxvkDLSS::preset();

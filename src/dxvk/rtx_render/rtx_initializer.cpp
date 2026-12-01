@@ -86,7 +86,7 @@ namespace dxvk {
     // Kick off shader prewarming
     startPrewarmShaders();
 
-    pCommon->metaDLSS(); // Lazy allocator triggers init in ctor
+    pCommon->metaDLSS();
     pCommon->metaDLFG();
 
     if (!asyncShaderFinalizing()) {

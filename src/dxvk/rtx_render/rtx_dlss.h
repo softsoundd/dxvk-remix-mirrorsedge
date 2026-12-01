@@ -76,6 +76,7 @@ namespace dxvk {
     }
 
     bool supportsDLSS() const;
+    bool isSupportChecked() const;
 
     void setSetting(const uint32_t displaySize[2], const DLSSProfile profile, uint32_t outRenderSize[2]);
 

@@ -30,8 +30,11 @@
 #include <nvsdk_ngx_defs_dlssnr.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
+#include <future>
 #include <memory>
+#include <string>
 #include "../util/rc/util_rc_ptr.h"
 #include "../util/util_export_macros.h"
 #include "rtx_semaphore.h"
@@ -89,21 +92,26 @@ namespace dxvk {
     NGXContext& operator=(NGXContext&&) noexcept = delete;
 
     void shutdown();
+    void waitForInitialization() const;
 
-    bool supportsDLSS() {
-      return m_supportsDLSS;
+    bool isInitializationComplete() const {
+      return m_initializationComplete.load(std::memory_order_acquire);
     }
 
-    bool supportsDLFG() {
-      return m_supportsDLFG;
+    bool supportsDLSS() const {
+      return isInitializationComplete() && m_initialized && m_supportsDLSS;
     }
 
-    uint32_t dlfgMaxInterpolatedFrames() {
-      return m_dlfgMaxInterpolatedFrames;
+    bool supportsDLFG() const {
+      return isInitializationComplete() && m_initialized && m_supportsDLFG;
+    }
+
+    uint32_t dlfgMaxInterpolatedFrames() const {
+      return isInitializationComplete() && m_initialized ? m_dlfgMaxInterpolatedFrames : 0;
     }
 
     bool supportsDlssNeuralRendering() const {
-      return m_supportsDlssNeuralRendering;
+      return isInitializationComplete() && m_initialized && m_supportsDlssNeuralRendering;
     }
 
     // The local nvngx_dlssnr.dll has no valid signature.
@@ -113,10 +121,14 @@ namespace dxvk {
     }
 
     bool isDlssNeuralRenderingSupportChecked() const {
-      return m_dlssNeuralRenderingSupportChecked;
+      return isInitializationComplete();
     }
 
-    const std::string& getDLFGNotSupportedReason() {
+    const std::string& getDLFGNotSupportedReason() const {
+      static const std::string kInitializingReason = "DLSS is initializing.";
+      if (!isInitializationComplete()) {
+        return kInitializingReason;
+      }
       return m_dlfgNotSupportedReason;
     }
     
@@ -134,7 +146,6 @@ namespace dxvk {
     bool m_supportsDLFG = false;
     uint32_t m_dlfgMaxInterpolatedFrames = 0;
     bool m_supportsDlssNeuralRendering = false;
-    bool m_dlssNeuralRenderingSupportChecked = false;
     bool m_dlssNeuralRenderingDirectLoad = false;
 
     bool checkDLSSSupport(NVSDK_NGX_Parameter* params);
@@ -142,6 +153,9 @@ namespace dxvk {
     void checkDLFGSupport(NVSDK_NGX_Parameter* params);
 
     std::string m_dlfgNotSupportedReason;
+    // Publish the capability fields together after the worker finishes writing them.
+    std::atomic<bool> m_initializationComplete = false;
+    std::future<void> m_initializationTask;
   };
 
   class NGXFeatureContext {
@@ -154,6 +168,8 @@ namespace dxvk {
     virtual ~NGXFeatureContext();
     virtual void releaseNGXFeature() = 0;
 
+    bool hasParameters() const { return m_parameters != nullptr; }
+
   protected:
     explicit NGXFeatureContext(DxvkDevice* device);
 
@@ -165,9 +181,9 @@ namespace dxvk {
   class NGXDLSSContext final : public NGXFeatureContext {
   public:
     struct OptimalSettings {
-      uint32_t optimalRenderSize[2];
-      uint32_t minRenderSize[2];
-      uint32_t maxRenderSize[2];
+      uint32_t optimalRenderSize[2] = {};
+      uint32_t minRenderSize[2] = {};
+      uint32_t maxRenderSize[2] = {};
     };
 
     struct NGXBuffers {
@@ -189,7 +205,8 @@ namespace dxvk {
     };
 
     // Query optimal DLSS settings for a given resolution and performance/quality profile.
-    OptimalSettings queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const;
+    // Returns false and leaves outSettings unchanged when the query fails.
+    bool queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, OptimalSettings& outSettings) const;
 
     // initialize DLSS context, throws exception on failure
     // renderPreset selects the DLSS model (e.g. transformer presets); Default leaves the

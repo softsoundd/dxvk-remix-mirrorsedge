@@ -256,10 +256,11 @@ namespace dxvk {
     DlssNeuralRendering& dlssNeuralRendering = common->metaDlssNeuralRendering();
     const RtxReflex& reflex = m_device->getCommon()->metaReflex();
 
-    const bool dlssSupported = dlss.supportsDLSS();
-    const bool dlfgSupported = dlfg.supportsDLFG();
+    const bool ngxInitializing = !common->metaNGXContext().isInitializationComplete();
+    const bool dlssSupported = ngxInitializing || dlss.supportsDLSS();
+    const bool dlfgSupported = ngxInitializing || dlfg.supportsDLFG();
     const bool fsrFrameGenSupported = common->metaFSRFrameGen().isSupported();
-    const bool dlssNeuralRenderingSupported = dlssNeuralRendering.supportsDlssNeuralRendering();
+    const bool dlssNeuralRenderingSupported = ngxInitializing || dlssNeuralRendering.supportsDlssNeuralRendering();
     const bool reflexInitialized = reflex.reflexInitialized();
 
     // Describe the tab

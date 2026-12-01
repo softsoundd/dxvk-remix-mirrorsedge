@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 
 #define WIN32_NO_STATUS
@@ -57,6 +58,7 @@
 #include "rtx_semaphore.h"
 
 #include <dxvk_device.h>
+#include "../util/util_env.h"
 
 #define NGX_CALL(...) ngxCall([&] { return (__VA_ARGS__); })
 
@@ -201,7 +203,6 @@ namespace dxvk
 
     m_supportsDLSS = false;
     m_supportsDlssNeuralRendering = false;
-    m_dlssNeuralRenderingSupportChecked = false;
     m_dlssNeuralRenderingDirectLoad = false;
 
     const std::string exePath = env::getExePath();
@@ -279,7 +280,6 @@ namespace dxvk
     }
 
     m_supportsDlssNeuralRendering = checkDlssNeuralRenderingSupport(tempParams);
-    m_dlssNeuralRenderingSupportChecked = true;
     
 #if defined(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver)        \
     && defined (NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor) \
@@ -330,11 +330,44 @@ namespace dxvk
     return true;
   }
 
+  // Returns no context when NGX did not provide capability parameters.
+  template <typename T>
+  std::unique_ptr<T> createFeatureContext(DxvkDevice* device) {
+    std::unique_ptr<T> context = std::make_unique<T>(device);
+    if (!context->hasParameters()) {
+      return nullptr;
+    }
+    return context;
+  }
+
   NGXContext::NGXContext(DxvkDevice* device)
     : m_device(device) {
+    // NGX loads and initializes every available feature library. Keep this work off
+    // device creation so the game can present its loading screen while it completes.
+    m_initializationTask = std::async(std::launch::async, [this] {
+      env::setThreadName("rtx-initialize-ngx");
+      try {
+        initialize();
+      } catch (const std::exception& error) {
+        Logger::err(str::format("NGX initialization failed: ", error.what()));
+        s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
+      } catch (...) {
+        Logger::err("NGX initialization failed with an unknown exception.");
+        s_dlssNeuralRenderingStatus.store(0, std::memory_order_release);
+      }
+      m_initializationComplete.store(true, std::memory_order_release);
+    });
+  }
+
+  void NGXContext::waitForInitialization() const {
+    if (m_initializationTask.valid()) {
+      m_initializationTask.wait();
+    }
   }
 
   void NGXContext::shutdown() {
+    // The worker uses the Vulkan device; join it before either NGX or the device is destroyed.
+    waitForInitialization();
     s_dlssNeuralRenderingStatus.store(-1, std::memory_order_release);
     if (m_initialized) {
       NGX_CALL(NVSDK_NGX_VULKAN_Shutdown1(m_device->handle()));
@@ -343,10 +376,9 @@ namespace dxvk
   }
 
   std::unique_ptr<NGXDLSSContext> NGXContext::createDLSSContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsDLSS()) {
@@ -354,14 +386,13 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXDLSSContext>(m_device);
+    return createFeatureContext<NGXDLSSContext>(m_device);
   }
 
   std::unique_ptr<NGXDLFGContext> NGXContext::createDLFGContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsDLFG()) {
@@ -369,14 +400,13 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXDLFGContext>(m_device);
+    return createFeatureContext<NGXDLFGContext>(m_device);
   }
 
   std::unique_ptr<NGXNeuralRenderingContext> NGXContext::createDlssNeuralRenderingContext() {
+    waitForInitialization();
     if (!m_initialized) {
-      if (!initialize()) {
-        return nullptr;
-      }
+      return nullptr;
     }
 
     if (!supportsDlssNeuralRendering()) {
@@ -384,7 +414,7 @@ namespace dxvk
       return nullptr;
     }
 
-    return std::make_unique<NGXNeuralRenderingContext>(m_device);
+    return createFeatureContext<NGXNeuralRenderingContext>(m_device);
   }
 
   bool NGXContext::checkDLSSSupport(NVSDK_NGX_Parameter* params) {
@@ -680,7 +710,7 @@ namespace dxvk
     }
   }
 
-  NGXDLSSContext::OptimalSettings NGXDLSSContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality) const
+  bool NGXDLSSContext::queryOptimalSettings(const uint32_t displaySize[2], NVSDK_NGX_PerfQuality_Value perfQuality, OptimalSettings& outSettings) const
   {
     ScopedCpuProfileZone();
     OptimalSettings settings;
@@ -696,10 +726,11 @@ namespace dxvk
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::err(str::format("Querying optimal settings failed: ", resultToString(result)));
-      return settings;
+      return false;
     }
 
-    return settings;
+    outSettings = settings;
+    return true;
   }
 
   bool NGXDLSSContext::evaluateDLSS(

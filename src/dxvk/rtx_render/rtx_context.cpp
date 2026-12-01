@@ -283,15 +283,33 @@ namespace dxvk {
       return;
     }
 
-    if (RtxOptions::upscalerType() == UpscalerType::DLSS && !common->metaDLSS().supportsDLSS()) {
+    // The first frame that needs DLSS, frame generation, or DLSS-NR waits so those features
+    // are not skipped or replaced because initialization has not finished.
+    const bool ngxPassthroughCanDispatch =
+      isCameraValid || m_ngxPassthroughSceneDepth != nullptr;
+    if (ngxPassthroughCanDispatch) {
+      const bool needsNgx =
+        RtxOptions::upscalerType() == UpscalerType::DLSS ||
+        DxvkDLFG::enable() ||
+        DlssNeuralRendering::enable();
+      if (needsNgx && !common->metaNGXContext().isInitializationComplete()) {
+        common->metaNGXContext().waitForInitialization();
+      }
+    }
+
+    // Pending capabilities are not unsupported capabilities. Preserve the user's
+    // requested features while NGX is still initializing.
+    const bool ngxInitializationComplete = common->metaNGXContext().isInitializationComplete();
+
+    if (ngxInitializationComplete && RtxOptions::upscalerType() == UpscalerType::DLSS && !common->metaDLSS().supportsDLSS()) {
       RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
     }
 
-    if (DxvkDLFG::enable() && !common->metaDLFG().supportsDLFG()) {
+    if (ngxInitializationComplete && DxvkDLFG::enable() && !common->metaDLFG().supportsDLFG()) {
       DxvkDLFG::enable.setDeferred(false);
     }
 
-    if (RtxOptions::isFSREnabled() && !common->metaFSR().isAvailable()) {
+    if (ngxInitializationComplete && RtxOptions::isFSREnabled() && !common->metaFSR().isAvailable()) {
       // DLSS is the upscaler the option defaults to, so it takes over where the GPU supports it.
       const UpscalerType fallback = common->metaDLSS().supportsDLSS() ? UpscalerType::DLSS : UpscalerType::TAAU;
       RtxOptions::upscalerType.setDeferred(fallback);
@@ -323,9 +341,6 @@ namespace dxvk {
 
     // The game's raster frame, with the selected upscaler, frame generation, and Reflex.
     // Not gated on async shader compilation: that flag tracks the path tracer's shader set.
-    const bool ngxPassthroughCanDispatch =
-      isCameraValid || m_ngxPassthroughSceneDepth != nullptr;
-
     if (ngxPassthroughCanDispatch) {
       if (targetImage == nullptr) {
         targetImage = m_state.om.renderTargets.color[0].view->image();
@@ -573,7 +588,14 @@ namespace dxvk {
     // Note: m_dlssSupported only checks for the presence of some basic extensions, the actual DLSS context needs to be queried to see
     // if a given platform supports DLSS (as this will depend on if it was actually initialized successfully or not). Cases where m_dlssSupported
     // is true but supportsDLSS() is not are for example when the DLSS DLL is missing.
-    return RtxOptions::isDLSSEnabled() && m_dlssSupported && m_common->metaDLSS().supportsDLSS();
+    if (!RtxOptions::isDLSSEnabled() || !m_dlssSupported) {
+      return false;
+    }
+
+    // Keep the DLSS resolution path while initialization is still running, so an early swapchain
+    // reset does not cache a native resolution before the capability check exists.
+    const NGXContext& ngxContext = m_common->metaNGXContext();
+    return !ngxContext.isInitializationComplete() || ngxContext.supportsDLSS();
   }
 
   bool RtxContext::shouldUseNIS() const {

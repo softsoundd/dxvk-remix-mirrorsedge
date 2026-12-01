@@ -334,7 +334,7 @@ namespace dxvk {
   RemixGui::ComboWithKey<UpscalerType>& getUpscalerCombo(DxvkDLSS& dlss, DxvkFSR& fsr) {
     const bool fsrAvailable = fsr.isAvailable();
 
-    if (dlss.supportsDLSS()) {
+    if (!dlss.isSupportChecked() || dlss.supportsDLSS()) {
       return fsrAvailable ? upscalerDLSSWithFSRCombo : upscalerDLSSCombo;
     } else {
       // Drop DLSS item if unsupported.
@@ -1738,7 +1738,7 @@ namespace dxvk {
     NGXContext& ngx = common->metaNGXContext();
     DxvkFSRFrameGen& fsrFrameGen = common->metaFSRFrameGen();
 
-    const bool dlfgSupported = ngx.supportsDLFG();
+    const bool dlfgSupported = !ngx.isInitializationComplete() || ngx.supportsDLFG();
     const bool fsrSupported = fsrFrameGen.isSupported();
     const bool advancedUi = RtxOptions::showUI() == UIType::Advanced;
 
@@ -2266,7 +2266,7 @@ namespace dxvk {
 
       RtxOptions::updatePresetFromUpscaler();
 
-      if (RtxOptions::upscalerType() == UpscalerType::DLSS && !ctx->getCommonObjects()->metaDLSS().supportsDLSS()) {
+      if (dlss.isSupportChecked() && RtxOptions::upscalerType() == UpscalerType::DLSS && !dlss.supportsDLSS()) {
         RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
       }
 
