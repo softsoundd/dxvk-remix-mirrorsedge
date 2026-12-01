@@ -43,3 +43,11 @@ metrics.txt
 nrc_session_log.txt
 python.dxvk-cache
 *.xml.user
+
+# Ignore stale build outputs outside of this NGX Passthrough branch
+/submodules/nrc
+/submodules/rtxcr
+/submodules/rtxdi
+/submodules/sharc
+/src/usd-plugins
+/tests/rtx/apps/HydraTestRender
