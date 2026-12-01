@@ -162,6 +162,20 @@ namespace dxvk {
       INTERFACE_INPUT_SLOTS(0b11);
       INTERFACE_OUTPUT_SLOTS(0b1);
     };
+
+    // Creates a view to sample the colour of an image's first mip and layer.
+    Rc<DxvkImageView> createSampledColorView(DxvkDevice* device, const Rc<DxvkImage>& image) {
+      DxvkImageViewCreateInfo viewInfo;
+      viewInfo.type = VK_IMAGE_VIEW_TYPE_2D;
+      viewInfo.format = image->info().format;
+      viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+      viewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+      viewInfo.minLevel = 0;
+      viewInfo.numLevels = 1;
+      viewInfo.minLayer = 0;
+      viewInfo.numLayers = 1;
+      return device->createImageView(image, viewInfo);
+    }
   }
 
   void RtxNgxPassthrough::prewarmShaders(DxvkPipelineManager& pipelineManager) const {
@@ -353,6 +367,11 @@ namespace dxvk {
     ONCE(Logger::info("[RTX NGX Passthrough] World depth snapshot active (game clears depth mid-scene, e.g. UE3 foreground pass)."));
   }
 
+  bool RtxNgxPassthrough::isLinearColorSource(const Rc<DxvkImage>& image, bool prePostProcess) const {
+    return isHdrColorFormat(image->info().format) &&
+           (prePostProcess || !m_device->getCommon()->metaHdr().pipelineActive());
+  }
+
   void RtxNgxPassthrough::captureHudless(RtxContext* ctx, const Rc<DxvkImage>& backbufferImage) {
     if (backbufferImage == nullptr || backbufferImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
       return;
@@ -360,29 +379,71 @@ namespace dxvk {
 
     const DxvkImageCreateInfo& sourceInfo = backbufferImage->info();
 
-    // Lazily (re)create the slots to match the backbuffer (format conversion is not needed:
-    // the HUD-less input should match the presented backbuffer's format and color space)
+    // The HUD-less input has to match the presented image's format and encoding.
+    // An HDR swap chain takes the HDR encode. With HDR's 16-bit float back buffer under an SDR swap chain,
+    // the format is converted. Otherwise the copy is exact.
+    RtxHdr& hdr = m_device->getCommon()->metaHdr();
+    const VkFormat presentFormat = hdr.outputSurfaceFormat().format;
+    const bool encodeHdr = hdr.isOutputHdr() && presentFormat != VK_FORMAT_UNDEFINED;
+    const bool convertSdr = !encodeHdr && hdr.pipelineActive() &&
+                            presentFormat != VK_FORMAT_UNDEFINED && presentFormat != sourceInfo.format;
+    const VkFormat slotFormat = encodeHdr || convertSdr ? presentFormat : sourceInfo.format;
+
+    if (encodeHdr) {
+      const VkFormatFeatureFlags features = m_device->adapter()->formatProperties(slotFormat).optimalTilingFeatures;
+
+      if (!(features & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        ONCE(Logger::warn(str::format("[RTX NGX Passthrough] The HDR swap chain format ", slotFormat,
+                                      " cannot be written by a compute shader, so frame generation runs without a HUD-less input.")));
+        for (uint32_t i = 0; i < m_hudlessQueue.size(); i++) {
+          m_hudlessQueue[i] = Resources::Resource();
+        }
+        return;
+      }
+    }
+
     Resources::Resource& slot = m_hudlessQueue.get();
 
     if (slot.image == nullptr ||
-        slot.image->info().format != sourceInfo.format ||
+        slot.image->info().format != slotFormat ||
+        (encodeHdr && !(slot.image->info().usage & VK_IMAGE_USAGE_STORAGE_BIT)) ||
         slot.image->info().extent.width != sourceInfo.extent.width ||
         slot.image->info().extent.height != sourceInfo.extent.height) {
       Rc<DxvkContext> dxvkCtx = ctx;
 
       const VkExtent3D extent = { sourceInfo.extent.width, sourceInfo.extent.height, 1 };
       for (uint32_t i = 0; i < m_hudlessQueue.size(); i++) {
-        m_hudlessQueue[i] = Resources::createImageResource(dxvkCtx, "NGX passthrough hudless", extent, sourceInfo.format,
+        m_hudlessQueue[i] = Resources::createImageResource(dxvkCtx, "NGX passthrough hudless", extent, slotFormat,
                                                            1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0,
-                                                           /* extraUsageFlags = */ 0);
+                                                           encodeHdr ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
       }
     }
 
-    const VkImageSubresourceLayers subresourceLayers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    if (encodeHdr) {
+      // The view is not kept, so no reference to the game's backbuffer outlives the frame.
+      hdr.encodeCompute(ctx, slot.view, createSampledColorView(m_device, backbufferImage));
+    } else if (convertSdr) {
+      VkImageBlit blitInfo;
+      blitInfo.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      blitInfo.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+      blitInfo.srcOffsets[0] = { 0, 0, 0 };
+      blitInfo.srcOffsets[1] = { int32_t(sourceInfo.extent.width), int32_t(sourceInfo.extent.height), 1 };
+      blitInfo.dstOffsets[0] = { 0, 0, 0 };
+      blitInfo.dstOffsets[1] = blitInfo.srcOffsets[1];
 
-    ctx->copyImage(slot.image, subresourceLayers, { 0, 0, 0 },
-                   backbufferImage, subresourceLayers, { 0, 0, 0 },
-                   slot.image->info().extent);
+      const VkComponentMapping identityMap = {
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+      };
+
+      ctx->blitImage(slot.image, identityMap, backbufferImage, identityMap, blitInfo, VK_FILTER_NEAREST);
+    } else {
+      const VkImageSubresourceLayers subresourceLayers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+
+      ctx->copyImage(slot.image, subresourceLayers, { 0, 0, 0 },
+                     backbufferImage, subresourceLayers, { 0, 0, 0 },
+                     slot.image->info().extent);
+    }
 
     ONCE(Logger::info("[RTX NGX Passthrough] HUD-less frame generation input active."));
   }
@@ -962,6 +1023,7 @@ namespace dxvk {
 
     args.outputResolution = vec2(float(m_displayExtent.width), float(m_displayExtent.height));
     args.outputTransformEnabled = m_outputTransform.enabled ? 1u : 0u;
+    args.hdrIntermediate = m_outputTransform.hdrIntermediate;
     args.preserveOriginalAlpha = m_preserveOriginalAlpha ? 1u : 0u;
     args.outputColorScaleAndGamma = vec4(m_outputTransform.colorScale[0],
                                          m_outputTransform.colorScale[1],
@@ -1455,6 +1517,7 @@ namespace dxvk {
       : vec2(float(m_displayExtent.width), float(m_displayExtent.height));
     args.linearizeInput = linearize ? 1u : 0u;
     args.outputTransformEnabled = (!linearize && m_outputTransform.enabled) ? 1u : 0u;
+    args.hdrIntermediate = m_outputTransform.hdrIntermediate;
     args.preserveOriginalAlpha = (!linearize && m_preserveOriginalAlpha) ? 1u : 0u;
     args.outputColorScaleAndGamma = vec4(m_outputTransform.colorScale[0],
                                          m_outputTransform.colorScale[1],
@@ -1468,6 +1531,12 @@ namespace dxvk {
     }
     args.jitter = vec2(m_lastJitter[0], m_lastJitter[1]);
     ctx->updateBuffer(m_constantsBuffer, 0, sizeof(args), &args);
+  }
+
+  void RtxNgxPassthrough::linearizeHdrIntermediateInput(RtxContext* ctx, DxvkBarrierSet& barriers) {
+    if (m_outputTransform.hdrIntermediate) {
+      linearizeLateColorInput(ctx, barriers);
+    }
   }
 
   void RtxNgxPassthrough::linearizeLateColorInput(RtxContext* ctx, DxvkBarrierSet& barriers) {
@@ -1651,6 +1720,7 @@ namespace dxvk {
     }
 
     snapshotColorInput(ctx, colorSourceImage, colorSourceOffset);
+    linearizeHdrIntermediateInput(ctx, barriers);
     copyColorInputToOutput(ctx);
 
     return applyPostFxAndWriteback(ctx, barriers, targetImage, targetOffset, preserveTargetAlpha, resetHistory);
@@ -1699,6 +1769,15 @@ namespace dxvk {
       return;
     }
 
+    // DLSS-NR takes SDR colour. See documentation/Hdr.md, "Upscalers and frame generation".
+    // The restore samples the HDR intermediate in the backbuffer, which holds it until DLSS-NR's result is copied back.
+    RtxHdr& hdr = m_device->getCommon()->metaHdr();
+    const bool hdrOutput = hdr.isOutputHdr();
+    if (hdrOutput && !(backbufferImage->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+      ONCE(Logger::warn("[RTX NGX Passthrough] DLSS-NR is skipped, since the HDR backbuffer cannot be sampled to restore its result."));
+      return;
+    }
+
     ScopedGpuProfileZone(ctx, "NGX Passthrough DLSS-NR");
     m_nrAppliedFrameId = frameId;
 
@@ -1711,7 +1790,8 @@ namespace dxvk {
       m_nrInput = Resources::createImageResource(
         dxvkCtx, "NGX passthrough NR input", displayExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
         1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-      m_nrOutput = Resources::createImageResource(dxvkCtx, "NGX passthrough NR output", displayExtent, VK_FORMAT_R16G16B16A16_SFLOAT);
+      m_nrOutput = Resources::createImageResource(dxvkCtx, "NGX passthrough NR output", displayExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                                  1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT);
       m_nrDepth = Resources::createImageResource(dxvkCtx, "NGX passthrough NR depth", displayExtent, VK_FORMAT_R32_SFLOAT);
       m_nrMotionVectors = Resources::createImageResource(dxvkCtx, "NGX passthrough NR motion vectors", displayExtent, VK_FORMAT_R16G16_SFLOAT);
       // A white mask applies the full effect everywhere, since there are no material IDs.
@@ -1736,14 +1816,28 @@ namespace dxvk {
     scaleResourceToDisplay(ctx, m_depthQueue.get(), m_nrDepth);
     scaleResourceToDisplay(ctx, m_motionVectorQueue.get(), m_nrMotionVectors);
 
+    Rc<DxvkImageView> hdrOriginal;
+    if (hdrOutput) {
+      hdrOriginal = createSampledColorView(m_device, backbufferImage);
+      hdr.prepareSdrPass(ctx, m_nrInput.view);
+    }
+
     const float motionScaleX = m_renderExtent.width > 0
       ? float(m_displayExtent.width) / float(m_renderExtent.width) : 1.0f;
     const float motionScaleY = m_renderExtent.height > 0
       ? float(m_displayExtent.height) / float(m_renderExtent.height) : 1.0f;
     if (neuralRendering.dispatch(ctx, barriers, m_nrInput, m_nrOutput, m_nrMotionVectors, m_nrDepth, m_nrControlMask,
                                  m_lastResetHistory, motionScaleX, motionScaleY, m_sceneDepthLayout.reversed)) {
+      if (hdrOutput) {
+        hdr.restoreSdrPass(ctx, m_nrOutput.view, hdrOriginal);
+      }
+
       blitToTargetRect(ctx, m_nrOutput.image, m_displayExtent, backbufferImage, VkOffset2D { 0, 0 });
       ONCE(Logger::info("[RTX NGX Passthrough] DLSS-NR runs on the finished pre-UI image."));
+
+      if (hdrOutput) {
+        ONCE(Logger::info("[RTX NGX Passthrough] DLSS-NR runs on the SDR picture of the HDR image, and its result is turned back into HDR."));
+      }
     }
   }
 
@@ -1848,8 +1942,10 @@ namespace dxvk {
     if (linearizeLateInput) {
       linearizeLateColorInput(ctx, barriers);
       ONCE(Logger::info(str::format(
-        "[RTX NGX Passthrough] Late uber input is linearized before DLSS (inverse gamma ",
-        m_outputTransform.inverseGamma, ") and re-encoded afterwards.")));
+        "[RTX NGX Passthrough] Late uber input is linearized before DLSS (",
+        m_outputTransform.hdrIntermediate ? "the HDR intermediate's gamma 2.2"
+                                          : str::format("inverse gamma ", m_outputTransform.inverseGamma),
+        ") and re-encoded afterwards.")));
     }
 
     // The HDR flag follows the colour source.
@@ -1857,7 +1953,7 @@ namespace dxvk {
     // The late point sees display-encoded UNORM output, which stays on the LDR feature.
     // A linearized late grade uses the HDR feature with auto-exposure off.
     // Compressing a linear image into the LDR feature leaves disocclusion ghosts.
-    const bool contentHDR = linearizeLateInput || isHdrColorFormat(colorSourceImage->info().format);
+    const bool contentHDR = linearizeLateInput || isLinearColorSource(colorSourceImage, m_lastDispatchPrePost);
     const bool useAutoExposure = contentHDR && !linearizeLateInput;
 
     // The two injection points alternate freely - whether the pre-post trigger fires depends on
@@ -2047,6 +2143,7 @@ namespace dxvk {
                                       bool preserveTargetAlpha,
                                       bool resetHistory) {
     snapshotColorInput(ctx, colorSourceImage, colorSourceOffset);
+    linearizeHdrIntermediateInput(ctx, barriers);
 
     {
       ScopedGpuProfileZone(ctx, "NIS (NGX Passthrough)");
@@ -2068,6 +2165,7 @@ namespace dxvk {
                                                  bool preserveTargetAlpha,
                                                  bool resetHistory) {
     snapshotColorInput(ctx, colorSourceImage, colorSourceOffset);
+    linearizeHdrIntermediateInput(ctx, barriers);
 
     // Stands in for the upscaler at the point it would have written, taking the same input and
     // leaving the same output for everything downstream, so the presented frame differs from the
@@ -2100,6 +2198,7 @@ namespace dxvk {
     }
 
     snapshotColorInput(ctx, colorSourceImage, colorSourceOffset);
+    linearizeHdrIntermediateInput(ctx, barriers);
 
     const VkExtent3D outputExtent = { m_displayExtent.width, m_displayExtent.height, 1 };
     Rc<DxvkContext> dxvkCtx = ctx;
@@ -2153,6 +2252,7 @@ namespace dxvk {
 
     xess.setDepthInverted(m_sceneDepthLayout.reversed);
     snapshotColorInput(ctx, colorSourceImage, colorSourceOffset);
+    linearizeHdrIntermediateInput(ctx, barriers);
 
     uint32_t displaySize[2] = { m_displayExtent.width, m_displayExtent.height };
     uint32_t renderSize[2] = { 0, 0 };
@@ -2196,7 +2296,7 @@ namespace dxvk {
     // Float scene colour ahead of the game's post chain is linear already, and so is the input of a composite the merge pass applies afterwards.
     // The late uber composite is display-encoded with a curve the merge pass knows.
     // Any other 8-bit colour is display-encoded with a curve nothing reports, which is taken to be gamma 2.2.
-    const bool floatSource = isHdrColorFormat(colorSourceImage->info().format);
+    const bool floatSource = isLinearColorSource(colorSourceImage, m_lastDispatchPrePost);
     const bool engineEncoded = m_outputTransform.linearizeInput && m_outputTransform.enabled;
     const bool assumedEncoded = !engineEncoded && !floatSource && !m_outputTransform.enabled;
 
@@ -2210,12 +2310,14 @@ namespace dxvk {
     if (engineEncoded || assumedEncoded) {
       linearizeLateColorInput(ctx, barriers);
       ONCE(Logger::info(str::format(
-        "[RTX NGX Passthrough] Display-encoded input is linearized before AMD FSR (inverse gamma ",
-        m_outputTransform.inverseGamma, ") and re-encoded afterwards.")));
+        "[RTX NGX Passthrough] Display-encoded input is linearized before AMD FSR (",
+        m_outputTransform.hdrIntermediate ? "the HDR intermediate's gamma 2.2"
+                                          : str::format("inverse gamma ", m_outputTransform.inverseGamma),
+        ") and re-encoded afterwards.")));
     }
 
-    // Colour that was display-encoded stays within 0 to 1 once it is linear.
-    const bool colorIsHdr = floatSource && !engineEncoded;
+    // Colour that was display-encoded stays within 0 to 1 once it is linear, except for the HDR intermediate.
+    const bool colorIsHdr = (floatSource && !engineEncoded) || m_outputTransform.hdrIntermediate;
 
     if (m_dlssLastContentHDR != int(colorIsHdr)) {
       m_dlssLastContentHDR = int(colorIsHdr);
@@ -2345,7 +2447,7 @@ namespace dxvk {
     const VkExtent2D renderExtent = superResolution ? sourceSubrect.extent : displayExtent;
     const VkOffset2D subrectOffset = (superResolution || prePostInRect) ? sourceSubrect.offset : VkOffset2D { 0, 0 };
     const Rc<DxvkImage>& colorSourceImage = lateSuperResolution ? upscaleSourceImage : targetImage;
-    m_colorSourceLinearHdr = isHdrColorFormat(colorSourceImage->info().format);
+    m_colorSourceLinearHdr = isLinearColorSource(colorSourceImage, prePostProcess);
 
     // Depth reads at subrectOffset.
     // On the late path the colour can sit at a different offset in its own image.
@@ -2356,6 +2458,19 @@ namespace dxvk {
     // Pre-post leaves the game's post chain, including its gamma, to run afterwards.
     m_outputTransform = lateSuperResolution ? outputTransform : NgxOutputTransform();
     m_preserveOriginalAlpha = prePostProcess;
+
+    // Under HDR output the late colour is the HDR intermediate, which every upscaler takes as linear HDR between
+    // the intermediate's own decode and encode. The intermediate replaces the uber pass's display encode,
+    // so only a suppressed composite's transform is kept. The SDR fallback keeps the SDR handling.
+    if (!prePostProcess && m_device->getCommon()->metaHdr().isOutputHdr()) {
+      if (m_outputTransform.linearizeInput) {
+        m_outputTransform = NgxOutputTransform();
+      }
+
+      m_outputTransform.enabled = true;
+      m_outputTransform.linearizeInput = true;
+      m_outputTransform.hdrIntermediate = true;
+    }
 
     Rc<DxvkContext> dxvkCtx = ctx;
     createResources(dxvkCtx, renderExtent, displayExtent);

@@ -537,6 +537,11 @@ namespace dxvk {
 
     m_window    = window;
 
+    // NV-DXVK start: HDR output
+    // Windows can turn HDR on or off for the display at any time, and the swap chain has to follow.
+    m_dirty    |= m_device->getCommon()->metaHdr().updateDisplay(m_window);
+    // NV-DXVK end
+
     m_dirty    |= vsync != m_vsync;
     m_dirty    |= UpdatePresentRegion(pSourceRect, pDestRect);
     m_dirty    |= recreate;
@@ -555,6 +560,11 @@ namespace dxvk {
 
       if (std::exchange(m_dirty, false))
         RecreateSwapChain(vsync);
+
+      // NV-DXVK start: HDR content
+      // The next frame's replacement shaders follow the swap chain this present settled on.
+      m_parent->UpdateHdrInjection();
+      // NV-DXVK end
 
       // We aren't going to device loss simply because
       // 99% of D3D9 games don't handle this properly and
@@ -659,6 +669,11 @@ namespace dxvk {
     D3D9Format dstFormat = dstTexInfo->Desc()->Format;
 
     bool similar = AreFormatsSimilar(srcFormat, dstFormat);
+
+    // NV-DXVK start: HDR render target upgrade
+    // A back buffer HDR renders in 16-bit float is converted like a dissimilar format.
+    similar &= !srcTexInfo->IsFormatUpgraded();
+    // NV-DXVK end
 
     if (!similar || srcImage->info().extent != dstTexInfo->GetExtent()) {
       DxvkImageCreateInfo blitCreateInfo;
@@ -1047,8 +1062,9 @@ namespace dxvk {
     // NV-DXVK start: AMD FSR frame generation
     m_gammaRampApplied = !isIdentity && !m_presentParams.Windowed;
 
+    // An HDR present goes through the encode pass, which leaves the gamma ramp out.
     if (m_fsrfgPresenter != nullptr) {
-      m_fsrfgPresenter->setPresentAltersColor(m_gammaRampApplied);
+      m_fsrfgPresenter->setPresentAltersColor(m_gammaRampApplied && !m_device->getCommon()->metaHdr().isOutputHdr());
     }
     // NV-DXVK end
   }
@@ -1294,15 +1310,41 @@ namespace dxvk {
       m_device->getCommon()->metaNgxPassthrough().blitDebugOverlayToPresent(m_context.ptr(), swapImage);
       // NV-DXVK end
 
-      m_blitter->presentImage(m_context.ptr(),
-        m_imageViews.at(imageIndex), dstRect,
-        swapImageView, srcRect);
-
-      if (m_hud != nullptr)
-        m_hud->render(m_context, info.format, info.imageExtent);
-
+      // NV-DXVK start: HDR output
+      // An HDR swap chain takes the back buffer through the encode pass. The HUD and the Remix menu draw
+      // into an SDR overlay first, which the encode blends in as the game's own UI is blended.
+      RtxHdr& hdr = m_device->getCommon()->metaHdr();
       auto& gui = m_device->getCommon()->getImgui();
-      gui.render(m_context, info.imageExtent);
+
+      if (hdr.isOutputHdr()) {
+        const VkHdrMetadataEXT hdrMetadata = hdr.buildMetadata();
+
+        if (std::memcmp(&hdrMetadata, &m_hdrMetadata, sizeof(hdrMetadata)) != 0) {
+          presenter->setHdrMetadata(hdrMetadata);
+          m_hdrMetadata = hdrMetadata;
+        }
+
+        hdr.beginOverlay(m_context.ptr(), info.imageExtent);
+
+        if (m_hud != nullptr) {
+          m_hud->render(m_context, { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR }, info.imageExtent);
+        }
+
+        gui.render(m_context, info.imageExtent);
+
+        hdr.encode(m_context.ptr(), m_imageViews.at(imageIndex), dstRect, swapImageView, srcRect, true);
+      } else {
+        m_blitter->presentImage(m_context.ptr(),
+          m_imageViews.at(imageIndex), dstRect,
+          swapImageView, srcRect);
+
+        if (m_hud != nullptr) {
+          m_hud->render(m_context, info.format, info.imageExtent);
+        }
+
+        gui.render(m_context, info.imageExtent);
+      }
+      // NV-DXVK end
 
       // NV-DXVK start
       m_parent->m_rtx.OnPresent(m_imageViews.at(imageIndex)->image());
@@ -1460,9 +1502,30 @@ namespace dxvk {
       throw DxvkError("D3D9SwapChainEx: Failed to recreate swap chain");
     // NV-DXVK end
     
+    // NV-DXVK start: HDR output
+    UpdateHdrOutput();
+    // NV-DXVK end
 
     CreateRenderTargetViews();
   }
+
+
+  // NV-DXVK start: HDR output
+  void D3D9SwapChainEx::UpdateHdrOutput() {
+    RtxHdr& hdr = m_device->getCommon()->metaHdr();
+    vk::Presenter* presenter = GetPresenter();
+
+    hdr.setOutputSurfaceFormat(presenter->info().format);
+
+    // A new presenter carries no metadata, so the next HDR present sends it again.
+    m_hdrMetadata = { };
+
+    // The encode pass skips the gamma ramp, so an HDR present leaves the colours of the HUD-less image intact.
+    if (m_fsrfgPresenter != nullptr) {
+      m_fsrfgPresenter->setPresentAltersColor(m_gammaRampApplied && !hdr.isOutputHdr());
+    }
+  }
+  // NV-DXVK end
 
 
   void D3D9SwapChainEx::CreatePresenter() {
@@ -1507,6 +1570,9 @@ namespace dxvk {
     // NV-DXVK end
     presenterDevice.adapter       = m_device->adapter()->handle();
     presenterDevice.features.fullScreenExclusive = m_device->extensions().extFullScreenExclusive;
+    // NV-DXVK start: HDR output
+    presenterDevice.features.hdrMetadata = m_device->extensions().extHdrMetadata;
+    // NV-DXVK end
 
     vk::PresenterDesc presenterDesc;
     presenterDesc.imageExtent     = GetPresentExtent();
@@ -1546,6 +1612,10 @@ namespace dxvk {
 
     GetPresenter()->setFrameRateLimit(m_parent->GetOptions()->maxFrameRate);
     GetPresenter()->setFrameRateLimiterRefreshRate(m_displayRefreshRate);
+    // NV-DXVK end
+
+    // NV-DXVK start: HDR output
+    UpdateHdrOutput();
     // NV-DXVK end
 
     CreateRenderTargetViews();
@@ -1633,6 +1703,9 @@ namespace dxvk {
     desc.Discard            = FALSE;
     desc.IsBackBuffer       = TRUE;
     desc.IsAttachmentOnly   = FALSE;
+    // NV-DXVK start: HDR render target upgrade
+    desc.IsLockable         = (m_presentParams.Flags & D3DPRESENTFLAG_LOCKABLE_BACKBUFFER) != 0;
+    // NV-DXVK end
 
     for (uint32_t i = 0; i < m_backBuffers.size(); i++)
       m_backBuffers[i] = new D3D9Surface(m_parent, &desc, this, nullptr);
@@ -1766,6 +1839,12 @@ namespace dxvk {
           D3D9Format                Format,
           VkSurfaceFormatKHR*       pDstFormats) {
     uint32_t n = 0;
+
+    // NV-DXVK start: HDR output
+    // The HDR formats come first while HDR output is wanted. The SDR ones remain as the fallback.
+    // DLSS Frame Generation only takes display-referred colour in 0 to 1, so it presents HDR10 rather than scRGB.
+    n += m_device->getCommon()->metaHdr().getHdrSurfaceFormats(pDstFormats, m_context->isDLFGEnabled());
+    // NV-DXVK end
 
     switch (Format) {
       default:

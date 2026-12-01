@@ -1464,6 +1464,16 @@ namespace dxvk {
       m_contextDirty = true;
     }
 
+    // Turning HDR on or off recreates the swap chain with another format or color space.
+    const VkFormat outputFormat = outputImage->info().format;
+    const bool outputHdr = m_device->getCommon()->metaHdr().isOutputHdr();
+
+    if (outputFormat != m_currentOutputFormat || outputHdr != m_currentOutputHdr) {
+      m_currentOutputFormat = outputFormat;
+      m_currentOutputHdr = outputHdr;
+      m_contextDirty = true;
+    }
+
     if (m_contextDirty) {
       assert(m_dlfgContext != nullptr);
 
@@ -1477,7 +1487,8 @@ namespace dxvk {
       if (!m_dlfgContext->initialize(ctx,
                                 commandList->getCmdBuffer(),
                                 m_currentDisplaySize,
-                                outputImage->info().format,
+                                outputFormat,
+                                outputHdr,
                                 s_dlfgPreset.load() == kLitePreset)) {
         m_hasDLFGFailed = true;
         return false;

@@ -82,7 +82,9 @@ struct NgxPassthroughArgs {
   // Holds 1 - minZ - maxZ of the foreground DPG's range when the foreground binding is the live buffer.
   // Holds zero for standard depth, and when the foreground binding aliases the world snapshot.
   float foregroundDepthMirrorOffset;
-  uint depthPad;
+  // Set when the colour is the HDR pipeline's intermediate, gamma 2.2 with highlights above 1.
+  // Linearizing decodes that curve, and the merge encodes it again ahead of the output transform, without a clip at 1.
+  uint hdrIntermediate;
 };
 
 // Push constants for the object velocity raster pass: clip transforms composed from the

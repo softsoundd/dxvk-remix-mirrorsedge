@@ -280,5 +280,6 @@ The shaders only post-process the game's own rasterised frame for the NGX passth
 - NIS - NVIDIA Image Scaling, from the external NIS SDK.
 - Bloom - Optional Remix bloom, which runs only on linear HDR colour.
 - Post FX - Motion blur (the per-pixel gather and the tile-based cinematic filter), chromatic aberration and vignette.
+- HDR - Encodes the game's HDR intermediate for an HDR swap chain (`hdr_output`), as a graphics pass at present and as a compute pass for frame generation's HUD-less input, and turns the intermediate into its SDR picture and back for passes that take SDR colour (`hdr_sdr_bridge`). See `documentation/Hdr.md`.
 - GPU Crash Trigger - Development only. Hangs the GPU when the GPU crash hotkey is pressed so that Aftermath can capture a crash dump.
 - ImGui - Renders the Remix user interface.

@@ -356,8 +356,8 @@ namespace dxvk {
           DxvkDeviceFeatures  enabledFeatures) {
     DxvkDeviceExtensions devExtensions;
 
-    // NV-DXVK start: depth bias representation control
-    std::array<DxvkExt*, 37> devExtensionList = {{
+    // NV-DXVK start: depth bias representation control, HDR output
+    std::array<DxvkExt*, 38> devExtensionList = {{
     // NV-DXVK end
       &devExtensions.amdMemoryOverallocationBehaviour,
       &devExtensions.amdShaderFragmentMask,
@@ -370,6 +370,9 @@ namespace dxvk {
       // NV-DXVK end
       &devExtensions.extExtendedDynamicState,
       &devExtensions.extFullScreenExclusive,
+      // NV-DXVK start: HDR output
+      &devExtensions.extHdrMetadata,
+      // NV-DXVK end
       &devExtensions.extMemoryBudget,
       &devExtensions.extMemoryPriority,
       &devExtensions.extRobustness2,

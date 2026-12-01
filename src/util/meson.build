@@ -6,6 +6,8 @@ util_src = files([
   'util_fps_limiter.cpp',
   'util_flush.cpp',
   'util_gdi.cpp',
+  'util_hdr_display.cpp',
+  'util_hdr_display.h',
   'util_luid.cpp',
   'util_matrix.cpp',
   'util_monitor.cpp',

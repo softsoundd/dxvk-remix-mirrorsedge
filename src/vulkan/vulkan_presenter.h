@@ -26,6 +26,10 @@
 
 #include "../util/log/log.h"
 
+// NV-DXVK start: HDR output
+#include "../util/thread.h"
+// NV-DXVK end
+
 #include "../util/util_error.h"
 #include "../util/util_fps_limiter.h"
 #include "../util/util_math.h"
@@ -53,7 +57,10 @@ namespace dxvk::vk {
     VkExtent2D          imageExtent;
     uint32_t            imageCount;
     uint32_t            numFormats;
-    VkSurfaceFormatKHR  formats[4];
+    // NV-DXVK start: HDR output
+    // Holds the HDR formats ahead of the SDR ones.
+    VkSurfaceFormatKHR  formats[8];
+    // NV-DXVK end
     uint32_t            numPresentModes;
     VkPresentModeKHR    presentModes[4];
     VkFullScreenExclusiveEXT fullScreenExclusive;
@@ -80,6 +87,9 @@ namespace dxvk::vk {
    */
   struct PresenterFeatures {
     bool                fullScreenExclusive : 1;
+    // NV-DXVK start: HDR output
+    bool                hdrMetadata : 1;
+    // NV-DXVK end
   };
   
   /**
@@ -297,6 +307,19 @@ namespace dxvk::vk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: HDR output
+    /**
+     * \brief Sets the HDR metadata of the swap chain
+     *
+     * The metadata is applied after the next successful image acquire,
+     * where no present is in flight, and again to every swap chain created
+     * afterwards. Metadata whose sType is not VK_STRUCTURE_TYPE_HDR_METADATA_EXT
+     * stops further updates.
+     * \param [in] metadata The HDR metadata
+     */
+    void setHdrMetadata(const VkHdrMetadataEXT& metadata);
+    // NV-DXVK end
+
   // NV-DXVK start: DLFG integration
     virtual void synchronize() { }
 
@@ -322,6 +345,18 @@ namespace dxvk::vk {
     VkResult m_acquireStatus = VK_NOT_READY;
 
     FpsLimiter m_fpsLimiter;
+
+    // NV-DXVK start: HDR output
+    dxvk::mutex       m_hdrMetadataMutex;
+    VkHdrMetadataEXT  m_hdrMetadata = { };
+    bool              m_hdrMetadataDirty = false;
+
+    // Applies pending HDR metadata to the swap chain. Called by whichever thread acquires its images.
+    void applyHdrMetadata();
+
+    // Sends HDR metadata to the swap chain. A presenter whose swap chain is a proxy sends it through the proxy.
+    virtual void sendHdrMetadata(const VkHdrMetadataEXT& metadata);
+    // NV-DXVK end
 
     VkResult getSupportedFormats(
             std::vector<VkSurfaceFormatKHR>& formats,

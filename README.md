@@ -38,6 +38,12 @@ Known issues:
 
 This branch supports the Reversed Depth setting in [Mirror's Edge Tweaks](https://github.com/softsoundd/MirrorsEdgeTweaks), which reduces Z-fighting on distant surfaces. The setting patches the game to store depth from far to near, which gains precision only when the depth buffer is 32-bit float. The runtime stores depth buffers as 32-bit float by default (`d3d9.useD32forD24`), and detects reversed depth from the game's projection.
 
+### HDR
+
+Mirror's Edge presents in HDR10 when Windows HDR is on for the game's display at launch, and in SDR otherwise. The RenoDX Mirror's Edge HDR shaders are built into the runtime, so don't use the RenoDX mod with this branch. Below display white the picture matches the shipped SDR image, and highlights that the SDR image clips extend toward your display's peak. Upscaling, frame generation, and DLSS-NR all run on the HDR image.
+
+Calibration is in the HDR tab of the Remix menu. Peak brightness defaults to what your display reports, including the Windows HDR Calibration result, and game and UI brightness default to 203 nits. Tone mapping follows the installed shaders (vanilla or Faithful Luma), and Faithful Luma's exposure and bloom fixes apply either way. [documentation/Hdr.md](/documentation/Hdr.md) describes how it works, and [RtxOptions.md](/RtxOptions.md) lists the options under `rtx.hdr.*`.
+
 ## Build instructions
 
 ### Requirements:

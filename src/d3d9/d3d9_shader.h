@@ -7,6 +7,9 @@
 // NV-DXVK start: cached bytecode hash for per-draw RTX lookups
 #include "../util/xxHash/xxhash.h"
 // NV-DXVK end
+// NV-DXVK start: HDR shader replacement
+#include "d3d9_hdr.h"
+// NV-DXVK end
 
 #include <array>
 
@@ -70,6 +73,28 @@ namespace dxvk {
 
     uint32_t GetMaxDefinedConstant() const { return m_maxDefinedConst; }
 
+    // NV-DXVK start: HDR shader replacement
+    /**
+     * \brief Turns this shader into an HDR replacement of the game's shader
+     *
+     * The replacement's compiled module stays, while the bytecode and its hash become
+     * the game's, so everything that identifies the shader keeps seeing the game's.
+     */
+    void SetHdrReplacedBytecode(const void* pBytecode, uint32_t BytecodeLength, hdr::ReplacementRole Role) {
+      m_bytecode.assign(
+        reinterpret_cast<const uint8_t*>(pBytecode),
+        reinterpret_cast<const uint8_t*>(pBytecode) + BytecodeLength);
+      m_bytecodeHash = BytecodeLength != 0 ? XXH3_64bits(m_bytecode.data(), BytecodeLength) : 0;
+      m_hdrReplacement = true;
+      m_hdrRole = Role;
+    }
+
+    // Set when the compiled module is an HDR replacement, which reads its settings from c50 to c62.
+    bool IsHdrReplacement() const { return m_hdrReplacement; }
+
+    hdr::ReplacementRole GetHdrRole() const { return m_hdrRole; }
+    // NV-DXVK end
+
   private:
 
     DxsoIsgn              m_isgn;
@@ -87,6 +112,11 @@ namespace dxvk {
 
     // NV-DXVK start: cached bytecode hash for per-draw RTX lookups
     XXH64_hash_t          m_bytecodeHash = 0;
+    // NV-DXVK end
+
+    // NV-DXVK start: HDR shader replacement
+    bool                  m_hdrReplacement = false;
+    hdr::ReplacementRole  m_hdrRole = hdr::ReplacementRole::Other;
     // NV-DXVK end
 
   };
@@ -197,6 +227,17 @@ namespace dxvk {
       const void*                 pShaderBytecode);
     
   private:
+
+    // NV-DXVK start: HDR shader replacement
+    void GetReplacementShaderModule(
+            D3D9DeviceEx*         pDevice,
+            D3D9CommonShader*     pShaderModule,
+            VkShaderStageFlagBits ShaderStage,
+      const DxsoModuleInfo*       pDxbcModuleInfo,
+      const void*                 pShaderBytecode,
+            uint32_t              ShaderBytecodeLength,
+      const D3D9HdrReplacement&   Replacement);
+    // NV-DXVK end
     
     dxvk::mutex m_mutex;
     

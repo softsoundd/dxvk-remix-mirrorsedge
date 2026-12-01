@@ -525,6 +525,9 @@ namespace dxvk {
     m_dummyResources(device),
     m_ngxContext(device),
     m_ngxPassthrough(device),
+    // NV-DXVK start: HDR output
+    m_hdr(device),
+    // NV-DXVK end
     m_dlfg(device),
     m_dlss(device),
     m_dlssNeuralRendering(device),

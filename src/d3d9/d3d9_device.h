@@ -30,6 +30,9 @@
 #include <type_traits>
 #include <unordered_map>
 #include "d3d9_rtx.h"
+// NV-DXVK start: HDR content
+#include "d3d9_hdr.h"
+// NV-DXVK end
 
 #include "../util/util_flush.h"
 #include "../util/util_lru.h"
@@ -662,6 +665,41 @@ namespace dxvk {
     Rc<DxvkDevice> GetDXVKDevice() {
       return m_dxvkDevice;
     }
+
+    // NV-DXVK start: HDR content
+    D3D9Hdr& GetHdr() {
+      return m_hdr;
+    }
+
+    // Refreshes the settings of the HDR replacement shaders, and what they track per frame, for the next frame.
+    void UpdateHdrInjection();
+
+    // Sets render_to_texture for a draw of an HDR replacement, and binds what it reads besides the game's state.
+    // Returns the pixel shader samplers it bound.
+    uint32_t PrepareHdrReplacementDraw(hdr::ReplacementRole Role);
+
+    // Creates an image for converting texels between the D3D9 format and the 16-bit float format of an upgraded render target.
+    Rc<DxvkImage> CreateHdrStagingImage(VkFormat Format, VkExtent3D Extent);
+
+    // Copies texels of the D3D9 format from a buffer into a render target HDR renders in 16-bit float.
+    // SrcRowAlignment is the buffer's row pitch, or 0 for tightly packed rows.
+    void EmitUploadToUpgradedImage(
+      const Rc<DxvkImage>&              DstImage,
+      const VkImageSubresourceLayers&   DstLayers,
+            VkOffset3D                  DstOffset,
+            VkExtent3D                  Extent,
+      const DxvkBufferSlice&            SrcSlice,
+            VkFormat                    SrcFormat,
+            VkDeviceSize                SrcRowAlignment = 0);
+
+    // Converts a subresource of a render target HDR renders in 16-bit float back to a D3D9 format,
+    // and returns the image holding the result.
+    Rc<DxvkImage> EmitDownloadFromUpgradedImage(
+      const Rc<DxvkImage>&              SrcImage,
+      const VkImageSubresourceLayers&   SrcLayers,
+            VkExtent3D                  Extent,
+            VkFormat                    DstFormat);
+    // NV-DXVK end
 
     D3D9_VK_FORMAT_MAPPING LookupFormat(
       D3D9Format            Format) const;
@@ -1312,6 +1350,16 @@ namespace dxvk {
     Direct3DState9                  m_state;
 
     D3D9Rtx                         m_rtx;
+
+    // NV-DXVK start: HDR content
+    D3D9Hdr                         m_hdr;
+    // Holds the render_to_texture value in the HDR replacements' uploaded settings.
+    float                           m_hdrRenderToTexture = hdr::kRenderToBackBuffer;
+    // Holds the main view's exposure, as the tone mapper last sampled it.
+    Rc<DxvkImageView>               m_hdrExposureView;
+    // Holds the texture the tone mapper last wrote this frame, which is only compared by address.
+    const D3D9CommonTexture*        m_hdrToneMapTarget = nullptr;
+    // NV-DXVK end
 
   };
 

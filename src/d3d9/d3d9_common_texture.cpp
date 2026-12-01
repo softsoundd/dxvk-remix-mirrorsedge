@@ -44,6 +44,12 @@ namespace dxvk {
 
     m_mapping = pDevice->LookupFormat(m_desc.Format);
 
+    // NV-DXVK start: HDR render target upgrade
+    m_lockFormat = m_mapping.FormatColor;
+    // A shared texture keeps its format, which the other side of the share relies on.
+    m_formatUpgraded = pSharedHandle == nullptr && pDevice->GetHdr().upgradeRenderTarget(m_desc, m_mapping);
+    // NV-DXVK end
+
     m_mapMode        = DetermineMapMode();
     m_shadow         = DetermineShadowState();
     m_supportsFetch4 = DetermineFetch4Compatibility();
@@ -214,9 +220,12 @@ namespace dxvk {
   VkDeviceSize D3D9CommonTexture::GetMipSize(UINT Subresource) const {
     const UINT MipLevel = Subresource % m_desc.MipLevels;
 
+    // NV-DXVK start: HDR render target upgrade
+    // The mapping buffer holds texels in the layout a lock exposes.
     const DxvkFormatInfo* formatInfo = m_mapping.FormatColor != VK_FORMAT_UNDEFINED
-      ? imageFormatInfo(m_mapping.FormatColor)
+      ? imageFormatInfo(GetLockFormat())
       : m_device->UnsupportedFormatInfo(m_desc.Format);
+    // NV-DXVK end
 
     const VkExtent3D mipExtent = util::computeMipLevelExtent(
       GetExtent(), MipLevel);

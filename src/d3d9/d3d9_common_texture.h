@@ -44,6 +44,10 @@ namespace dxvk {
     bool                Discard;
     bool                IsBackBuffer;
     bool                IsAttachmentOnly;
+    // NV-DXVK start: HDR render target upgrade
+    // Set for render targets the game may lock. HDR keeps their format, except for the back buffer.
+    bool                IsLockable = false;
+    // NV-DXVK end
   };
 
   struct D3D9ColorView {
@@ -102,6 +106,27 @@ namespace dxvk {
     const D3D9_VK_FORMAT_MAPPING& GetFormatMapping() const {
       return m_mapping;
     }
+
+    // NV-DXVK start: HDR render target upgrade
+    /**
+     * \brief Checks whether HDR renders this 8-bit render target in 16-bit float
+     *
+     * The D3D9 format stays the game's, while the image, its views and its
+     * format mapping use VK_FORMAT_R16G16B16A16_SFLOAT.
+     */
+    bool IsFormatUpgraded() const {
+      return m_formatUpgraded;
+    }
+
+    /**
+     * \brief Returns the Vulkan format of the texels a lock exposes
+     *
+     * It is the D3D9 format's own, which the image of an upgraded render target no longer has.
+     */
+    VkFormat GetLockFormat() const {
+      return m_lockFormat;
+    }
+    // NV-DXVK end
 
     /**
      * \brief Counts number of subresources
@@ -480,6 +505,11 @@ namespace dxvk {
       uint64_t>                   m_seqs = { };
 
     D3D9_VK_FORMAT_MAPPING        m_mapping;
+
+    // NV-DXVK start: HDR render target upgrade
+    bool                          m_formatUpgraded = false;
+    VkFormat                      m_lockFormat = VK_FORMAT_UNDEFINED;
+    // NV-DXVK end
 
     bool                          m_shadow; //< Depth Compare-ness
     bool                          m_supportsFetch4;

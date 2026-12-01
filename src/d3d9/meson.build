@@ -38,6 +38,9 @@ d3d9_src = [
   'd3d9_format.h',
   'd3d9_format_helpers.cpp',
   'd3d9_format_helpers.h',
+  'd3d9_hdr.cpp',
+  'd3d9_hdr.h',
+  'd3d9_hdr_injection.h',
   'd3d9_hud.cpp',
   'd3d9_hud.h',
   'd3d9_include.h',
@@ -87,6 +90,17 @@ d3d9_src = [
   'd3d9_rtx.h',
 ]
 
+# The HDR replacement pixel shaders, compiled to bytecode keyed by the CRC32 of the shader each replaces.
+d3d9_hdr_shaders = custom_target('d3d9_hdr_shaders',
+  output  : 'd3d9_hdr_shaders.h',
+  depfile : 'd3d9_hdr_shaders.h.d',
+  command : [ python_interpreter,
+              join_paths(global_src_root_norm, 'scripts-common/compile_d3d9_shaders.py'),
+              '--input', join_paths(meson.current_source_dir(), 'shaders/renodx/games/mirrorsedge/shader'),
+              '--source-root', join_paths(meson.current_source_dir(), 'shaders/renodx'),
+              '--output', '@OUTPUT@',
+              '--depfile', '@DEPFILE@' ])
+
 remix_with_shim = get_option('remix_with_shim')
 
 d3d9_arch_str = ''
@@ -96,7 +110,7 @@ if remix_with_shim
   d3d9_arch_str = dxvk_is_woa_ec ? '_a64ec' : d3d9_arch_str
 endif
 
-d3d9_impl_dll = shared_library('d3d9' + d3d9_arch_str, d3d9_src, dxvk_version, glsl_generator.process(d3d9_shaders), d3d9_res,
+d3d9_impl_dll = shared_library('d3d9' + d3d9_arch_str, d3d9_src, dxvk_version, glsl_generator.process(d3d9_shaders), d3d9_hdr_shaders, d3d9_res,
   name_prefix         : '',
 
   link_with           : [ util_lib ],

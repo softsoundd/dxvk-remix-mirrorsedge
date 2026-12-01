@@ -109,6 +109,10 @@ namespace dxvk::vk {
       index = m_imageIndex;
     }
 
+    // NV-DXVK start: HDR output
+    applyHdrMetadata();
+    // NV-DXVK end
+
     return m_acquireStatus;
   }
 
@@ -274,6 +278,7 @@ namespace dxvk::vk {
     const std::string actualSwapChainText = str::format(
       "Presenter: Actual swap chain properties:"
       "\n  Format:       ", m_info.format.format,
+      "\n  Color space:  ", m_info.format.colorSpace,
       "\n  Present mode: ", m_info.presentMode,
       "\n  Buffer size:  ", m_info.imageExtent.width, "x", m_info.imageExtent.height,
       "\n  Image count:  ", m_info.imageCount,
@@ -307,6 +312,13 @@ namespace dxvk::vk {
 
     // NV-DXVK start: App Controlled FSE
     acquireFullscreenExclusive();
+    // NV-DXVK end
+
+    // NV-DXVK start: HDR output
+    {
+      std::lock_guard<dxvk::mutex> lock(m_hdrMetadataMutex);
+      m_hdrMetadataDirty = true;
+    }
     // NV-DXVK end
 
     // Acquire images and create views
@@ -538,13 +550,32 @@ namespace dxvk::vk {
       // which has similar properties to the preferred one
       DxvkFormatFlags prefFlags = imageFormatInfo(pDesired[0].format)->flags;
 
-      for (uint32_t j = 0; j < numSupported; j++) {
-        auto currFlags = imageFormatInfo(pSupported[j].format)->flags;
+      // NV-DXVK start: HDR output
+      // The fallback stays in the preferred color space, then tries the other HDR color space,
+      // then sRGB, so an SDR swap chain is never given an HDR color space or the reverse.
+      const VkColorSpaceKHR preferredSpace = pDesired[0].colorSpace;
+      VkColorSpaceKHR otherHdrSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 
-        if ((currFlags & DxvkFormatFlag::ColorSpaceSrgb)
-         == (prefFlags & DxvkFormatFlag::ColorSpaceSrgb))
-          return pSupported[j];
+      if (preferredSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) {
+        otherHdrSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+      } else if (preferredSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+        otherHdrSpace = VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
       }
+
+      const VkColorSpaceKHR fallbackSpaces[] = { preferredSpace, otherHdrSpace, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
+
+      for (const VkColorSpaceKHR colorSpace : fallbackSpaces) {
+        for (uint32_t j = 0; j < numSupported; j++) {
+          auto currFlags = imageFormatInfo(pSupported[j].format)->flags;
+
+          if (pSupported[j].colorSpace == colorSpace
+           && (currFlags & DxvkFormatFlag::ColorSpaceSrgb)
+           == (prefFlags & DxvkFormatFlag::ColorSpaceSrgb)) {
+            return pSupported[j];
+          }
+        }
+      }
+      // NV-DXVK end
     }
     
     // Otherwise, fall back to the first supported format
@@ -701,6 +732,36 @@ namespace dxvk::vk {
     }
 
     return result;
+  }
+  // NV-DXVK end
+
+  // NV-DXVK start: HDR output
+  void Presenter::setHdrMetadata(const VkHdrMetadataEXT& metadata) {
+    std::lock_guard<dxvk::mutex> lock(m_hdrMetadataMutex);
+
+    m_hdrMetadata = metadata;
+    m_hdrMetadata.pNext = nullptr;
+    m_hdrMetadataDirty = true;
+  }
+
+  void Presenter::applyHdrMetadata() {
+    std::lock_guard<dxvk::mutex> lock(m_hdrMetadataMutex);
+
+    if (!m_hdrMetadataDirty || m_swapchain == VK_NULL_HANDLE) {
+      return;
+    }
+
+    m_hdrMetadataDirty = false;
+
+    if (m_hdrMetadata.sType != VK_STRUCTURE_TYPE_HDR_METADATA_EXT || !m_device.features.hdrMetadata) {
+      return;
+    }
+
+    sendHdrMetadata(m_hdrMetadata);
+  }
+
+  void Presenter::sendHdrMetadata(const VkHdrMetadataEXT& metadata) {
+    m_vkd->vkSetHdrMetadataEXT(m_vkd->device(), 1, &m_swapchain, &metadata);
   }
   // NV-DXVK end
 }

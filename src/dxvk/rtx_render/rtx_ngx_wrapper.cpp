@@ -800,11 +800,14 @@ namespace dxvk
                                   VkCommandBuffer commandList,
                                   uint32_t displayOutSize[2],
                                   VkFormat outputFormat,
+                                  bool colorBuffersHdr,
                                   bool litePreset) {
     if (m_parameters == nullptr || commandList == VK_NULL_HANDLE) {
       Logger::err("Cannot create DLFG without NGX parameters and a command buffer.");
       return false;
     }
+
+    m_colorBuffersHdr = colorBuffersHdr;
 
     NVSDK_NGX_DLSSG_Create_Params createParams = { };
     createParams.Width = displayOutSize[0];
@@ -952,7 +955,7 @@ namespace dxvk
     decomposeProjection(viewToProjection, consts.cameraAspectRatio, consts.cameraFOV, consts.cameraNear, consts.cameraFar, shearX, shearY, isLHS, isReverseZ);
 
     //consts.numberOfFramesToGenerate = 1;  // xxxnsubtil: this doesn't do anything, each eval call always generates one frame only
-    consts.colorBuffersHDR = false;
+    consts.colorBuffersHDR = m_colorBuffersHdr;
     // The depth is rasterized with this camera's projection, so it shares the projection's convention.
     consts.depthInverted = isReverseZ;
     consts.cameraMotionIncluded = true;

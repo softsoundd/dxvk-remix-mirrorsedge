@@ -334,6 +334,9 @@ namespace dxvk {
     std::unique_ptr<NGXDLFGContext> m_dlfgContext = nullptr;
     std::atomic<bool> m_hasDLFGFailed = { false };
     uint32_t m_currentDisplaySize[2] = { 0,0 };
+    // The feature is created for one swap chain format and color range.
+    VkFormat m_currentOutputFormat = VK_FORMAT_UNDEFINED;
+    bool m_currentOutputHdr = false;
     bool m_contextDirty = true;
     
     DxvkDLFGCommandListArray m_dlfgEvalCommandLists;

@@ -181,6 +181,11 @@ namespace dxvk {
     bool                      m_gammaRampApplied = false;
     // NV-DXVK end
 
+    // NV-DXVK start: HDR output
+    // Holds the HDR metadata last given to the presenter, so it is only sent again when it changes.
+    VkHdrMetadataEXT          m_hdrMetadata = { };
+    // NV-DXVK end
+
     Rc<hud::Hud>              m_hud;
 
     std::vector<Com<D3D9Surface, false>> m_backBuffers;
@@ -253,6 +258,11 @@ namespace dxvk {
         BOOL                      Vsync);
 
     void CreatePresenter();
+
+    // NV-DXVK start: HDR output
+    // Tells the HDR output which swap chain the presenter created, and sends it HDR metadata when it is HDR.
+    void UpdateHdrOutput();
+    // NV-DXVK end
 
     void CreateRenderTargetViews();
 

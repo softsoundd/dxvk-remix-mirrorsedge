@@ -1,0 +1,92 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/hdr/hdr_output_args.h"
+
+// This is the swap chain encode of the HDR intermediate. It matches RenoDX's SwapChainPass with the
+// Mirror's Edge mod's configuration: gamma 2.2 decoding, BT.2020 clamp, UI white scaling,
+// a hue-keeping clamp at the peak, then scRGB or PQ with a 10-bit dither.
+// See documentation/Hdr.md, "Encode pass".
+
+static const float3x3 kBt709ToBt2020 = float3x3(
+  0.6274039f, 0.3292830f, 0.0433131f,
+  0.0690973f, 0.9195404f, 0.0113623f,
+  0.0163914f, 0.0880133f, 0.8955953f);
+
+static const float3x3 kBt2020ToBt709 = float3x3(
+   1.6604910f, -0.5876411f, -0.0728499f,
+  -0.1245505f,  1.1328999f, -0.0083494f,
+  -0.0181508f, -0.1005789f,  1.1187297f);
+
+// Keeps the sign, so colours outside BT.709 survive the decode.
+float3 hdrDecodeGamma22(float3 encoded)
+{
+  return sign(encoded) * pow(abs(encoded), 2.2f);
+}
+
+float3 hdrEncodePq(float3 nits)
+{
+  const float m1 = 2610.0f / 16384.0f;
+  const float m2 = 128.0f * (2523.0f / 4096.0f);
+  const float c1 = 3424.0f / 4096.0f;
+  const float c2 = 32.0f * (2413.0f / 4096.0f);
+  const float c3 = 32.0f * (2392.0f / 4096.0f);
+
+  const float3 y = saturate(nits / 10000.0f);
+  const float3 ym1 = pow(y, m1);
+  return pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), m2);
+}
+
+// Returns the same hash RenoDX dithers with.
+float hdrDitherNoise(float2 pixel)
+{
+  return frac(sin(dot(pixel, float2(12.9898f, 78.233f))) * 43758.5453f);
+}
+
+float3 hdrEncodeOutput(float3 encoded, float2 pixel, HdrOutputPushConstants args)
+{
+  // The colour is clipped to BT.2020, the widest gamut either encoding carries.
+  const float3 bt2020 = max(mul(kBt709ToBt2020, hdrDecodeGamma22(encoded)), 0.0f) * args.uiWhiteNits;
+  float3 nits = args.encoding == HDR_OUTPUT_ENCODING_PQ ? bt2020 : mul(kBt2020ToBt709, bt2020);
+
+  const float maxChannel = max(max(max(nits.r, nits.g), nits.b), args.peakNits);
+  nits *= args.peakNits / maxChannel;
+
+  if (args.encoding != HDR_OUTPUT_ENCODING_PQ)
+  {
+    return nits / 80.0f;
+  }
+
+  float3 pq = hdrEncodePq(nits);
+
+  if (args.dither)
+  {
+    // A 12-bit amplitude on 10-bit codes, as RenoDX's default dither has.
+    const float maxCode = 1023.0f;
+    const float strength = 4095.0f;
+    const float noise = (hdrDitherNoise(pixel) - 0.5f) / maxCode;
+    pq = round(max(pq * maxCode + noise * strength, 0.0f)) / maxCode;
+  }
+
+  return pq;
+}

@@ -338,7 +338,20 @@ namespace dxvk {
 
     index = m_imageIndex;
 
+    applyHdrMetadata();
+
     return m_acquireStatus;
+  }
+
+  void DxvkFSRFGPresenter::sendHdrMetadata(const VkHdrMetadataEXT& metadata) {
+    if (!m_proxyActive) {
+      vk::Presenter::sendHdrMetadata(metadata);
+      return;
+    }
+
+    if (m_setHdrMetadata != nullptr) {
+      m_setHdrMetadata(m_vkd->device(), 1, &m_swapchain, &metadata);
+    }
   }
 
   VkResult DxvkFSRFGPresenter::presentImage(std::atomic<VkResult>* presentStatus,
@@ -560,7 +573,14 @@ namespace dxvk {
     m_queuePresent = functions.pOutQueuePresentKHR;
     m_destroySwapchain = functions.pOutDestroySwapchainFFXAPI;
     m_presentCount = functions.pOutGetLastPresentCountFFXAPI;
+    m_setHdrMetadata = functions.pOutSetHdrMetadataEXT;
     m_proxyFrameCount = 0;
+
+    // A new proxy gets the HDR metadata at its first acquire, as a new base swapchain does.
+    {
+      std::lock_guard<dxvk::mutex> metadataLock(m_hdrMetadataMutex);
+      m_hdrMetadataDirty = true;
+    }
 
     uint32_t imageCount = 0;
     status = functions.pOutGetSwapchainImagesKHR(m_vkd->device(), m_swapchain, &imageCount, nullptr);
@@ -628,6 +648,7 @@ namespace dxvk {
 
     Logger::info(str::format("FSR: Created the frame generation swapchain:",
       "\n  Format:        ", m_info.format.format,
+      "\n  Color space:   ", m_info.format.colorSpace,
       "\n  Present mode:  ", m_info.presentMode,
       "\n  Buffer size:   ", m_info.imageExtent.width, "x", m_info.imageExtent.height,
       "\n  Image count:   ", m_info.imageCount,
@@ -690,6 +711,7 @@ namespace dxvk {
     m_queuePresent = nullptr;
     m_destroySwapchain = nullptr;
     m_presentCount = nullptr;
+    m_setHdrMetadata = nullptr;
     m_proxyFrameCount = 0;
 
     m_lastInputs.reset();
@@ -894,6 +916,11 @@ namespace dxvk {
       desired.flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
     }
 
+    if (m_info.format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ||
+        m_info.format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) {
+      desired.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
+    }
+
     // A HUD-less image in the swapchain's own format needs no declaration.
     if (hudless != nullptr && hudless->imageInfo().format != m_info.format.format) {
       desired.hudlessFormat = hudless->imageInfo().format;
@@ -950,7 +977,6 @@ namespace dxvk {
     FsrApi& api = FsrApi::get();
     DxvkFSRFrameGen& frameGen = m_dxvkDevice->getCommon()->metaFSRFrameGen();
 
-    // The swapchain presents sRGB colour, so the HDR flag stays off.
     ffx::CreateContextDescFrameGeneration createDesc;
     createDesc.flags = config.flags;
     createDesc.displaySize = { m_info.imageExtent.width, m_info.imageExtent.height };
@@ -1038,6 +1064,7 @@ namespace dxvk {
                              (config.flags & FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT) != 0 ? ", on its own compute queue" : ", on the rendering queue",
                              (config.flags & FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED) != 0 ? ", inverted depth" : "",
                              (config.flags & FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE) != 0 ? ", infinite far plane" : "",
+                             (config.flags & FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE) != 0 ? ", HDR" : "",
                              config.hudlessFormat != VK_FORMAT_UNDEFINED ? ", HUD-less image in its own format" : "",
                              (config.flags & FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING) != 0 ? ", debug checker" : "", "."));
 

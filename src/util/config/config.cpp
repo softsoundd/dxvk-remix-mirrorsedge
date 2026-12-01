@@ -122,10 +122,12 @@ namespace dxvk {
     }} },
     /* Mirror's Edge (2008): invariant position,  *
      * so depth matches between passes with       *
-     * float depth                                */
+     * float depth. HDR replaces its post-        *
+     * processing shaders on HDR displays         */
     { R"(\\MirrorsEdge\.exe$)", {{
       { "rtx.d3d9.ue3EngineMode",                                    "True" },
       { "d3d9.invariantPosition",                                    "True" },
+      { "rtx.hdr.mirrorsEdge.enable",                                "True" },
     }} },
     /* Star Wars Battlefront (2015)               */
     { R"(\\starwarsbattlefront(trial)?\.exe$)", {{

@@ -126,6 +126,10 @@ namespace dxvk {
     // The merge applies them again.
     // Overlay is not part of this inverse.
     bool linearizeInput = false;
+    // Set when the colour is the HDR pipeline's intermediate, gamma 2.2 with highlights above 1.
+    // Linearizing decodes that curve in place of the one above.
+    // The merge encodes it again ahead of the transform above, without a clip at 1.
+    bool hdrIntermediate = false;
   };
 
   // Describes how the game encodes the scene depth, as the D3D9 capture measures it.
@@ -272,6 +276,11 @@ namespace dxvk {
       }
     }
 
+    // True when the colour source holds linear scene colour rather than display-encoded output.
+    // HDR renders the game's 8-bit targets in 16-bit float, and those stay display-encoded,
+    // so a float format only means linear colour ahead of the game's post chain then.
+    bool isLinearColorSource(const Rc<DxvkImage>& image, bool prePostProcess) const;
+
     // Runs the passthrough pipeline at the injection point. targetImage is the game's color
     // target DLSS reads from and writes back to, sceneDepthImage the depth-stencil image
     // identified by the D3D9 layer as holding the scene depth this frame (may be null, in
@@ -395,7 +404,7 @@ namespace dxvk {
     // generation.
     void captureDepthSnapshot(RtxContext* ctx, const Rc<DxvkImage>& sceneDepthImage);
 
-    // Copies the pre-UI backbuffer into this frame's HUD-less slot.
+    // Copies the pre-UI backbuffer into this frame's HUD-less slot, encoded as the swap chain presents it.
     // Late injection calls this from dispatch.
     // Pre-post injection calls it on the first draw after the scene blit.
     // Frame end calls it when that draw never comes.
@@ -650,6 +659,8 @@ namespace dxvk {
     // Undoes the late composite's gamma on m_colorInput before Super Resolution.
     // The merge pass encodes it again afterwards.
     void linearizeLateColorInput(RtxContext* ctx, DxvkBarrierSet& barriers);
+    // Linearizes the HDR intermediate for the upscalers that take colour as it comes, since the merge pass encodes it.
+    void linearizeHdrIntermediateInput(RtxContext* ctx, DxvkBarrierSet& barriers);
     // Replaces the passthrough constant buffer with only the colour-transform fields.
     void uploadNgxColorTransformConstants(RtxContext* ctx, bool linearize);
     void dispatchSceneColorDebug(RtxContext* ctx, DxvkBarrierSet& barriers);
@@ -762,7 +773,8 @@ namespace dxvk {
     float m_motionBlurNearPlane = 0.0f;
     float m_motionBlurFarPlane = 0.0f;
 
-    // HUD-less copies of the pre-UI backbuffer, in the backbuffer's format.
+    // HUD-less copies of the pre-UI backbuffer, in the backbuffer's format, or in the swap chain's when HDR
+    // changed the back buffer's format or the swap chain's encoding.
     // The current slot's view is handed to the presenter at dispatch and filled later that frame.
     Resources::ResourceQueue m_hudlessQueue;
 

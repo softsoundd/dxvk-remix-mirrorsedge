@@ -267,11 +267,13 @@ namespace dxvk {
       Success,
     } EvaluateResult;
 
+    // Set colorBuffersHdr when the swap chain is HDR, so the color buffers hold PQ-encoded HDR10.
     bool initialize(
       Rc<DxvkContext> renderContext,
       VkCommandBuffer commandList,
       uint32_t displayOutSize[2],
       VkFormat outputFormat,
+      bool colorBuffersHdr,
       bool litePreset
       );
 
@@ -308,6 +310,7 @@ namespace dxvk {
 
   private:
     NVSDK_NGX_Handle* m_feature = nullptr;
+    bool m_colorBuffersHdr = false;
   };
 #endif // NVSDK_NGX_DEFS_DLSSG_H
 

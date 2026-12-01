@@ -34,6 +34,9 @@
 #include "dxvk_renderpass.h"
 #include "dxvk_unbound.h"
 #include "rtx_render/rtx_resources.h"
+// NV-DXVK start: HDR output
+#include "rtx_render/rtx_hdr.h"
+// NV-DXVK end
 #include "rtx_render/rtx_ngx_wrapper.h"
 #include "rtx_render/rtx_ngx_passthrough.h"
 #include "rtx_render/rtx_dlfg.h"
@@ -127,6 +130,12 @@ namespace dxvk {
     RtxNgxPassthrough& metaNgxPassthrough() {
       return m_ngxPassthrough.get();
     }
+
+    // NV-DXVK start: HDR output
+    RtxHdr& metaHdr() {
+      return m_hdr.get();
+    }
+    // NV-DXVK end
 
     DxvkDLSS& metaDLSS() {
       return m_dlss.get();
@@ -245,6 +254,9 @@ namespace dxvk {
     // RTX Shaders
     Active<NGXContext>                      m_ngxContext;
     Active<RtxNgxPassthrough>               m_ngxPassthrough;
+    // NV-DXVK start: HDR output
+    Active<RtxHdr>                          m_hdr;
+    // NV-DXVK end
     Active<DxvkDLFG>                        m_dlfg;
     Active<DxvkDLSS>                        m_dlss;
     Active<DlssNeuralRendering>             m_dlssNeuralRendering;

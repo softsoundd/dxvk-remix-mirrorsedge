@@ -265,6 +265,9 @@ namespace dxvk {
     bool dispatchPrepare(const DxvkFrameInterpolationInfo& inputs, const DxvkFSRFrameGen::Settings& settings,
                          uint32_t flags, bool reset, VkSemaphore& presentWait);
 
+    // The proxy takes HDR metadata through FSR's replacement function rather than the Vulkan one.
+    void sendHdrMetadata(const VkHdrMetadataEXT& metadata) override;
+
     // FSR calls this from inside the present, on the thread that presents.
     static uint32_t frameGenerationCallback(ffxDispatchDescFrameGeneration* pParams, void* pUserContext);
 
@@ -282,6 +285,7 @@ namespace dxvk {
     // Hold FSR's replacements for the Vulkan swapchain functions.
     PFN_vkAcquireNextImageKHR m_acquireNextImage = nullptr;
     PFN_vkQueuePresentKHR m_queuePresent = nullptr;
+    PFN_vkSetHdrMetadataEXT m_setHdrMetadata = nullptr;
     void (*m_destroySwapchain)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*, void*) = nullptr;
     // Returns how many images FSR has presented to the window through the proxy.
     uint64_t (*m_presentCount)(VkSwapchainKHR) = nullptr;

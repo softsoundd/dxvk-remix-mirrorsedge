@@ -92,7 +92,11 @@ namespace dxvk {
 // NV-DXVK start: unbound light indices
     , m_state          ( Direct3DState9 { D3D9CapturableState{ static_cast<uint32_t>(std::max(m_d3d9Options.maxEnabledLights, 0)) } } )
 // NV-DXVK end
-    , m_rtx            ( this ) {
+    , m_rtx            ( this )
+// NV-DXVK start: HDR content
+    , m_hdr            ( this )
+// NV-DXVK end
+  {
     // If we can SWVP, then we use an extended constant set
     // as SWVP has many more slots available than HWVP.
     bool canSWVP = CanSWVP();
@@ -793,7 +797,12 @@ namespace dxvk {
     if (unlikely(srcTextureInfo->Desc()->Format != dstTextureInfo->Desc()->Format))
       return D3DERR_INVALIDCALL;
 
-    const DxvkFormatInfo* formatInfo = imageFormatInfo(dstTextureInfo->GetFormatMapping().FormatColor);
+    // NV-DXVK start: HDR render target upgrade
+    // The source holds texels of the D3D9 format, which a destination HDR renders in 16-bit float no longer has.
+    const bool dstUpgraded = dstTextureInfo->IsFormatUpgraded();
+    const VkFormat srcVkFormat = srcTextureInfo->GetFormatMapping().FormatColor;
+    const DxvkFormatInfo* formatInfo = imageFormatInfo(dstUpgraded ? srcVkFormat : dstTextureInfo->GetFormatMapping().FormatColor);
+    // NV-DXVK end
 
     VkOffset3D srcBlockOffset = { 0u, 0u, 0u };
     VkOffset3D dstOffset = { 0u, 0u, 0u };
@@ -858,17 +867,23 @@ namespace dxvk {
 
     Rc<DxvkImage>  dstImage  = dstTextureInfo->GetImage();
 
-    EmitCs([
-      cDstImage   = std::move(dstImage),
-      cSrcSlice   = slice.slice,
-      cDstLayers  = dstSubresource,
-      cDstOffset  = dstOffset,
-      cCopyExtent = copyExtent
-    ] (DxvkContext* ctx) {
-      ctx->copyBufferToImage(
-        cDstImage, cDstLayers, cDstOffset, cCopyExtent,
-        cSrcSlice.buffer(), cSrcSlice.offset(), 0, 0);
-    });
+    // NV-DXVK start: HDR render target upgrade
+    if (dstUpgraded) {
+      EmitUploadToUpgradedImage(dstImage, dstSubresource, dstOffset, copyExtent, slice.slice, srcVkFormat);
+    } else {
+      EmitCs([
+        cDstImage   = std::move(dstImage),
+        cSrcSlice   = slice.slice,
+        cDstLayers  = dstSubresource,
+        cDstOffset  = dstOffset,
+        cCopyExtent = copyExtent
+      ] (DxvkContext* ctx) {
+        ctx->copyBufferToImage(
+          cDstImage, cDstLayers, cDstOffset, cCopyExtent,
+          cSrcSlice.buffer(), cSrcSlice.offset(), 0, 0);
+      });
+    }
+    // NV-DXVK end
 
     dstTextureInfo->SetWrittenByGPU(dst->GetSubresource(), true);
 
@@ -895,7 +910,12 @@ namespace dxvk {
       return D3DERR_INVALIDCALL;
 
     const Rc<DxvkImage> dstImage  = dstTexInfo->GetImage();
-    const DxvkFormatInfo* formatInfo = imageFormatInfo(dstTexInfo->GetFormatMapping().FormatColor);
+    // NV-DXVK start: HDR render target upgrade
+    // The source holds texels of the D3D9 format, which a destination HDR renders in 16-bit float no longer has.
+    const bool dstUpgraded = dstTexInfo->IsFormatUpgraded();
+    const VkFormat srcVkFormat = srcTexInfo->GetFormatMapping().FormatColor;
+    const DxvkFormatInfo* formatInfo = imageFormatInfo(dstUpgraded ? srcVkFormat : dstTexInfo->GetFormatMapping().FormatColor);
+    // NV-DXVK end
     uint32_t mipLevels   = std::min(srcTexInfo->Desc()->MipLevels, dstTexInfo->Desc()->MipLevels);
     uint32_t arraySlices = std::min(srcTexInfo->Desc()->ArraySize, dstTexInfo->Desc()->ArraySize);
 
@@ -950,18 +970,24 @@ namespace dxvk {
         scaledAlignedBoxExtent.height = std::min<uint32_t>(texLevelExtent.height, scaledAlignedBoxExtent.height);
         scaledAlignedBoxExtent.depth  = std::min<uint32_t>(texLevelExtent.depth, scaledAlignedBoxExtent.depth);
 
-        EmitCs([
-          cDstImage  = dstImage,
-          cSrcSlice  = slice.slice,
-          cDstLayers = dstLayers,
-          cExtent    = scaledAlignedBoxExtent,
-          cOffset    = scaledBoxOffset
-        ] (DxvkContext* ctx) {
-          ctx->copyBufferToImage(
-            cDstImage,  cDstLayers,
-            cOffset, cExtent,
-            cSrcSlice.buffer(), cSrcSlice.offset(), 0, 0);
-        });
+        // NV-DXVK start: HDR render target upgrade
+        if (dstUpgraded) {
+          EmitUploadToUpgradedImage(dstImage, dstLayers, scaledBoxOffset, scaledAlignedBoxExtent, slice.slice, srcVkFormat);
+        } else {
+          EmitCs([
+            cDstImage  = dstImage,
+            cSrcSlice  = slice.slice,
+            cDstLayers = dstLayers,
+            cExtent    = scaledAlignedBoxExtent,
+            cOffset    = scaledBoxOffset
+          ] (DxvkContext* ctx) {
+            ctx->copyBufferToImage(
+              cDstImage,  cDstLayers,
+              cOffset, cExtent,
+              cSrcSlice.buffer(), cSrcSlice.offset(), 0, 0);
+          });
+        }
+        // NV-DXVK end
 
         dstTexInfo->SetWrittenByGPU(dstTexInfo->CalcSubresource(a, m), true);
       }
@@ -1013,6 +1039,15 @@ namespace dxvk {
       srcSubresource.arrayLayer, 1 };
 
     VkExtent3D srcExtent = srcTexInfo->GetExtentMip(src->GetMipLevel());
+
+    // NV-DXVK start: HDR render target upgrade
+    // A render target HDR renders in 16-bit float reaches the surface through an image of the D3D9 format.
+    if (srcTexInfo->IsFormatUpgraded()) {
+      srcImage = EmitDownloadFromUpgradedImage(srcImage, srcSubresourceLayers, srcExtent, dstTexInfo->GetFormatMapping().FormatColor);
+      srcFormatInfo = imageFormatInfo(srcImage->info().format);
+      srcSubresourceLayers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    }
+    // NV-DXVK end
 
     VkExtent3D texLevelExtentBlockCount = util::computeBlockCount(srcExtent, srcFormatInfo->blockSize);
     VkDeviceSize pitch = align(texLevelExtentBlockCount.width * uint32_t(srcFormatInfo->elementSize), 4);
@@ -1100,6 +1135,11 @@ namespace dxvk {
     // We may only fast path copy non identicals one way!
     // We don't know what garbage could be in the X8 data.
     bool similar = AreFormatsSimilar(srcFormat, dstFormat);
+
+    // NV-DXVK start: HDR render target upgrade
+    // A target HDR renders in 16-bit float only copies to another such target, and is otherwise blitted.
+    similar &= srcTextureInfo->IsFormatUpgraded() == dstTextureInfo->IsFormatUpgraded();
+    // NV-DXVK end
 
     // Copies are only supported on similar formats.
     fastPath &= similar;
@@ -3509,6 +3549,12 @@ namespace dxvk {
     bool newCopies = newShader && newShader->GetMeta().needsConstantCopies;
 
     m_consts[DxsoProgramTypes::PixelShader].dirty |= oldCopies || newCopies || !oldShader;
+
+    // NV-DXVK start: HDR content
+    // An HDR replacement's settings are written over the game's constants only while it is bound.
+    m_consts[DxsoProgramTypes::PixelShader].dirty |= (oldShader && oldShader->IsHdrReplacement()) ||
+                                                     (newShader && newShader->IsHdrReplacement());
+    // NV-DXVK end
     m_consts[DxsoProgramTypes::PixelShader].meta  = newShader ? newShader->GetMeta() : DxsoShaderMetaInfo();
 
     if (newShader && oldShader) {
@@ -3845,6 +3891,9 @@ namespace dxvk {
     desc.MultisampleQuality = MultisampleQuality;
     desc.IsBackBuffer       = FALSE;
     desc.IsAttachmentOnly   = TRUE;
+    // NV-DXVK start: HDR render target upgrade
+    desc.IsLockable         = Lockable;
+    // NV-DXVK end
 
     if (FAILED(D3D9CommonTexture::NormalizeTextureProperties(this, &desc)))
       return D3DERR_INVALIDCALL;
@@ -4680,8 +4729,11 @@ namespace dxvk {
 
     auto& formatMapping = pResource->GetFormatMapping();
 
+    // NV-DXVK start: HDR render target upgrade
+    // A lock exposes texels of the D3D9 format, which a render target HDR renders in 16-bit float converts from and to.
     const DxvkFormatInfo* formatInfo = formatMapping.IsValid()
-      ? imageFormatInfo(formatMapping.FormatColor) : UnsupportedFormatInfo(pResource->Desc()->Format);
+      ? imageFormatInfo(pResource->GetLockFormat()) : UnsupportedFormatInfo(pResource->Desc()->Format);
+    // NV-DXVK end
 
     auto subresource = pResource->GetSubresourceFromIndex(
         formatInfo->aspectMask, Subresource);
@@ -4828,6 +4880,13 @@ namespace dxvk {
               }
             });
           }
+
+          // NV-DXVK start: HDR render target upgrade
+          if (pResource->IsFormatUpgraded()) {
+            mappedImage = EmitDownloadFromUpgradedImage(mappedImage, subresourceLayers, levelExtent, pResource->GetLockFormat());
+            subresourceLayers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+          }
+          // NV-DXVK end
 
           VkFormat packedFormat = GetPackedDepthStencilFormat(desc.Format);
 
@@ -4989,7 +5048,10 @@ namespace dxvk {
     // we need to copy its contents into the image
     const DxvkBufferSliceHandle srcSlice = pResource->GetMappedSlice(Subresource);
 
-    auto formatInfo  = imageFormatInfo(image->info().format);
+    // NV-DXVK start: HDR render target upgrade
+    // The buffer holds texels of the D3D9 format, which a render target HDR renders in 16-bit float converts from.
+    auto formatInfo  = imageFormatInfo(pResource->IsFormatUpgraded() ? pResource->GetLockFormat() : image->info().format);
+    // NV-DXVK end
     auto subresource = pResource->GetSubresourceFromIndex(
       formatInfo->aspectMask, Subresource);
 
@@ -5045,20 +5107,27 @@ namespace dxvk {
         rowAlignment = pitch; // row alignment can act as the pitch parameter
       }
 
-      EmitCs([
-        cSrcSlice       = std::move(copySrcSlice),
-        cDstImage       = image,
-        cDstLayers      = dstLayers,
-        cDstLevelExtent = scaledAlignedBoxExtent,
-        cOffset         = scaledBoxOffset,
-        cRowAlignment   = rowAlignment
-      ] (DxvkContext* ctx) {
-        ctx->copyBufferToImage(
-          cDstImage,  cDstLayers,
-          cOffset, cDstLevelExtent,
-          cSrcSlice.buffer(), cSrcSlice.offset(),
-          cRowAlignment, 0);
-      });
+      // NV-DXVK start: HDR render target upgrade
+      if (pResource->IsFormatUpgraded()) {
+        EmitUploadToUpgradedImage(image, dstLayers, scaledBoxOffset, scaledAlignedBoxExtent,
+                                  copySrcSlice, pResource->GetLockFormat(), rowAlignment);
+      } else {
+        EmitCs([
+          cSrcSlice       = std::move(copySrcSlice),
+          cDstImage       = image,
+          cDstLayers      = dstLayers,
+          cDstLevelExtent = scaledAlignedBoxExtent,
+          cOffset         = scaledBoxOffset,
+          cRowAlignment   = rowAlignment
+        ] (DxvkContext* ctx) {
+          ctx->copyBufferToImage(
+            cDstImage,  cDstLayers,
+            cOffset, cDstLevelExtent,
+            cSrcSlice.buffer(), cSrcSlice.offset(),
+            cRowAlignment, 0);
+        });
+      }
+      // NV-DXVK end
 
       // NV-DXVK start: This is needed to avoid race condition with texture uploads (similar to FlushBuffer)
       ConsiderFlush(GpuFlushType::ImplicitWeakHint);
@@ -5642,6 +5711,16 @@ namespace dxvk {
       auto shader = GetCommonShader(Shader);
       floatCount = std::max(floatCount, shader->GetMaxDefinedConstant());
     }
+
+    // NV-DXVK start: HDR content
+    // The game's constant count does not reach the registers an HDR replacement reads its settings from.
+    const bool hdrReplacement = ShaderStage == DxsoProgramType::PixelShader &&
+                                GetCommonShader(Shader) != nullptr && GetCommonShader(Shader)->IsHdrReplacement();
+    if (hdrReplacement) {
+      floatCount = std::max(floatCount, hdr::kInjectionFirstRegister + hdr::kInjectionRegisterCount);
+    }
+    // NV-DXVK end
+
     floatCount = std::min(constSet.meta.maxConstIndexF, floatCount);
 
     const uint32_t intRange = caps::MaxOtherConstants * sizeof(Vector4i);
@@ -5696,6 +5775,18 @@ namespace dxvk {
     // in the mapped upload copy only - the staged game state is never modified. (Not wired
     // into the SWVP path: the passthrough mode targets UE3 titles, which use HWVP.)
     m_rtx.PatchNgxScreenPositionScaleBias(ShaderStage, dst->fConsts, floatCount);
+    // NV-DXVK end
+
+    // NV-DXVK start: HDR content
+    // The settings go into the upload copy only, like the patch above, so the game's own constants are untouched.
+    if (hdrReplacement && floatCount > hdr::kInjectionFirstRegister) {
+      ShaderInjectData injection = m_hdr.injection();
+      injection.render_to_texture = m_hdrRenderToTexture;
+
+      const uint32_t registerCount = std::min(floatCount - hdr::kInjectionFirstRegister, hdr::kInjectionRegisterCount);
+      std::memcpy(reinterpret_cast<Vector4*>(dst->fConsts) + hdr::kInjectionFirstRegister,
+                  &injection, registerCount * sizeof(Vector4));
+    }
     // NV-DXVK end
   }
 
@@ -6196,6 +6287,12 @@ namespace dxvk {
       attachments.color[i] = {
         m_state.renderTargets[i]->GetRenderTargetView(srgb),
         m_state.renderTargets[i]->GetRenderTargetLayout() };
+
+      // NV-DXVK start: HDR render target upgrade
+      if (unlikely(srgb && m_state.renderTargets[i]->GetCommonTexture()->IsFormatUpgraded())) {
+        ONCE(Logger::warn("D3D9DeviceEx: The game writes sRGB to a render target that HDR renders in 16-bit float, which stores the colour linearly instead."));
+      }
+      // NV-DXVK end
     }
 
     if (m_state.depthStencil != nullptr) {
@@ -6598,6 +6695,12 @@ namespace dxvk {
     D3D9CommonTexture* commonTex =
       GetCommonTexture(m_state.textures[StateSampler]);
 
+    // NV-DXVK start: HDR render target upgrade
+    if (unlikely(srgb && commonTex->IsFormatUpgraded())) {
+      ONCE(Logger::warn("D3D9DeviceEx: The game samples a render target that HDR renders in 16-bit float with sRGB decoding, which it reads linearly instead."));
+    }
+    // NV-DXVK end
+
     EmitCs([
       cSlot = slot,
       cImageView = commonTex->GetSampleView(srgb)
@@ -6794,17 +6897,39 @@ namespace dxvk {
         UpdateFetch4SpecConstant(fetch4);
     };
 
+    // NV-DXVK start: HDR content
+    // Samplers bound for this draw only, which hold a 2D texture sampled without fetch4 or depth comparison.
+    uint32_t hdrSamplers = 0;
+    // NV-DXVK end
+
     if (likely(UseProgrammablePS())) {
+      // NV-DXVK start: HDR content
+      const D3D9CommonShader* pixelShader = GetCommonShader(m_state.pixelShader);
+      uint32_t hdrSamplerTypeBits = 0;
+
+      if (unlikely(pixelShader->IsHdrReplacement())) {
+        hdrSamplers = PrepareHdrReplacementDraw(pixelShader->GetHdrRole());
+
+        for (uint32_t i : bit::BitMask(hdrSamplers)) {
+          hdrSamplerTypeBits |= 0b11u << (2 * i);
+        }
+      }
+      // NV-DXVK end
+
       UploadConstants<DxsoProgramTypes::PixelShader>();
 
       const uint32_t psTextureMask = usedTextureMask & ((1u << caps::MaxTexturesPS) - 1u);
-      const uint32_t fetch4        = m_fetch4             & psTextureMask;
+      // NV-DXVK start: HDR content
+      const uint32_t fetch4        = m_fetch4             & psTextureMask & ~hdrSamplers;
+      // NV-DXVK end
       const uint32_t projected     = m_projectionBitfield & psTextureMask;
 
       const auto& programInfo = GetCommonShader(m_state.pixelShader)->GetInfo();
 
       if (programInfo.majorVersion() >= 2)
-        UpdateSamplerTypes(m_d3d9Options.forceSamplerTypeSpecConstants ? m_textureTypes : 0u, 0u, fetch4);
+        // NV-DXVK start: HDR content
+        UpdateSamplerTypes(m_d3d9Options.forceSamplerTypeSpecConstants ? (m_textureTypes & ~hdrSamplerTypeBits) : 0u, 0u, fetch4);
+        // NV-DXVK end
       else
         UpdateSamplerTypes(m_textureTypes, programInfo.minorVersion() >= 4 ? 0u : projected, fetch4); // For implicit samplers...
 
@@ -6819,7 +6944,9 @@ namespace dxvk {
       UpdateFixedFunctionPS();
     }
 
-    const uint32_t depthTextureMask = m_depthTextures & usedTextureMask;
+    // NV-DXVK start: HDR content
+    const uint32_t depthTextureMask = m_depthTextures & usedTextureMask & ~hdrSamplers;
+    // NV-DXVK end
     if (depthTextureMask != m_lastSamplerDepthMode)
       UpdateSamplerDepthModeSpecConstant(depthTextureMask);
 
@@ -8050,6 +8177,12 @@ namespace dxvk {
 
   HRESULT D3D9DeviceEx::InitialReset(D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX* pFullscreenDisplayMode) {
     ScopedCpuProfileZone();
+
+    // NV-DXVK start: HDR content
+    // The launch is decided before the back buffers exist, since it sets their format.
+    m_hdr.decideLaunch(pPresentationParameters->hDeviceWindow != nullptr ? pPresentationParameters->hDeviceWindow : m_window);
+    // NV-DXVK end
+
     HRESULT hr = ResetSwapChain(pPresentationParameters, pFullscreenDisplayMode);
     if (FAILED(hr))
       return hr;
@@ -8063,6 +8196,157 @@ namespace dxvk {
 
     return D3D_OK;
   }
+
+
+  // NV-DXVK start: HDR content
+  void D3D9DeviceEx::UpdateHdrInjection() {
+    if (m_hdr.updateInjection()) {
+      m_consts[DxsoProgramTypes::PixelShader].dirty = true;
+    }
+
+    m_hdrToneMapTarget = nullptr;
+  }
+
+
+  uint32_t D3D9DeviceEx::PrepareHdrReplacementDraw(hdr::ReplacementRole Role) {
+    D3D9Surface* rt = m_state.renderTargets[0].ptr();
+    D3D9CommonTexture* target = rt != nullptr ? rt->GetCommonTexture() : nullptr;
+
+    if (Role == hdr::ReplacementRole::ToneMap) {
+      if (D3D9CommonTexture* exposure = GetCommonTexture(m_state.textures[hdr::kToneMapExposureSampler])) {
+        m_hdrExposureView = exposure->GetSampleView(false);
+      }
+
+      m_hdrToneMapTarget = target;
+    }
+
+    const bool exposureAvailable = m_hdrExposureView != nullptr;
+    const float renderToTexture = m_hdr.renderToTexture(target, Role, exposureAvailable);
+
+    if (Role == hdr::ReplacementRole::GammaCorrection && renderToTexture != hdr::kRenderToBackBuffer) {
+      const D3D9CommonTexture* source = GetCommonTexture(m_state.textures[0]);
+      m_hdr.logSceneCapture(target, renderToTexture, m_state.psConsts.fConsts[hdr::kGammaCorrectionInverseGammaRegister].x,
+                            source != nullptr && source == m_hdrToneMapTarget, exposureAvailable);
+    }
+
+    if (renderToTexture != m_hdrRenderToTexture) {
+      m_hdrRenderToTexture = renderToTexture;
+      m_consts[DxsoProgramTypes::PixelShader].dirty = true;
+    }
+
+    if (renderToTexture < hdr::kRenderToFloatTexture) {
+      return 0;
+    }
+
+    const auto shaderSampler = RemapStateSamplerShader(hdr::kCaptureExposureSampler);
+    const uint32_t slot = computeResourceSlotId(shaderSampler.first, DxsoBindingType::Image, uint32_t(shaderSampler.second));
+
+    EmitCs([
+      cSlot = slot,
+      cView = m_hdrExposureView
+    ](DxvkContext* ctx) mutable {
+      ctx->bindResourceView(cSlot, std::move(cView), nullptr);
+      ctx->bindResourceSampler(cSlot, ctx->getCommonObjects()->getResources().getSampler(
+        VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
+    });
+
+    // The next draw that samples the slot binds the game's texture and sampler again.
+    m_dirtyTextures |= 1u << hdr::kCaptureExposureSampler;
+    m_dirtySamplerStates |= 1u << hdr::kCaptureExposureSampler;
+
+    return 1u << hdr::kCaptureExposureSampler;
+  }
+
+
+  Rc<DxvkImage> D3D9DeviceEx::CreateHdrStagingImage(VkFormat Format, VkExtent3D Extent) {
+    DxvkImageCreateInfo info;
+    info.type        = VK_IMAGE_TYPE_2D;
+    info.format      = Format;
+    info.flags       = 0;
+    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+    info.extent      = { Extent.width, Extent.height, 1 };
+    info.numLayers   = 1;
+    info.mipLevels   = 1;
+    info.usage       = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.stages      = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    info.access      = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    info.tiling      = VK_IMAGE_TILING_OPTIMAL;
+    info.layout      = VK_IMAGE_LAYOUT_GENERAL;
+
+    return m_dxvkDevice->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                     DxvkMemoryStats::Category::AppTexture, "HDR format conversion");
+  }
+
+
+  void D3D9DeviceEx::EmitUploadToUpgradedImage(
+    const Rc<DxvkImage>&              DstImage,
+    const VkImageSubresourceLayers&   DstLayers,
+          VkOffset3D                  DstOffset,
+          VkExtent3D                  Extent,
+    const DxvkBufferSlice&            SrcSlice,
+          VkFormat                    SrcFormat,
+          VkDeviceSize                SrcRowAlignment) {
+    // The texels go into an image of their own format, and a blit converts them.
+    Rc<DxvkImage> staging = CreateHdrStagingImage(SrcFormat, Extent);
+
+    VkImageBlit blit;
+    blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    blit.srcOffsets[0]  = { 0, 0, 0 };
+    blit.srcOffsets[1]  = { int32_t(Extent.width), int32_t(Extent.height), 1 };
+    blit.dstSubresource = DstLayers;
+    blit.dstOffsets[0]  = DstOffset;
+    blit.dstOffsets[1]  = { DstOffset.x + int32_t(Extent.width), DstOffset.y + int32_t(Extent.height), DstOffset.z + 1 };
+
+    EmitCs([
+      cStaging      = std::move(staging),
+      cDstImage     = DstImage,
+      cSrcSlice     = SrcSlice,
+      cRowAlignment = SrcRowAlignment,
+      cBlit         = blit
+    ] (DxvkContext* ctx) {
+      const VkExtent3D extent = { uint32_t(cBlit.srcOffsets[1].x), uint32_t(cBlit.srcOffsets[1].y), 1 };
+      const VkComponentMapping identity = {
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+
+      ctx->copyBufferToImage(
+        cStaging, cBlit.srcSubresource, VkOffset3D { 0, 0, 0 }, extent,
+        cSrcSlice.buffer(), cSrcSlice.offset(), cRowAlignment, 0);
+      ctx->blitImage(cDstImage, identity, cStaging, identity, cBlit, VK_FILTER_NEAREST);
+    });
+  }
+
+
+  Rc<DxvkImage> D3D9DeviceEx::EmitDownloadFromUpgradedImage(
+    const Rc<DxvkImage>&              SrcImage,
+    const VkImageSubresourceLayers&   SrcLayers,
+          VkExtent3D                  Extent,
+          VkFormat                    DstFormat) {
+    Rc<DxvkImage> staging = CreateHdrStagingImage(DstFormat, Extent);
+
+    VkImageBlit blit;
+    blit.srcSubresource = SrcLayers;
+    blit.srcOffsets[0]  = { 0, 0, 0 };
+    blit.srcOffsets[1]  = { int32_t(Extent.width), int32_t(Extent.height), 1 };
+    blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    blit.dstOffsets[0]  = { 0, 0, 0 };
+    blit.dstOffsets[1]  = blit.srcOffsets[1];
+
+    EmitCs([
+      cStaging  = staging,
+      cSrcImage = SrcImage,
+      cBlit     = blit
+    ] (DxvkContext* ctx) {
+      const VkComponentMapping identity = {
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+        VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
+
+      ctx->blitImage(cStaging, identity, cSrcImage, identity, cBlit, VK_FILTER_NEAREST);
+    });
+
+    return staging;
+  }
+  // NV-DXVK end
 
   void D3D9DeviceEx::TrackBufferMappingBufferSequenceNumber(
         D3D9CommonBuffer* pResource) {

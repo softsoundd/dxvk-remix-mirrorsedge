@@ -22,6 +22,7 @@
 #include "../dxvk/rtx_render/rtx_fsr.h"
 #include "../dxvk/rtx_render/rtx_fsr_framegen.h"
 #include "../dxvk/rtx_render/rtx_camera.h"
+#include "../dxvk/rtx_render/rtx_hdr_helpers.h"
 // NV-DXVK start: draw disposition statistics
 #include "../dxvk/rtx_render/rtx_gpu_pass_timer.h"
 // NV-DXVK end
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <shared_mutex>
 #include <sstream>
@@ -5316,10 +5318,13 @@ namespace dxvk {
 
     const uint32_t rtSamplerMask = m_parent->GetActiveRTTextures() & m_parent->m_psShaderMasks.samplerMask;
 
-    // Plain scene geometry (into the scene color, no render-target textures sampled) would
-    // flood the log; the interesting flow is everything else: post passes, composites, UI
+    // Scene geometry that samples no render target would flood the log, whether it goes into the scene color
+    // or, depth tested, into a scene capture's target. The interesting flow is everything else, such as
+    // post passes, composites and UI.
     const bool rtIsSceneColor = m_ngxSceneColorImage != nullptr && renderTargetImage == m_ngxSceneColorImage.ptr();
-    if (rtIsSceneColor && rtSamplerMask == 0)
+    const bool rtIsBackbuffer = m_ngxFrameBackbufferImage != nullptr && renderTargetImage == m_ngxFrameBackbufferImage.ptr();
+    const bool depthTested = d3d9State().renderStates[D3DRS_ZENABLE] != D3DZB_FALSE;
+    if (rtSamplerMask == 0 && (rtIsSceneColor || (depthTested && !rtIsBackbuffer)))
       return;
 
     m_ngxPostChainDumpLinesThisFrame++;
@@ -5342,6 +5347,13 @@ namespace dxvk {
                         " st=", int(d3d9State().renderStates[D3DRS_STENCILENABLE]),
                         " ab=", int(d3d9State().renderStates[D3DRS_ALPHABLENDENABLE]),
                         " kind=", classifyNgxPassForDump(rtSamplerMask, renderTargetImage));
+
+    // The CRC32 the HDR shader hash log names pixel shaders by.
+    if (const D3D9CommonShader* pixelShader = GetCommonShader(d3d9State().pixelShader)) {
+      const std::vector<uint8_t>& bytecode = pixelShader->GetBytecode();
+      line += str::format(" ps=0x", std::hex, std::uppercase, std::setw(8), std::setfill('0'),
+                          hdr::crc32(bytecode.data(), bytecode.size()));
+    }
 
     for (const uint32_t i : bit::BitMask(rtSamplerMask)) {
       D3D9CommonTexture* texture = GetCommonTexture(d3d9State().textures[i]);
@@ -6877,7 +6889,8 @@ namespace dxvk {
           extent.height < m_ngxSceneViewport.Y + m_ngxSceneViewport.Height)
         continue;
 
-      const bool isFloat = RtxNgxPassthrough::isHdrColorFormat(image->info().format);
+      // A render target HDR upgraded to float still holds display-encoded colour.
+      const bool isFloat = RtxNgxPassthrough::isHdrColorFormat(image->info().format) && !texture->IsFormatUpgraded();
       const uint64_t area = uint64_t(extent.width) * extent.height;
       if (best == nullptr || (isFloat && !bestIsFloat) || (isFloat == bestIsFloat && area > bestArea)) {
         best = image;

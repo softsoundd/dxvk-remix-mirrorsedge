@@ -2346,6 +2346,11 @@ namespace dxvk {
       ImGui::Unindent();
     }
 
+    if (RemixGui::CollapsingHeader("HDR", collapsingHeaderClosedFlags)) {
+      ImGui::Indent();
+      common->metaHdr().showImguiSettings();
+      ImGui::Unindent();
+    }
 
     ImGui::PopItemWidth();
   }

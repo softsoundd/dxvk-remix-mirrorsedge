@@ -162,6 +162,14 @@ namespace dxvk {
           ImGui::EndTabItem();
         }
 
+        RtxHdr& hdr = ctx->getCommonObjects()->metaHdr();
+        if (hdr.hasContent() && ImGui::BeginTabItem("HDR", nullptr, tab_item_flags)) {
+          beginTabChild("##tab_child_hdr");
+          hdr.showImguiUserSettings();
+          endTabChild();
+          ImGui::EndTabItem();
+        }
+
         if (ImGui::BeginTabItem("Permissions", nullptr, tab_item_flags)) {
           beginTabChild("##tab_child_permissions");
           ImGuiFirstUseGuide::showPermissionsUI();

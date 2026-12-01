@@ -121,6 +121,19 @@ namespace dxvk {
 
     DxsoAnalysisInfo info = module.analyze();
 
+    // NV-DXVK start: HDR shader replacement
+    // A replaced shader is compiled from the replacement's bytecode, and keyed by it.
+    const D3D9HdrReplacement replacement = ShaderStage == VK_SHADER_STAGE_FRAGMENT_BIT
+      ? pDevice->GetHdr().findReplacement(pShaderBytecode, info.bytecodeByteLength, module.ctab())
+      : D3D9HdrReplacement();
+
+    if (replacement.bytecode != nullptr) {
+      GetReplacementShaderModule(pDevice, pShaderModule, ShaderStage, pDxbcModuleInfo,
+                                 pShaderBytecode, info.bytecodeByteLength, replacement);
+      return;
+    }
+    // NV-DXVK end
+
     DxvkShaderKey lookupKey = DxvkShaderKey(
       ShaderStage,
       Sha1Hash::compute(pShaderBytecode, info.bytecodeByteLength));
@@ -154,5 +167,61 @@ namespace dxvk {
       }
     }
   }
+
+
+  // NV-DXVK start: HDR shader replacement
+  void D3D9ShaderModuleSet::GetReplacementShaderModule(
+            D3D9DeviceEx*         pDevice,
+            D3D9CommonShader*     pShaderModule,
+            VkShaderStageFlagBits ShaderStage,
+      const DxsoModuleInfo*       pDxbcModuleInfo,
+      const void*                 pShaderBytecode,
+            uint32_t              ShaderBytecodeLength,
+      const D3D9HdrReplacement&   Replacement) {
+    DxsoReader reader(
+      reinterpret_cast<const char*>(Replacement.bytecode));
+
+    DxsoModule module(reader);
+
+    if (module.info().majorVersion() > pDxbcModuleInfo->options.shaderModel) {
+      throw DxvkError("GetShaderModule: HDR replacement is out of range of supported shader model");
+    }
+
+    if (module.info().shaderStage() != ShaderStage) {
+      throw DxvkError("GetShaderModule: HDR replacement does not match shader stage");
+    }
+
+    DxsoAnalysisInfo info = module.analyze();
+
+    DxvkShaderKey lookupKey = DxvkShaderKey(
+      ShaderStage,
+      Sha1Hash::compute(Replacement.bytecode, info.bytecodeByteLength));
+
+    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+
+      auto entry = m_modules.find(lookupKey);
+      if (entry != m_modules.end()) {
+        *pShaderModule = entry->second;
+        return;
+      }
+    }
+
+    *pShaderModule = D3D9CommonShader(
+      pDevice, ShaderStage, lookupKey,
+      pDxbcModuleInfo, Replacement.bytecode,
+      info, &module);
+
+    pShaderModule->SetHdrReplacedBytecode(pShaderBytecode, ShaderBytecodeLength, Replacement.role);
+
+    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+
+      auto status = m_modules.insert({ lookupKey, *pShaderModule });
+      if (!status.second) {
+        *pShaderModule = status.first->second;
+        return;
+      }
+    }
+  }
+  // NV-DXVK end
 
 }

@@ -59,16 +59,26 @@ void main(uint2 pixelCoordinate : SV_DispatchThreadID) {
   // Inverse of the encode branch: pow(encoded, 1 / inverseGamma) / colorScale.
   // Overlay is left in the encoded colour.
   if (cb.linearizeInput != 0) {
-    const float exponent = max(cb.outputColorScaleAndGamma.a, 1e-4);
-    const float3 scale = max(cb.outputColorScaleAndGamma.rgb, float3(1e-4));
-    color = pow(max(color, float3(0.0)), 1.0 / exponent) / scale;
+    if (cb.hdrIntermediate) {
+      color = pow(max(color, float3(0.0)), 2.2);
+    } else {
+      const float exponent = max(cb.outputColorScaleAndGamma.a, 1e-4);
+      const float3 scale = max(cb.outputColorScaleAndGamma.rgb, float3(1e-4));
+      color = pow(max(color, float3(0.0)), 1.0 / exponent) / scale;
+    }
   } else if (cb.outputTransformEnabled != 0) {
+    if (cb.hdrIntermediate) {
+      color = pow(max(color, float3(0.0)), 1.0 / 2.2);
+    }
+
     // Reapplies the gamma of the composite Super Resolution replaced.
     // That draw is the last colour step before the backbuffer.
     color = lerp(color * cb.outputColorScaleAndGamma.rgb,
                  cb.outputOverlayColor.rgb,
                  cb.outputOverlayColor.a);
-    color = pow(saturate(color), cb.outputColorScaleAndGamma.a);
+    // The HDR intermediate keeps its highlights above 1.
+    color = cb.hdrIntermediate ? max(color, float3(0.0)) : saturate(color);
+    color = pow(color, cb.outputColorScaleAndGamma.a);
   }
 
   // OriginalColor is at render resolution.
