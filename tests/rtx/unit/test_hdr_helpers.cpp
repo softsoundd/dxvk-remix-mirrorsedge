@@ -151,7 +151,7 @@ namespace {
 
     expect(data.tone_map_type == 3.0f, "RenoDRT in HDR");
     expect(data.gamma_correction == 1.0f, "Gamma 2.2 correction in HDR");
-    expect(data.tone_map_look == float(int(hdr::MirrorsEdgeModel::Auto)), "The look follows the installed shaders");
+    expect(data.tone_map_look == float(int(hdr::MirrorsEdgeModel::FaithfulLuma)), "Faithful Luma look");
     expect(data.exposure_model == float(int(hdr::MirrorsEdgeModel::FaithfulLuma)), "Faithful Luma exposure");
     expect(data.bloom_model == float(int(hdr::MirrorsEdgeModel::FaithfulLuma)), "Faithful Luma bloom");
     expect(data.faithful_luma_detected == 0.0f, "Faithful Luma not detected");

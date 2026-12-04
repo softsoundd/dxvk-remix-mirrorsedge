@@ -62,8 +62,10 @@ namespace dxvk {
     RTX_OPTION("rtx.hdr.mirrorsEdge", bool, sdrReference, false,
                "Diagnostic: shows the game's shipped SDR picture at game brightness inside the HDR output, "
                "for comparison with the HDR picture.");
-    RTX_OPTION("rtx.hdr.mirrorsEdge", int, lookModel, 0,
-               "Diagnostic override of the tone-mapping look. 0: Auto (follows the installed shaders), 1: Vanilla, 2: Faithful Luma.");
+    RTX_OPTION("rtx.hdr.mirrorsEdge", int, lookModel, 2,
+               "Diagnostic override of the tone-mapping look. 0: Auto (follows the installed shaders), 1: Vanilla, 2: Faithful Luma.\n"
+               "Faithful Luma keeps the hue of bright colours and whitens only light sources, where the vanilla look clips each "
+               "channel as the shipped game did.");
     RTX_OPTION("rtx.hdr.mirrorsEdge", int, exposureModel, 2,
                "Diagnostic override of the auto exposure. 0: Auto (follows the installed shaders), 1: Vanilla, 2: Faithful Luma.\n"
                "Faithful Luma keeps the shipped meter and clamps but lands on its target, where the shipped exposure "

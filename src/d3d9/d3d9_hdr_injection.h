@@ -91,7 +91,7 @@ namespace dxvk::hdr {
     // Shows the SDR picture inside the HDR output, for comparison.
     bool sdrReference = false;
     bool faithfulLumaDetected = false;
-    MirrorsEdgeModel look = MirrorsEdgeModel::Auto;
+    MirrorsEdgeModel look = MirrorsEdgeModel::FaithfulLuma;
     MirrorsEdgeModel exposure = MirrorsEdgeModel::FaithfulLuma;
     MirrorsEdgeModel bloom = MirrorsEdgeModel::FaithfulLuma;
     float peakNits = 1000.0f;

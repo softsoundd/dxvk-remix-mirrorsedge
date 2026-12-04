@@ -41,17 +41,19 @@ namespace dxvk {
 
     // These are the pixel shaders the game compiles from the Faithful Luma sources, as RenoDX recognizes them.
     constexpr uint32_t kFaithfulLumaShaders[] = {
-      0xB0241043, // TdToneMappingPixelShader
+      0xACEE32AC, // TdToneMappingPixelShader
+      0xB0241043, // TdToneMappingPixelShader, without the sign-matched secant step
       0x9E378457, // TdToneMapExposurePixelShader
       0xC7EFBFAE, // DOFAndBloomGatherPixelShader, 16 samples
       0xBAE6E7E9, // DOFAndBloomGatherPixelShader, 4 samples
       0xEA2A4332, // TdCalibrationShader
-      0x1EAAAADF, // GammaCorrectionPixelShader
+      0xC24CAFBD, // GammaCorrectionPixelShader
+      0x1EAAAADF, // GammaCorrectionPixelShader, without the output dither
     };
 
-    // These are TdToneMappingPixelShader and GammaCorrectionPixelShader, as shipped and as Faithful Luma compiles them.
-    constexpr uint32_t kToneMapShaders[] = { 0x999CAA6B, 0xB0241043 };
-    constexpr uint32_t kGammaCorrectionShaders[] = { 0x1702E5F1, 0x1EAAAADF };
+    // These are TdToneMappingPixelShader and GammaCorrectionPixelShader, as shipped and as both Faithful Luma releases compile them.
+    constexpr uint32_t kToneMapShaders[] = { 0x999CAA6B, 0xB0241043, 0xACEE32AC };
+    constexpr uint32_t kGammaCorrectionShaders[] = { 0x1702E5F1, 0x1EAAAADF, 0xC24CAFBD };
 
     template <size_t N>
     bool contains(const uint32_t (&crcs)[N], uint32_t crc) {
@@ -153,12 +155,17 @@ namespace dxvk {
   D3D9HdrReplacement D3D9Hdr::findReplacement(const void* bytecode, uint32_t size, const DxsoCtab& ctab) {
     const bool logShaders = HdrMirrorsEdgeOptions::logShaderHashes();
 
-    if (!m_active && !logShaders) {
+    if (!HdrMirrorsEdgeOptions::enable() && !logShaders) {
       return {};
     }
 
     const uint32_t crc = hdr::crc32(bytecode, size);
     const hdr_shaders::CompiledShader* replacement = m_active ? findCompiledShader(crc) : nullptr;
+
+    // Faithful Luma is noted in SDR sessions too, so the developer menu reports it whatever the output.
+    if (isFaithfulLumaShader(crc) && !m_faithfulLumaDetected.exchange(true)) {
+      Logger::info("[RTX HDR] Faithful Luma shaders detected.");
+    }
 
     if (logShaders) {
       std::string constants;
@@ -175,10 +182,6 @@ namespace dxvk {
 
     if (!m_active) {
       return {};
-    }
-
-    if (isFaithfulLumaShader(crc) && !m_faithfulLumaDetected.exchange(true)) {
-      Logger::info("[RTX HDR] Faithful Luma shaders detected.");
     }
 
     if (replacement == nullptr) {
@@ -264,6 +267,7 @@ namespace dxvk {
 
   bool D3D9Hdr::updateInjection() {
     if (!m_active) {
+      reportContentStatus();
       return false;
     }
 
@@ -317,7 +321,12 @@ namespace dxvk {
                                   (lookModel == hdr::MirrorsEdgeModel::Auto && faithfulLuma);
 
     HdrContentStatus status;
-    status.look = faithfulLumaLook ? "Faithful Luma" : "Vanilla";
+
+    // Nothing is replaced in an SDR session, so no look applies.
+    if (m_active) {
+      status.look = faithfulLumaLook ? "Faithful Luma" : "Vanilla";
+    }
+
     status.faithfulLumaDetected = faithfulLuma;
     status.replacedShaders = replacedShaders;
     status.upgradedTargets = upgradedTargets;

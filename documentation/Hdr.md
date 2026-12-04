@@ -63,7 +63,7 @@ The shader object keeps the game's bytecode and its XXH3 hash, so these keep see
 
 The module cache keys the replacement by its own bytecode.
 
-Faithful Luma's shaders are recognized by the CRC32s RenoDX lists. When one is created, the injected settings tell the replacements, and the Auto look switches to Faithful Luma's.
+Faithful Luma's shaders are recognized by the CRC32s RenoDX lists, for each of its releases. When one is created, the injected settings tell the replacements, and any model set to Auto switches to Faithful Luma's. They are recognized in SDR sessions too, so the developer menu reports them whatever the output.
 
 `rtx.hdr.mirrorsEdge.logShaderHashes` logs the CRC32 and constant table of every pixel shader the game creates, with or without HDR. That is how new replacement targets are found. Whether or not it is on, an HDR session warns once about each pixel shader that has the gamma correction pass's constants but no replacement, since that shader writes the back buffer and scene captures as the game does.
 
@@ -93,7 +93,7 @@ The replacement shaders read their settings from `float4 shader_injection[13] : 
 | Setting | Value |
 | --- | --- |
 | Tone mapping | RenoDRT (Neutwo) at its neutral grade, scene grading at 100% |
-| Look | Auto: Faithful Luma's when its shaders are detected, vanilla otherwise |
+| Look | Faithful Luma's: bright colours keep their hue and only light sources whiten |
 | Auto exposure, bloom extraction | Faithful Luma |
 | Vanilla look's saturation and hue clip | 100%, the shipped per-channel clip in full |
 | Faithful Luma look's authored hue | 100%, as in Faithful Luma's shaders |
@@ -128,7 +128,7 @@ While the swap chain is SDR in an HDR session, the block switches to the setting
 
 A scene capture, such as a planar reflection, renders the scene without post processing or exposure. The game's gamma correction pass then writes it into a texture that world materials sample. Those materials expect the shipped encoding and its clip at 1. Given the HDR intermediate instead, a reflection comes out brighter than what it reflects.
 
-So while a replacement draws into anything other than a back buffer, the device sets `render_to_texture` in the uploaded block. The gamma correction replacement then writes exactly what the game's shader writes, vanilla's or Faithful Luma's. Only the back buffer gets the HDR intermediate. RenoDX doesn't track render targets and leaves the value at 0.
+So while a replacement draws into anything other than a back buffer, the device sets `render_to_texture` in the uploaded block. The gamma correction replacement then writes what the game's shader writes, vanilla's or Faithful Luma's, without Faithful Luma's output dither. Only the back buffer gets the HDR intermediate. RenoDX doesn't track render targets and leaves the value at 0.
 
 Clipping the capture at 1 also flattens the reflections of highlights, which HDR shows next to the highlights themselves. The clip can't simply be lifted, because the capture isn't exposed. The game's exposure aims at 0.25 over the metered brightness, so in bright exteriors it can fall to about 0.25, and the clip at 1 then falls up to two stops below the main view's white, on ordinary content. In dark interiors the clip falls on real highlights.
 

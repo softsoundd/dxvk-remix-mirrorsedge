@@ -42,7 +42,7 @@ This branch supports the Reversed Depth setting in [Mirror's Edge Tweaks](https:
 
 Mirror's Edge presents in HDR10 when Windows HDR is on for the game's display at launch, and in SDR otherwise. The RenoDX Mirror's Edge HDR shaders are built into the runtime, so don't use the RenoDX mod with this branch. Below display white the picture matches the shipped SDR image, and highlights that the SDR image clips extend toward your display's peak. Upscaling, frame generation, and DLSS-NR all run on the HDR image.
 
-Calibration is in the HDR tab of the Remix menu. Peak brightness defaults to what your display reports, including the Windows HDR Calibration result, and game and UI brightness default to 203 nits. Tone mapping follows the installed shaders (vanilla or Faithful Luma), and Faithful Luma's exposure and bloom fixes apply either way. [documentation/Hdr.md](/documentation/Hdr.md) describes how it works, and [RtxOptions.md](/RtxOptions.md) lists the options under `rtx.hdr.*`.
+Calibration is in the HDR tab of the Remix menu. Peak brightness defaults to what your display reports, including the Windows HDR Calibration result, and game and UI brightness default to 203 nits. Tone mapping, exposure and bloom follow Faithful Luma's shaders whether or not they're installed. [documentation/Hdr.md](/documentation/Hdr.md) describes how it works, and [RtxOptions.md](/RtxOptions.md) lists the options under `rtx.hdr.*`.
 
 ## Build instructions
 

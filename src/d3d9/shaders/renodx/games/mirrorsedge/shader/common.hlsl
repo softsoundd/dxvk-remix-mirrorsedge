@@ -80,6 +80,11 @@ float HueMismatch(float3 color, float2 target) {
   return ab.x * target.y - ab.y * target.x;
 }
 
+// Returns delta pushed 1e-6 further from zero, keeping its sign, so a secant step never divides by about zero.
+float SecantDenominator(float delta) {
+  return delta + (delta >= 0.0f ? 1e-6f : -1e-6f);
+}
+
 // The shoulder's knee and white for a meter gain over the level's floor (E / Low^2, read from the
 // exposure buffer's r and g).
 void FaithfulLumaShoulderShape(float gain, out float knee, out float white) {
@@ -127,9 +132,9 @@ float3 FaithfulLumaSolveHue(float3 graded, float3 shaped, float authored_hue, fl
   float mid1 = dot(shaped, is_mid);
   float f0 = HueMismatch(fixed + is_mid * mid0, target);
   float f1 = HueMismatch(fixed + is_mid * mid1, target);
-  float mid2 = clamp(mid0 - f0 * (mid1 - mid0) / (f1 - f0 + 1e-6f), low_out, peak_out);
+  float mid2 = clamp(mid0 - f0 * (mid1 - mid0) / SecantDenominator(f1 - f0), low_out, peak_out);
   float f2 = HueMismatch(fixed + is_mid * mid2, target);
-  float mid3 = clamp(mid2 - f2 * (mid2 - mid1) / (f2 - f1 + 1e-6f), low_out, peak_out);
+  float mid3 = clamp(mid2 - f2 * (mid2 - mid1) / SecantDenominator(f2 - f1), low_out, peak_out);
   return fixed + is_mid * mid3;
 }
 

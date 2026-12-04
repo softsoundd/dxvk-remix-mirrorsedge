@@ -46,7 +46,7 @@ float4 main(float2 texcoord : TEXCOORD) : COLOR
 
   // A scene capture, such as a planar reflection, renders without post processing, and this pass
   // writes it into a texture that world materials sample. They expect the shipped encoding and clip,
-  // so it is written exactly as the game's shader writes it.
+  // so it is written as the game's shader writes it, without Faithful Luma's output dither.
   if (RENDER_TO_TEXTURE != 0) {
 #if FAITHFUL_LUMA_COMPILED
     o.xyz = SafePow(saturate(r0.xyz), InverseGamma);
