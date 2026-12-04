@@ -387,6 +387,65 @@ namespace dxvk {
   }
 
 
+  // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+  const Rc<DxvkImage>& D3D9CommonTexture::PrepareNgxReflectionCopy(VkExtent2D Extent, bool& NeedsClear, bool& NeedsCopy) {
+    NeedsClear = false;
+    NeedsCopy = false;
+
+    const bool extentChanged = m_ngxReflectionCopy == nullptr ||
+      m_ngxReflectionCopy->info().extent.width != Extent.width ||
+      m_ngxReflectionCopy->info().extent.height != Extent.height;
+
+    if (extentChanged) {
+      m_ngxReflectionCopy = nullptr;
+      m_ngxReflectionCopyView = D3D9ColorView();
+
+      DxvkImageCreateInfo imageInfo = m_image->info();
+      imageInfo.extent = { Extent.width, Extent.height, 1 };
+      imageInfo.mipLevels = 1;
+      imageInfo.numLayers = 1;
+      imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+      imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+      imageInfo.shared = VK_FALSE;
+      imageInfo.sharing = DxvkSharedHandleInfo();
+
+      try {
+        Rc<DxvkImage> copy = m_device->GetDXVKDevice()->createImage(
+          imageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget,
+          "NGX reflection copy");
+
+        D3D9ColorView views;
+        for (const bool srgb : { false, true }) {
+          const Rc<DxvkImageView>& sampleView = m_sampleView.Pick(srgb);
+          if (sampleView == nullptr) {
+            continue;
+          }
+
+          DxvkImageViewCreateInfo viewInfo = sampleView->info();
+          viewInfo.minLevel = 0;
+          viewInfo.numLevels = 1;
+          viewInfo.minLayer = 0;
+          viewInfo.numLayers = 1;
+          views.Pick(srgb) = m_device->GetDXVKDevice()->createImageView(copy, viewInfo);
+        }
+
+        m_ngxReflectionCopy = std::move(copy);
+        m_ngxReflectionCopyView = std::move(views);
+      } catch (const DxvkError& e) {
+        Logger::err(e.message());
+        return m_ngxReflectionCopy;
+      }
+
+      NeedsClear = true;
+      m_ngxReflectionCopyStale = true;
+    }
+
+    NeedsCopy = std::exchange(m_ngxReflectionCopyStale, false);
+    return m_ngxReflectionCopy;
+  }
+  // NV-DXVK end
+
+
   BOOL D3D9CommonTexture::DetermineShadowState() const {
     constexpr std::array<D3D9Format, 3> blacklist = {
       D3D9Format::INTZ, D3D9Format::DF16, D3D9Format::DF24

@@ -900,6 +900,18 @@ namespace dxvk {
 
     void BindTexture(DWORD SamplerSampler);
 
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    // Marks the copy of a planar reflection's target stale, and rebinds the samplers that read the target.
+    void MarkNgxReflectionCopyStale(D3D9CommonTexture* pTexture);
+
+    // Rebinds the samplers that read planar reflections' targets.
+    void MarkNgxReflectionTargetBindingsDirty();
+
+    // Returns the view of the copy that a sampler reads in place of a planar reflection's target.
+    // Returns the target's own view when the target needs no copy, or when the copy cannot be created.
+    Rc<DxvkImageView> PrepareNgxReflectionSampleView(D3D9CommonTexture* pTexture, bool Srgb);
+    // NV-DXVK end
+
     void UnbindTextures(uint32_t mask);
 
     void UndirtySamplers(uint32_t mask);

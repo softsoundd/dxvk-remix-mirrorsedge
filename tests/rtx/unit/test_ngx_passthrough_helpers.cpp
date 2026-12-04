@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -239,6 +240,178 @@ namespace {
     expect(!ngxPassthrough::viewTurnedBeyond(Vector3(0.0f, 0.0f, 0.0f), forward, 45.0f), "a direction without length");
   }
 
+  using Matrix3 = std::array<std::array<float, 3>, 3>;
+
+  Matrix3 multiply(const Matrix3& a, const Matrix3& b) {
+    Matrix3 product = {};
+    for (size_t row = 0; row < 3; row++) {
+      for (size_t column = 0; column < 3; column++) {
+        for (size_t k = 0; k < 3; k++) {
+          product[row][column] += a[row][k] * b[k][column];
+        }
+      }
+    }
+    return product;
+  }
+
+  // Returns the first three rows of a UE3 view projection for a world-to-view rotation.
+  // Row i holds world axis i's contribution to clip x, y, z and w, and clipZ is the projection's clip z column.
+  std::array<Vector4, 3> viewProjectionRows(const Matrix3& view, float scaleX, float scaleY, const Vector3& clipZ) {
+    std::array<Vector4, 3> rows;
+    for (size_t row = 0; row < 3; row++) {
+      rows[row] = Vector4(view[row][0] * scaleX, view[row][1] * scaleY,
+                          view[row][0] * clipZ.x + view[row][1] * clipZ.y + view[row][2] * clipZ.z,
+                          view[row][2]);
+    }
+    return rows;
+  }
+
+  // A reflection probe mirrors the main view, then gives it an oblique near plane on the mirror, which rewrites clip z.
+  void testViewProjectionHandedness() {
+    std::cout << "  testViewProjectionHandedness" << std::endl;
+
+    const float yaw = 0.6f;
+    const float pitch = -0.35f;
+    const Matrix3 yawRotation = { { { std::cos(yaw), std::sin(yaw), 0.0f },
+                                    { -std::sin(yaw), std::cos(yaw), 0.0f },
+                                    { 0.0f, 0.0f, 1.0f } } };
+    const Matrix3 pitchRotation = { { { std::cos(pitch), 0.0f, std::sin(pitch) },
+                                      { 0.0f, 1.0f, 0.0f },
+                                      { -std::sin(pitch), 0.0f, std::cos(pitch) } } };
+    // UE3's view space has x to the right, y up and z forward.
+    const Matrix3 axisSwap = { { { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f } } };
+    const Matrix3 view = multiply(multiply(yawRotation, pitchRotation), axisSwap);
+    // A floor mirror reflects world z.
+    const Matrix3 floorMirror = { { { 1.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, -1.0f } } };
+    const Matrix3 reflectedView = multiply(floorMirror, view);
+
+    const auto handedness = [](const std::array<Vector4, 3>& rows) {
+      return ngxPassthrough::viewProjectionHandedness(rows[0], rows[1], rows[2]);
+    };
+    const auto clipXyzDeterminant = [](const std::array<Vector4, 3>& rows) {
+      return rows[0].x * (rows[1].y * rows[2].z - rows[1].z * rows[2].y) -
+             rows[0].y * (rows[1].x * rows[2].z - rows[1].z * rows[2].x) +
+             rows[0].z * (rows[1].x * rows[2].y - rows[1].y * rows[2].x);
+    };
+
+    constexpr float kScaleX = 1.0f;
+    constexpr float kScaleY = 1.7778f;
+    const Vector3 standardClipZ(0.0f, 0.0f, 1.0f);
+    const Vector3 reversedClipZ(0.0f, 0.0f, -1.0f);
+    const Vector3 obliqueClipZ(0.2f, -0.5f, -1.3f);
+
+    expect(handedness(viewProjectionRows(view, kScaleX, kScaleY, standardClipZ)) > 0.0f, "the main view");
+    expect(handedness(viewProjectionRows(view, kScaleX, kScaleY, reversedClipZ)) > 0.0f, "a main view with reversed depth");
+    expect(handedness(viewProjectionRows(reflectedView, kScaleX, kScaleY, standardClipZ)) < 0.0f, "a mirrored view");
+
+    // The oblique near plane turns the sign of the clip x, y and z determinant, which then reads as a main view.
+    const std::array<Vector4, 3> reflection = viewProjectionRows(reflectedView, kScaleX, kScaleY, obliqueClipZ);
+    expect(clipXyzDeterminant(reflection) > 0.0f, "an oblique reflection's clip z flipping the x, y and z determinant");
+    expect(handedness(reflection) < 0.0f, "an oblique reflection");
+  }
+
+  // The floor samples a 1280x720 reflection target over the main view's share of a 3840x2160 scene buffer.
+  // A capture that fills that share needs no copy, and one that fills the whole target needs it scaled up.
+  void testReflectionCopySize() {
+    std::cout << "  testReflectionCopySize" << std::endl;
+
+    const auto copySize = [](uint32_t filled, uint32_t view, uint32_t buffer) {
+      return ngxPassthrough::reflectionCopySize(filled, view, buffer);
+    };
+
+    // At full resolution the view fills the buffer and the target maps onto itself.
+    expect(copySize(1280, 3840, 3840) == 1280 && copySize(720, 2160, 2160) == 720, "full resolution");
+    // The game's own capture at Performance fills the view's half of the target.
+    expect(copySize(640, 1920, 3840) == 1280 && copySize(360, 1080, 2160) == 720, "the game's capture at Performance");
+    // A capture that fills the whole target needs a copy at Performance, Quality and Ultra Performance.
+    expect(copySize(1280, 1920, 3840) == 2560 && copySize(720, 1080, 2160) == 1440, "a full capture at Performance");
+    expect(copySize(1280, 2560, 3840) == 1920 && copySize(720, 1440, 2160) == 1080, "a full capture at Quality");
+    expect(copySize(1280, 1280, 3840) == 3840 && copySize(720, 720, 2160) == 2160, "a full capture at Ultra Performance");
+    // Balanced's 2227 pixel view rounds 2207.09 down.
+    expect(copySize(1280, 2227, 3840) == 2207, "a full capture at Balanced");
+    // A letterboxed view shortens only the height it shares with the buffer.
+    expect(copySize(720, 810, 2160) == 1920, "a full capture in a letterboxed view");
+    // An empty view or buffer has no share to fill.
+    expect(copySize(1280, 0, 3840) == 0 && copySize(1280, 1920, 0) == 0, "an empty view or buffer");
+  }
+
+  // Returns the bytes of a hex string such as "B9 F8 CB".
+  std::vector<uint8_t> hexBytes(const char* pText) {
+    std::vector<uint8_t> bytes;
+    std::istringstream stream(pText);
+    std::string token;
+    while (stream >> token) {
+      bytes.push_back(uint8_t(std::stoul(token, nullptr, 16)));
+    }
+    return bytes;
+  }
+
+  // Holds Mirror's Edge's GOG build from 0xF9BF48, where FSceneCaptureProbeReflect::CaptureScene loads GSceneRenderTargets.
+  constexpr const char* kGogReflectionProbe =
+    "B9 F8 CB FF 01 E8 CE CB D4 FF 8B 0D 1C CC FF 01 8B 16 8B 42 20 89 4C 24 18 8B CE FF D0 85 C0 89 44 24 28 "
+    "DB 44 24 28 7D 06 D8 05 20 93 A9 01 8B 4C 24 18 DB 47 34 85 C9 DB 44 24 18 7D 06 D8 05 20 93 A9 01 DE F9 "
+    "8B 15 20 CC FF 01 8B 06 89 54 24 18 8B 50 24 8B CE DE C9 D9 5C 24 28 FF D2 85 C0 89 44 24 30 DB 44 24 30 "
+    "7D 06 D8 05 20 93 A9 01 8B 44 24 18 DB 47 38 85 C0 DB 44 24 18 7D 06 D8 05 20 93 A9 01 DE F9 8B 0D 1C CC "
+    "FF 01 8B 16 8B 42 20 89 4C 24 18 8B CE DE C9 D9 5C 24 30 FF D0 85 C0 89 44 24 1C DB 44 24 1C 7D 06 D8 05 "
+    "20 93 A9 01 8B 4C 24 18 DB 47 3C 85 C9 DB 44 24 18 7D 06 D8 05 20 93 A9 01 DE F9 8B 15 20 CC FF 01 8B 06";
+
+  // Holds the same build from 0xF9C568, where FSceneCaptureProbePortal::CaptureScene loads GSceneRenderTargets.
+  constexpr const char* kGogPortalProbe =
+    "B9 F8 CB FF 01 E8 AE C5 D4 FF 8B 06 8B 50 20 8B 1D 1C CC FF 01 8B CE FF D2 85 C0 89 44 24 18 DB 44 24 18 "
+    "7D 06 D8 05 20 93 A9 01 85 DB DB 47 34 89 5C 24 18 DB 44 24 18 7D 06 D8 05 20 93 A9 01 DE F9 8B 06 8B 50 "
+    "24 8B 1D 20 CC FF 01 8B CE DE C9 D9 5C 24 18 FF D2 85 C0 89 44 24 28 DB 44 24 28 7D 06 D8 05 20 93 A9 01 "
+    "85 DB DB 47 38 89 5C 24 28 DB 44 24 28 7D 06 D8 05 20 93 A9 01 DE F9 8B 06 8B 50 20 8B 1D 1C CC FF 01 8B "
+    "CE DE C9 D9 5C 24 28 FF D2 85 C0 89 44 24 10 DB 44 24 10 7D 06 D8 05 20 93 A9 01 85 DB DB 47 3C 89 5C 24 "
+    "10 DB 44 24 10 7D 06 D8 05 20 93 A9 01 DE F9 8B 06 8B 50 24 8B 1D 20 CC FF 01 8B CE DE C9 D9 5C 24 1C FF";
+
+  // Only the reflection probe's reads are redirected, and only when they read one buffer size.
+  void testReflectionProbeSites() {
+    std::cout << "  testReflectionProbeSites" << std::endl;
+
+    expect(ngxPassthrough::reflectionProbePatternBytes().size() == 0xD0, "the pattern's length");
+
+    const std::vector<uint8_t> probe = hexBytes(kGogReflectionProbe);
+    const std::vector<uint8_t> filler(37, 0xCC);
+    const auto codeWith = [&](const std::vector<std::vector<uint8_t>>& parts) {
+      std::vector<uint8_t> code = filler;
+      for (const std::vector<uint8_t>& part : parts) {
+        code.insert(code.end(), part.begin(), part.end());
+        code.insert(code.end(), filler.begin(), filler.end());
+      }
+      return code;
+    };
+    const auto countSites = [](const std::vector<uint8_t>& code, ngxPassthrough::ReflectionProbeSites& sites) {
+      return ngxPassthrough::findReflectionProbeSites(code.data(), code.size(), sites);
+    };
+
+    ngxPassthrough::ReflectionProbeSites sites;
+    expect(countSites(codeWith({ probe }), sites) == 1, "the GOG build's probe");
+    expect(sites.bufferWidthAddress == 0x01FFCC1C, "GSceneRenderTargets' buffer width");
+    const size_t expectedOffsets[4] = { 37 + 0x0C, 37 + 0x8A, 37 + 0x48, 37 + 0xCC };
+    for (size_t site = 0; site < 4; site++) {
+      expect(sites.operandOffsets[site] == expectedOffsets[site], "operand " + std::to_string(site));
+    }
+
+    // A second copy makes the match ambiguous.
+    expect(countSites(codeWith({ probe, probe }), sites) == 2, "two probes");
+
+    // The portal probe reads the same buffer size in a different instruction order.
+    expect(countSites(codeWith({ hexBytes(kGogPortalProbe) }), sites) == 0, "the portal probe");
+
+    // An operand that reads somewhere else is not the buffer size.
+    std::vector<uint8_t> strayOperand = probe;
+    strayOperand[0x8A] ^= 0x10;
+    expect(countSites(codeWith({ strayOperand }), sites) == 0, "an operand that disagrees");
+
+    // The width has to sit at its offset into the object the mov ecx loads.
+    std::vector<uint8_t> otherObject = probe;
+    otherObject[1] ^= 0x40;
+    expect(countSites(codeWith({ otherObject }), sites) == 0, "a width outside GSceneRenderTargets");
+
+    // A span shorter than the pattern holds nothing.
+    expect(ngxPassthrough::findReflectionProbeSites(probe.data(), 0xCF, sites) == 0, "a truncated span");
+  }
+
 }
 
 int main() {
@@ -248,6 +421,9 @@ int main() {
     testPaletteChange();
     testPoseDelta();
     testViewTurn();
+    testViewProjectionHandedness();
+    testReflectionCopySize();
+    testReflectionProbeSites();
     std::cout << "All NGX passthrough helper tests passed" << std::endl;
   } catch (const std::exception& e) {
     std::cerr << "FAILED: " << e.what() << std::endl;

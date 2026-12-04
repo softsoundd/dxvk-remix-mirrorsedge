@@ -1117,6 +1117,19 @@ namespace dxvk {
     m_rtx.NotifyStretchRect(srcImage, dstImage);
     // NV-DXVK end
 
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    // A resolve of a reflection target's render surface carries its capture to the texture that is sampled.
+    if (srcTextureInfo->IsNgxReflectionTarget() && dstImage != nullptr && srcImage != nullptr &&
+        dstImage->info().extent.width == srcImage->info().extent.width &&
+        dstImage->info().extent.height == srcImage->info().extent.height) {
+      dstTextureInfo->TagNgxReflectionTarget(srcTextureInfo->GetNgxReflectionFilled());
+    }
+
+    if (dstTextureInfo->IsNgxReflectionTarget()) {
+      MarkNgxReflectionCopyStale(dstTextureInfo);
+    }
+    // NV-DXVK end
+
     const DxvkFormatInfo* dstFormatInfo = imageFormatInfo(dstImage->info().format);
     const DxvkFormatInfo* srcFormatInfo = imageFormatInfo(srcImage->info().format);
 
@@ -1477,6 +1490,12 @@ namespace dxvk {
         m_state.scissorRect = scissorRect;
       }
     }
+
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    if (texInfo != nullptr && texInfo->IsNgxReflectionTarget()) {
+      MarkNgxReflectionCopyStale(texInfo);
+    }
+    // NV-DXVK end
 
     if (m_state.renderTargets[RenderTargetIndex] == rt)
       return D3D_OK;
@@ -6701,13 +6720,81 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    Rc<DxvkImageView> imageView = unlikely(commonTex->IsNgxReflectionTarget())
+      ? PrepareNgxReflectionSampleView(commonTex, srgb)
+      : commonTex->GetSampleView(srgb);
+
     EmitCs([
       cSlot = slot,
-      cImageView = commonTex->GetSampleView(srgb)
+      cImageView = std::move(imageView)
     ](DxvkContext* ctx) mutable {
       ctx->bindResourceView(cSlot, std::move(cImageView), nullptr);
     });
+    // NV-DXVK end
   }
+
+
+  // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+  void D3D9DeviceEx::MarkNgxReflectionCopyStale(D3D9CommonTexture* pTexture) {
+    pTexture->MarkNgxReflectionCopyStale();
+
+    for (uint32_t i : bit::BitMask(m_activeTextures)) {
+      if (GetCommonTexture(m_state.textures[i]) == pTexture) {
+        m_dirtyTextures |= 1u << i;
+      }
+    }
+  }
+
+
+  void D3D9DeviceEx::MarkNgxReflectionTargetBindingsDirty() {
+    for (uint32_t i : bit::BitMask(m_activeTextures)) {
+      const D3D9CommonTexture* pTexture = GetCommonTexture(m_state.textures[i]);
+      if (pTexture != nullptr && pTexture->IsNgxReflectionTarget()) {
+        m_dirtyTextures |= 1u << i;
+      }
+    }
+  }
+
+
+  Rc<DxvkImageView> D3D9DeviceEx::PrepareNgxReflectionSampleView(D3D9CommonTexture* pTexture, bool Srgb) {
+    const VkExtent3D& targetExtent = pTexture->GetImage()->info().extent;
+    const VkExtent2D copyExtent = m_rtx.GetNgxReflectionCopyExtent(pTexture);
+    if (copyExtent.width == targetExtent.width && copyExtent.height == targetExtent.height) {
+      return pTexture->GetSampleView(Srgb);
+    }
+
+    bool needsClear = false;
+    bool needsCopy = false;
+    const Rc<DxvkImage>& copy = pTexture->PrepareNgxReflectionCopy(copyExtent, needsClear, needsCopy);
+    if (copy == nullptr) {
+      m_rtx.NotifyNgxReflectionCopyFailed();
+      return pTexture->GetSampleView(Srgb);
+    }
+
+    // The target's texels go to the copy's origin, and the rest of the copy stays clear.
+    if (needsClear || needsCopy) {
+      EmitCs([
+        cCopy = copy,
+        cTarget = pTexture->GetImage(),
+        cClear = needsClear,
+        cCopyTexels = needsCopy
+      ](DxvkContext* ctx) {
+        const VkImageAspectFlags aspect = imageFormatInfo(cCopy->info().format)->aspectMask;
+        if (cClear) {
+          ctx->clearColorImage(cCopy, VkClearColorValue(), VkImageSubresourceRange { aspect, 0, 1, 0, 1 });
+        }
+        if (cCopyTexels) {
+          const VkImageSubresourceLayers layers = { aspect, 0, 0, 1 };
+          ctx->copyImage(cCopy, layers, VkOffset3D { 0, 0, 0 },
+                         cTarget, layers, VkOffset3D { 0, 0, 0 }, cTarget->info().extent);
+        }
+      });
+    }
+
+    return pTexture->GetNgxReflectionCopyView(Srgb);
+  }
+  // NV-DXVK end
 
 
   void D3D9DeviceEx::UnbindTextures(uint32_t mask) {

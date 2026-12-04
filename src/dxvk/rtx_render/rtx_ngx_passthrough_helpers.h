@@ -24,12 +24,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 #include "../../util/util_vector.h"
 
-// Holds the NGX passthrough's skinned velocity and camera cut decisions that need neither a device
-// nor game state, so the unit tests can cover them.
+// Holds the NGX passthrough's decisions that need neither a device nor game state, so the unit tests can cover them.
 
 namespace dxvk {
 
@@ -109,6 +110,116 @@ namespace dxvk {
       constexpr float kRadiansPerDegree = 3.14159265358979f / 180.0f;
       const float maxAngleRadians = std::min(maxAngleDegrees, 180.0f) * kRadiansPerDegree;
       return dot(forward, previousForward) < std::cos(maxAngleRadians) * lengthProduct;
+    }
+
+    // Returns the determinant of the world-to-clip x, y and w columns of a UE3 view projection, given its first three rows.
+    // UE3 uploads the matrix rows, so row i holds world axis i's contribution to clip x, y, z and w.
+    // The determinant is negative for a mirrored view, whatever its projection does to clip z.
+    inline float viewProjectionHandedness(const Vector4& row0, const Vector4& row1, const Vector4& row2) {
+      return row0.x * (row1.y * row2.w - row1.w * row2.y) -
+             row0.y * (row1.x * row2.w - row1.w * row2.x) +
+             row0.w * (row1.x * row2.y - row1.y * row2.x);
+    }
+
+    // Returns one axis of the copy that a planar reflection's material samples in place of the reflection target.
+    // The material reads through screen-aligned UVs, which cover the main view's share of the scene buffer.
+    // The capture's filled extent has to land on that share, so it is scaled by the buffer's size over the view's.
+    // Returns 0 when the view or the buffer is empty.
+    inline uint32_t reflectionCopySize(uint32_t filledSize, uint32_t viewSize, uint32_t bufferSize) {
+      if (viewSize == 0 || bufferSize == 0) {
+        return 0;
+      }
+      return uint32_t((uint64_t(filledSize) * bufferSize + viewSize / 2) / viewSize);
+    }
+
+    // Matches FSceneCaptureProbeReflect::CaptureScene in Mirror's Edge, from its GSceneRenderTargets.Allocate call.
+    // The pattern ends with the last of its four reads of the scene buffer size.
+    // The wildcards hold addresses, which differ between builds.
+    constexpr const char* kReflectionProbePattern =
+      "B9 ?? ?? ?? ?? E8 ?? ?? ?? ?? 8B 0D ?? ?? ?? ?? 8B 16 8B 42 20 89 4C 24 18 8B CE FF D0 85 C0 89 44 24 28 "
+      "DB 44 24 28 7D 06 D8 05 ?? ?? ?? ?? 8B 4C 24 18 DB 47 34 85 C9 DB 44 24 18 7D 06 D8 05 ?? ?? ?? ?? DE F9 "
+      "8B 15 ?? ?? ?? ?? 8B 06 89 54 24 18 8B 50 24 8B CE DE C9 D9 5C 24 28 FF D2 85 C0 89 44 24 30 DB 44 24 30 "
+      "7D 06 D8 05 ?? ?? ?? ?? 8B 44 24 18 DB 47 38 85 C0 DB 44 24 18 7D 06 D8 05 ?? ?? ?? ?? DE F9 8B 0D ?? ?? "
+      "?? ?? 8B 16 8B 42 20 89 4C 24 18 8B CE DE C9 D9 5C 24 30 FF D0 85 C0 89 44 24 1C DB 44 24 1C 7D 06 D8 05 "
+      "?? ?? ?? ?? 8B 4C 24 18 DB 47 3C 85 C9 DB 44 24 18 7D 06 D8 05 ?? ?? ?? ?? DE F9 8B 15 ?? ?? ?? ??";
+
+    // The operands that read the buffer width start at these offsets into the pattern, followed by those that read its height.
+    constexpr size_t kReflectionProbeOperandOffsets[4] = { 0x0C, 0x8A, 0x48, 0xCC };
+    constexpr size_t kReflectionProbeWidthOperandCount = 2;
+    // The mov ecx at the start of the pattern loads GSceneRenderTargets, which holds the buffer width at this offset.
+    constexpr uint32_t kSceneRenderTargetsBufferWidthOffset = 0x24;
+
+    // Returns kReflectionProbePattern's bytes, with -1 for each wildcard.
+    inline const std::vector<int16_t>& reflectionProbePatternBytes() {
+      static const std::vector<int16_t> bytes = [] {
+        const auto nibble = [](char c) {
+          return int16_t(c <= '9' ? c - '0' : c - 'A' + 10);
+        };
+
+        std::vector<int16_t> parsed;
+        for (const char* pText = kReflectionProbePattern; *pText != '\0'; pText++) {
+          if (*pText == ' ') {
+            continue;
+          }
+          const int16_t value = pText[0] == '?'
+            ? int16_t(-1)
+            : int16_t(nibble(pText[0]) * 16 + nibble(pText[1]));
+          parsed.push_back(value);
+          pText++;
+        }
+        return parsed;
+      }();
+      return bytes;
+    }
+
+    struct ReflectionProbeSites {
+      // Holds the operands' offsets into the scanned code, in the order of kReflectionProbeOperandOffsets.
+      size_t operandOffsets[4] = {};
+      // Holds the address of the scene buffer width. The height is the next dword.
+      uint32_t bufferWidthAddress = 0;
+    };
+
+    // Returns how many places in a code span match kReflectionProbePattern with operands that read one buffer size.
+    // The width operands have to read GSceneRenderTargets' buffer width.
+    // The height operands have to read the dword after it.
+    // outSites receives the first such place.
+    inline uint32_t findReflectionProbeSites(const uint8_t* pCode, size_t length, ReflectionProbeSites& outSites) {
+      const std::vector<int16_t>& pattern = reflectionProbePatternBytes();
+      const auto readOperand = [pCode](size_t offset) {
+        uint32_t operand = 0;
+        std::memcpy(&operand, pCode + offset, sizeof(operand));
+        return operand;
+      };
+
+      uint32_t matches = 0;
+      for (size_t start = 0; length >= pattern.size() && start <= length - pattern.size(); start++) {
+        size_t matched = 0;
+        while (matched < pattern.size() &&
+               (pattern[matched] < 0 || pCode[start + matched] == uint8_t(pattern[matched]))) {
+          matched++;
+        }
+        if (matched != pattern.size()) {
+          continue;
+        }
+
+        const uint32_t bufferWidthAddress = readOperand(start + 1) + kSceneRenderTargetsBufferWidthOffset;
+        bool operandsAgree = true;
+        for (size_t site = 0; site < 4; site++) {
+          const uint32_t expected = bufferWidthAddress + (site < kReflectionProbeWidthOperandCount ? 0 : 4);
+          operandsAgree &= readOperand(start + kReflectionProbeOperandOffsets[site]) == expected;
+        }
+        if (!operandsAgree) {
+          continue;
+        }
+
+        if (matches++ == 0) {
+          for (size_t site = 0; site < 4; site++) {
+            outSites.operandOffsets[site] = start + kReflectionProbeOperandOffsets[site];
+          }
+          outSites.bufferWidthAddress = bufferWidthAddress;
+        }
+      }
+      return matches;
     }
 
   }

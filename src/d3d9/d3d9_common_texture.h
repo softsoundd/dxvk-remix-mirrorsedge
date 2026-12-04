@@ -128,6 +128,49 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    /**
+     * \brief Marks this texture as the target of a planar reflection's capture
+     *
+     * \param [in] Filled The extent the capture rendered into, from the texture's origin
+     */
+    void TagNgxReflectionTarget(VkExtent2D Filled) {
+      m_ngxReflectionTarget = true;
+      m_ngxReflectionFilled = Filled;
+      m_ngxReflectionCopyStale = true;
+    }
+
+    bool IsNgxReflectionTarget() const {
+      return m_ngxReflectionTarget;
+    }
+
+    VkExtent2D GetNgxReflectionFilled() const {
+      return m_ngxReflectionFilled;
+    }
+
+    void MarkNgxReflectionCopyStale() {
+      m_ngxReflectionCopyStale = true;
+    }
+
+    /**
+     * \brief Returns the copy the game samples in place of this reflection target
+     *
+     * Creates the copy when it is missing or has another extent.
+     * Returns nullptr when the copy cannot be created.
+     * \param [in] Extent The copy's extent. The target's texels go to its origin.
+     * \param [out] NeedsClear Whether the copy was just created and has to be cleared
+     * \param [out] NeedsCopy Whether the copy lacks the target's current texels
+     */
+    const Rc<DxvkImage>& PrepareNgxReflectionCopy(VkExtent2D Extent, bool& NeedsClear, bool& NeedsCopy);
+
+    /**
+     * \brief Returns the copy's view that stands in for GetSampleView(Srgb)
+     */
+    const Rc<DxvkImageView>& GetNgxReflectionCopyView(bool Srgb) const {
+      return m_ngxReflectionCopyView.Pick(Srgb && IsSrgbCompatible());
+    }
+    // NV-DXVK end
+
     /**
      * \brief Counts number of subresources
      * \returns Number of subresources
@@ -509,6 +552,14 @@ namespace dxvk {
     // NV-DXVK start: HDR render target upgrade
     bool                          m_formatUpgraded = false;
     VkFormat                      m_lockFormat = VK_FORMAT_UNDEFINED;
+    // NV-DXVK end
+
+    // NV-DXVK start: [NGX passthrough] full-resolution planar reflections
+    bool                          m_ngxReflectionTarget = false;
+    bool                          m_ngxReflectionCopyStale = false;
+    VkExtent2D                    m_ngxReflectionFilled = { 0, 0 };
+    Rc<DxvkImage>                 m_ngxReflectionCopy;
+    D3D9ColorView                 m_ngxReflectionCopyView;
     // NV-DXVK end
 
     bool                          m_shadow; //< Depth Compare-ness

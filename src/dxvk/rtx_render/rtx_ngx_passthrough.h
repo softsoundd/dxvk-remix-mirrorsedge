@@ -462,6 +462,12 @@ namespace dxvk {
                "Full Resolution renders natively (DLAA for DLSS, Native AA for AMD FSR, 100% for NIS/TAA-U/XeSS);\n"
                "other tiers use the upscaler's standard scaling factors. In-memory only (saved game settings unchanged);\n"
                "when disabled, follows live game values. Requires locatable game readers.");
+    RTX_OPTION("rtx.ngxPassthrough", bool, fullResolutionReflections, true,
+               "Renders planar reflections at their render target's full resolution at every quality mode.\n"
+               "The game gives a reflection the main view's share of its scene buffer, so a reduced render\n"
+               "resolution shrinks the reflection with it. Costs what the reflections cost at native resolution,\n"
+               "plus an enlarged copy of each reflection target. Works with Mirror's Edge's reflection capture code\n"
+               "and requires locatable game readers.");
     RTX_OPTION("rtx.ngxPassthrough", bool, disableGameMsaa, true,
                "Reports multisampling as unsupported to the game and creates every surface single-sampled, so no\n"
                "multisampled resource can exist. Required because multisampled depth cannot be resolved for NGX inputs.\n"

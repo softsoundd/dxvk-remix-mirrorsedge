@@ -222,6 +222,21 @@ namespace dxvk {
     void NotifyStretchRect(const Rc<DxvkImage>& sourceImage, const Rc<DxvkImage>& destImage);
 
     /**
+      * \brief: Returns the extent of the copy that the bound draw samples in place of a planar reflection's target.
+      * Returns the target's own extent when the draw samples the target as it is.
+      * The main view samples a reflection over its share of the scene buffer.
+      * A capture that filled more of its target than that share is sampled through a copy scaled to match.
+      * Called from D3D9DeviceEx::BindTexture for textures tagged as reflection targets.
+      */
+    VkExtent2D GetNgxReflectionCopyExtent(const D3D9CommonTexture* pTarget) const;
+
+    /**
+      * \brief: Reports that a reflection target's copy could not be created.
+      * Reflection captures then go back to the extent the game gives them.
+      */
+    void NotifyNgxReflectionCopyFailed();
+
+    /**
       * \brief: NGX passthrough mode: called from D3D9DeviceEx::SetShaderConstants for vertex shader
       * float constants. Stamps each written register with the draw that will consume it, so the
       * velocity capture can tell a skinned draw's own bone upload from registers left by earlier draws.
@@ -753,6 +768,45 @@ namespace dxvk {
     };
     std::vector<NgxGameSettingsCodePatch> m_ngxGameSettingsCodePatches;
 
+    // These members implement rtx.ngxPassthrough.fullResolutionReflections.
+    // FSceneCaptureProbeReflect::CaptureScene reads the scene buffer size through the settings shadow.
+    // The shadow holds a 1x1 buffer while reflections fill their targets.
+    // It holds the live buffer size otherwise.
+    bool m_ngxReflectionProbeScanDone = false;
+    uint32_t m_ngxReflectionScanAttempts = 0;
+    uint64_t m_ngxReflectionNextScanMs = 0;
+    // Holds the operands that read the buffer width, then those that read its height.
+    uintptr_t m_ngxReflectionProbeOperands[4] = {};
+    uintptr_t m_ngxReflectionBufferSizeRemoteAddr = 0;
+    bool m_ngxReflectionRedirectInstalled = false;
+    // Set when the redirect proved to have no effect or a copy could not be created.
+    bool m_ngxReflectionRedirectFailed = false;
+    // Set once a reflection capture has been recognised. Captures keep the game's extent until then,
+    // so a capture that is never recognised is never sampled at the wrong scale.
+    bool m_ngxReflectionCaptureRecognised = false;
+    // Holds whether the bound reflection targets were bound for a draw in the main view.
+    bool m_ngxReflectionMainViewBinding = false;
+    // Mirrors the buffer size in the shadow, which is written only when it changes.
+    uint32_t m_ngxReflectionShadowSize[2] = { 0, 0 };
+    // Holds the frame that started the current run of captures filling less than their target while the redirect is active.
+    uint32_t m_ngxReflectionPartialSinceFrame = 0;
+    uint32_t m_ngxReflectionTargetsLogged = 0;
+
+    // Holds the extent of the mirrored scene draws since the last reflection capture's gamma pass or main view scene draw.
+    // A mirrored view is a reflection capture, and its gamma pass copies that extent into its target.
+    uint32_t m_ngxMirroredCaptureExtent[2] = { 0, 0 };
+    bool m_ngxMirroredCapturePending = false;
+
+    void installNgxReflectionRedirect();
+    void updateNgxReflectionRedirect();
+    bool writeNgxReflectionShadow(uint32_t width, uint32_t height);
+    bool ngxReflectionRedirectActive() const;
+    void tagNgxReflectionTarget();
+    // Returns true when the draw renders into the scene colour through the main view's viewport.
+    // Its screen-aligned lookups then cover the main view's share of the scene buffer.
+    bool ngxDrawSamplesThroughMainView() const;
+    void refreshNgxReflectionBindings();
+
     // Shape alone never commits a candidate: the installed redirects are proven by driving a
     // known percentage and watching the game's own scene viewport respond. A disproven
     // candidate is rolled back, remembered, and the scan runs again for the next best match.
@@ -1114,6 +1168,7 @@ namespace dxvk {
       bool ngxDlfgHudlessPreview = false;
       bool ngxNeuralRendering = false;
       bool ngxObjectVelocities = false;
+      bool ngxFullResolutionReflections = false;
       int ngxDebugVisualization = 0;
       // Holds rtx.fsr.mipBiasOffset while AMD FSR is the upscaler in use.
       // Holds zero otherwise.

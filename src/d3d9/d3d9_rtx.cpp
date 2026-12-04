@@ -1005,6 +1005,7 @@ namespace dxvk {
     o.ngxNeuralRendering = DlssNeuralRendering::enable() &&
                            m_parent->GetDXVKDevice()->getCommon()->metaDlssNeuralRendering().supportsDlssNeuralRendering();
     o.ngxObjectVelocities = RtxNgxPassthrough::objectVelocities();
+    o.ngxFullResolutionReflections = RtxNgxPassthrough::fullResolutionReflections();
     o.ngxDebugVisualization = RtxNgxPassthrough::debugVisualization();
 
     const bool fsrInUse = RtxOptions::isFSREnabled() && !RtxNgxPassthrough::bypassUpscaler() &&
@@ -1566,17 +1567,22 @@ namespace dxvk {
     if (viewProjReg + 3 >= caps::MaxFloatConstantsSoftware || viewOriginReg >= caps::MaxFloatConstantsSoftware)
       return;
 
-    // Mirrored view rejection (SceneCapture reflection/portal probes premultiply a mirror
-    // matrix into the view, flipping the 3x3 determinant sign; the main view is always
-    // positive). Checked on the raw registers - the sign is transpose-invariant.
+    // Rejects mirrored views. A reflection probe premultiplies a mirror matrix into the view.
+    // That makes the view projection's handedness negative, while the main view's is positive.
     {
-      const Vector4& vpRow0 = d3d9State().vsConsts.fConsts[viewProjReg + 0];
-      const Vector4& vpRow1 = d3d9State().vsConsts.fConsts[viewProjReg + 1];
-      const Vector4& vpRow2 = d3d9State().vsConsts.fConsts[viewProjReg + 2];
-      const float vpDet3 =
-        vpRow0.x * (vpRow1.y * vpRow2.z - vpRow1.z * vpRow2.y) -
-        vpRow0.y * (vpRow1.x * vpRow2.z - vpRow1.z * vpRow2.x) +
-        vpRow0.z * (vpRow1.x * vpRow2.y - vpRow1.y * vpRow2.x);
+      const float vpDet3 = ngxPassthrough::viewProjectionHandedness(
+        d3d9State().vsConsts.fConsts[viewProjReg + 0],
+        d3d9State().vsConsts.fConsts[viewProjReg + 1],
+        d3d9State().vsConsts.fConsts[viewProjReg + 2]);
+
+      // A reflection capture's gamma pass copies the extent its mirrored draws cover into its target.
+      if (vpDet3 < 0.0f) {
+        const D3DVIEWPORT9& vp = d3d9State().viewport;
+        m_ngxMirroredCaptureExtent[0] = std::max(m_ngxMirroredCaptureExtent[0], uint32_t(vp.X + vp.Width));
+        m_ngxMirroredCaptureExtent[1] = std::max(m_ngxMirroredCaptureExtent[1], uint32_t(vp.Y + vp.Height));
+        m_ngxMirroredCapturePending = true;
+      }
+
       if (!std::isfinite(vpDet3) || vpDet3 < 0.0f)
         return;
     }
@@ -1668,6 +1674,13 @@ namespace dxvk {
         m_ngxSceneViewport = d3d9State().viewport;
         m_ngxSceneViewportValid = true;
         m_ngxSceneViewportLastValidFrame = m_ue3FrameCounter;
+
+        // Scene captures render before the main view.
+        // Mirrored draws recorded until now belong to a capture whose gamma pass was not recognised.
+        m_ngxMirroredCapturePending = false;
+        m_ngxMirroredCaptureExtent[0] = 0;
+        m_ngxMirroredCaptureExtent[1] = 0;
+
         if (m_ngxGameScreenPercentage < 99.5f &&
             ngxViewportMatchesDrivenScreenPercentage(m_ngxSceneViewport)) {
           m_ngxReducedSceneViewportThisFrame = true;
@@ -2892,13 +2905,28 @@ namespace dxvk {
     struct NgxGameSettingsShadow {
       float screenPercentage;
       int32_t upscaleScreenPercentage;
+
+      // Holds the scene buffer size FSceneCaptureProbeReflect::CaptureScene divides by.
+      uint32_t reflectionBufferWidth;
+      uint32_t reflectionBufferHeight;
     };
-    static_assert(sizeof(NgxGameSettingsShadow) == 8);
+    static_assert(sizeof(NgxGameSettingsShadow) == 16);
 
     constexpr uintptr_t kNgxShadowScreenPercentageOffset =
       offsetof(NgxGameSettingsShadow, screenPercentage);
     constexpr uintptr_t kNgxShadowUpscaleScreenPercentageOffset =
       offsetof(NgxGameSettingsShadow, upscaleScreenPercentage);
+    constexpr uintptr_t kNgxShadowReflectionBufferWidthOffset =
+      offsetof(NgxGameSettingsShadow, reflectionBufferWidth);
+    constexpr uintptr_t kNgxShadowReflectionBufferHeightOffset =
+      offsetof(NgxGameSettingsShadow, reflectionBufferHeight);
+
+    // A 1x1 buffer scales the reflection probe's view to at least its target's size, and the probe clamps it to that size.
+    // The view's origin stays 0, because a single view's RenderTargetX and RenderTargetY are 0.
+    constexpr uint32_t kNgxFullReflectionBufferSize = 1;
+
+    // Reflection captures that keep filling less than their target for this many frames show the redirect has no effect.
+    constexpr uint32_t kNgxReflectionPartialCaptureFrames = 60;
 
     struct NgxOperandSite {
       uintptr_t address = 0;
@@ -2913,6 +2941,9 @@ namespace dxvk {
       AbsoluteUpscale,
       RelativeScreenPercentage,
       RelativeUpscale,
+      ReflectionBufferWidth,
+      ReflectionBufferHeight,
+      Count,
     };
 
     struct NgxOperandRedirect {
@@ -3245,7 +3276,7 @@ namespace dxvk {
       size_t applied = 0;
       size_t skipped = 0;
       size_t unrestorable = 0;
-      size_t appliedByCategory[4] = {};
+      size_t appliedByCategory[size_t(NgxOperandCategory::Count)] = {};
     };
 
     // Per-site tolerance: a site that cannot be written, or that cannot regain its original page
@@ -3828,17 +3859,23 @@ namespace dxvk {
       return cached;
     }
 
-    // Finds and validates the renderer-facing settings operands in a 32-bit game module.
-    // Candidates the behavioural probe has already disproven are skipped, so a failed probe can
-    // simply rescan for the next best match.
-    NgxLocateResult ngxLocateGameSettings(HANDLE proc, uintptr_t base, uint32_t moduleSize,
-                                          const NgxGameSettingsScanInputs& inputs,
-                                          const std::vector<uintptr_t>& rejectedCandidates,
-                                          NgxLocatedGameSettings& outSettings) {
-      outSettings = {};
+    struct NgxSectionRange {
+      uintptr_t address = 0;
+      uint32_t size = 0;
+      bool executable = false;
+    };
 
-      if (inputs.backBufferWidth == 0 || inputs.backBufferHeight == 0)
-        return NgxLocateResult::Incomplete;
+    struct NgxSectionCopy {
+      uintptr_t address = 0;
+      std::vector<uint8_t> bytes;
+    };
+
+    // Lists the executable and writable data sections of a 32-bit PE module loaded in proc.
+    // outMissReason names what made the module unusable.
+    NgxLocateResult ngxReadModuleSectionRanges(HANDLE proc, uintptr_t base, uint32_t moduleSize,
+                                               std::vector<NgxSectionRange>& outRanges,
+                                               const char*& outMissReason) {
+      outRanges.clear();
 
       uint8_t headers[0x1000];
       SIZE_T bytesRead = 0;
@@ -3846,7 +3883,7 @@ namespace dxvk {
           bytesRead < sizeof(IMAGE_DOS_HEADER))
         return NgxLocateResult::Incomplete;
 
-      outSettings.missReason = "not a 32-bit PE module";
+      outMissReason = "not a 32-bit PE module";
 
       const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(headers);
       if (dos->e_magic != IMAGE_DOS_SIGNATURE)
@@ -3861,7 +3898,7 @@ namespace dxvk {
           nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
         return NgxLocateResult::Miss;
 
-      outSettings.missReason = "malformed PE section table";
+      outMissReason = "malformed PE section table";
 
       // IMAGE_NT_HEADERS32 = DWORD Signature; IMAGE_FILE_HEADER; IMAGE_OPTIONAL_HEADER32.
       // The section table follows the optional header (whose size is declared, so this is
@@ -3871,13 +3908,6 @@ namespace dxvk {
       const uint32_t sectionCount = nt->FileHeader.NumberOfSections;
       if (sectionCount == 0 || sectionCount > 96)
         return NgxLocateResult::Miss;
-
-      struct SectionRange {
-        uintptr_t address = 0;
-        uint32_t size = 0;
-        bool executable = false;
-      };
-      std::vector<SectionRange> sectionRanges;
 
       for (uint32_t i = 0; i < sectionCount; i++) {
         const uint32_t entryOffset = sectionTableOffset + i * uint32_t(sizeof(IMAGE_SECTION_HEADER));
@@ -3905,43 +3935,67 @@ namespace dxvk {
         if (size < kUe3SettingsDataTailSize)
           continue;
 
-        sectionRanges.push_back({ base + section->VirtualAddress, size, executable });
+        outRanges.push_back({ base + section->VirtualAddress, size, executable });
       }
 
-      struct SectionCopy {
-        uintptr_t address = 0;
-        std::vector<uint8_t> bytes;
-      };
+      return NgxLocateResult::Found;
+    }
 
-      const auto readSections = [&](bool executable, std::vector<SectionCopy>& out) {
-        for (const SectionRange& range : sectionRanges) {
-          if (range.executable != executable)
-            continue;
-
-          SectionCopy copy;
-          copy.address = range.address;
-          copy.bytes.resize(range.size);
-          SIZE_T sectionRead = 0;
-          if (!::ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(range.address),
-                                   copy.bytes.data(), range.size, &sectionRead) ||
-              sectionRead < range.size)
-            return false;
-          out.push_back(std::move(copy));
+    // Copies the executable or the writable data sections out of proc.
+    // Returns false when one could not be read whole, or when there are none.
+    bool ngxReadSectionCopies(HANDLE proc, const std::vector<NgxSectionRange>& ranges, bool executable,
+                              std::vector<NgxSectionCopy>& out) {
+      for (const NgxSectionRange& range : ranges) {
+        if (range.executable != executable) {
+          continue;
         }
-        return !out.empty();
-      };
+
+        NgxSectionCopy copy;
+        copy.address = range.address;
+        copy.bytes.resize(range.size);
+        SIZE_T sectionRead = 0;
+        if (!::ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(range.address),
+                                 copy.bytes.data(), range.size, &sectionRead) ||
+            sectionRead < range.size) {
+          return false;
+        }
+        out.push_back(std::move(copy));
+      }
+      return !out.empty();
+    }
+
+    // Finds and validates the renderer-facing settings operands in a 32-bit game module.
+    // Candidates the behavioural probe has already disproven are skipped, so a failed probe can
+    // simply rescan for the next best match.
+    NgxLocateResult ngxLocateGameSettings(HANDLE proc, uintptr_t base, uint32_t moduleSize,
+                                          const NgxGameSettingsScanInputs& inputs,
+                                          const std::vector<uintptr_t>& rejectedCandidates,
+                                          NgxLocatedGameSettings& outSettings) {
+      outSettings = {};
+
+      if (inputs.backBufferWidth == 0 || inputs.backBufferHeight == 0) {
+        return NgxLocateResult::Incomplete;
+      }
+
+      std::vector<NgxSectionRange> sectionRanges;
+      const NgxLocateResult sectionsResult =
+        ngxReadModuleSectionRanges(proc, base, moduleSize, sectionRanges, outSettings.missReason);
+      if (sectionsResult != NgxLocateResult::Found) {
+        return sectionsResult;
+      }
 
       // The code sections are two orders of magnitude larger than the data ones, so they are
       // only read once the data side has something worth looking for. Scans repeat until the
       // engine has populated GSystemSettings, and paying for the code copy every retry would
       // be a visible hitch each second.
-      std::vector<SectionCopy> dataSections;
-      if (!readSections(false, dataSections))
+      std::vector<NgxSectionCopy> dataSections;
+      if (!ngxReadSectionCopies(proc, sectionRanges, false, dataSections)) {
         return NgxLocateResult::Incomplete;
+      }
 
       // ---- Resolution-anchored candidate search -------------------------------------------
       struct Candidate {
-        const SectionCopy* section = nullptr;
+        const NgxSectionCopy* section = nullptr;
         size_t offset = 0;              // ScreenPercentage, within the section
         bool strictTail = false;
         bool fullscreenAgrees = false;
@@ -3967,7 +4021,7 @@ namespace dxvk {
                rejectedCandidates.end();
       };
 
-      for (const SectionCopy& section : dataSections) {
+      for (const NgxSectionCopy& section : dataSections) {
         const uint8_t* bytes = section.bytes.data();
         const size_t length = section.bytes.size();
 
@@ -4063,9 +4117,10 @@ namespace dxvk {
         return NgxLocateResult::Miss;
       }
 
-      std::vector<SectionCopy> executableSections;
-      if (!readSections(true, executableSections))
+      std::vector<NgxSectionCopy> executableSections;
+      if (!ngxReadSectionCopies(proc, sectionRanges, true, executableSections)) {
         return NgxLocateResult::Incomplete;
+      }
 
       // ---- Scoring: structural repeats and the optional ini cross-check --------------------
       for (Candidate& candidate : candidates) {
@@ -4186,7 +4241,7 @@ namespace dxvk {
         sites.push_back(site);
       };
 
-      for (const SectionCopy& section : executableSections) {
+      for (const NgxSectionCopy& section : executableSections) {
         const uint8_t* bytes = section.bytes.data();
         const size_t length = section.bytes.size();
 
@@ -4247,7 +4302,7 @@ namespace dxvk {
       // record. The head is the part that genuinely varies: the FSystemSettingsData sub-struct
       // split (DetailMode followed by a run of UBOOLs) only exists in later UE3 versions, and
       // Mirror's Edge predates it.
-      for (const SectionCopy& section : executableSections) {
+      for (const NgxSectionCopy& section : executableSections) {
         const uint8_t* bytes = section.bytes.data();
         const size_t length = section.bytes.size();
 
@@ -4336,6 +4391,54 @@ namespace dxvk {
         }
       }
 
+      return NgxLocateResult::Found;
+    }
+
+    struct NgxLocatedReflectionProbe {
+      // Holds the operands that read the buffer width, then those that read its height.
+      uintptr_t operandAddresses[4] = {};
+      uintptr_t bufferWidthAddress = 0;
+      const char* missReason = "no reason recorded";
+    };
+
+    // Finds the reads of the scene buffer size in Mirror's Edge's FSceneCaptureProbeReflect::CaptureScene.
+    // A match has to be the only one in the module's code.
+    NgxLocateResult ngxLocateReflectionProbe(HANDLE proc, uintptr_t base, uint32_t moduleSize,
+                                             NgxLocatedReflectionProbe& outProbe) {
+      outProbe = {};
+
+      std::vector<NgxSectionRange> sectionRanges;
+      const NgxLocateResult sectionsResult =
+        ngxReadModuleSectionRanges(proc, base, moduleSize, sectionRanges, outProbe.missReason);
+      if (sectionsResult != NgxLocateResult::Found) {
+        return sectionsResult;
+      }
+
+      std::vector<NgxSectionCopy> executableSections;
+      if (!ngxReadSectionCopies(proc, sectionRanges, true, executableSections)) {
+        return NgxLocateResult::Incomplete;
+      }
+
+      uint32_t matches = 0;
+      for (const NgxSectionCopy& section : executableSections) {
+        ngxPassthrough::ReflectionProbeSites sites;
+        const uint32_t sectionMatches =
+          ngxPassthrough::findReflectionProbeSites(section.bytes.data(), section.bytes.size(), sites);
+        if (sectionMatches != 0 && matches == 0) {
+          for (size_t site = 0; site < 4; site++) {
+            outProbe.operandAddresses[site] = section.address + sites.operandOffsets[site];
+          }
+          outProbe.bufferWidthAddress = sites.bufferWidthAddress;
+        }
+        matches += sectionMatches;
+      }
+
+      if (matches != 1) {
+        outProbe.missReason = matches == 0
+          ? "no code matches the reflection capture's reads of the scene buffer size"
+          : "more than one place matches the reflection capture's reads of the scene buffer size";
+        return NgxLocateResult::Miss;
+      }
       return NgxLocateResult::Found;
     }
 
@@ -4893,6 +4996,16 @@ namespace dxvk {
       }
     }
 
+    if (m_ngxReflectionRedirectInstalled) {
+      uint32_t liveBufferWidth = 0;
+      uint32_t liveBufferHeight = 0;
+      if (ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr, liveBufferWidth) &&
+          ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr + sizeof(uint32_t),
+                              liveBufferHeight)) {
+        writeNgxReflectionShadow(liveBufferWidth, liveBufferHeight);
+      }
+    }
+
     bool allRedirectsReleased = true;
     bool suspensionComplete = false;
     bool shadowReleased = false;
@@ -4979,6 +5092,14 @@ namespace dxvk {
       }
       m_ngxGameSettingsCodePatches.clear();
       m_ngxGameSettingsShadowRemoteAddr = 0;
+
+      // The next settings shadow can carry the located reflection probe's reads again.
+      m_ngxReflectionRedirectInstalled = false;
+      m_ngxReflectionShadowSize[0] = 0;
+      m_ngxReflectionShadowSize[1] = 0;
+      if (m_ngxReflectionBufferSizeRemoteAddr != 0) {
+        m_ngxReflectionProbeScanDone = false;
+      }
     } else {
       Logger::warn(
         "[RTX NGX Passthrough] One or more settings reader operands could not be restored; "
@@ -4988,6 +5109,9 @@ namespace dxvk {
           "[RTX NGX Passthrough] The retained renderer shadow could not be fully returned "
           "to the game's live values.");
       }
+
+      // A retained reflection probe operand keeps reading the live buffer size through the shadow.
+      m_ngxReflectionRedirectFailed = true;
     }
 
     m_ngxScreenPercentageDriven = false;
@@ -4995,6 +5119,209 @@ namespace dxvk {
     m_ngxEngineUpscaleAvailable = false;
     m_ngxRuntimeOwnedUpscale = false;
     m_ngxMissingEngineUpscaleFrames = 0;
+  }
+
+  bool D3D9Rtx::ngxReflectionRedirectActive() const {
+    return m_ngxReflectionRedirectInstalled &&
+           m_ngxReflectionShadowSize[0] == kNgxFullReflectionBufferSize &&
+           m_ngxReflectionShadowSize[1] == kNgxFullReflectionBufferSize;
+  }
+
+  bool D3D9Rtx::writeNgxReflectionShadow(uint32_t width, uint32_t height) {
+    if (width == m_ngxReflectionShadowSize[0] && height == m_ngxReflectionShadowSize[1]) {
+      return true;
+    }
+
+    if (!ngxWriteProcessExactRetry(m_ngxGameProcess,
+                                   m_ngxGameSettingsShadowRemoteAddr + kNgxShadowReflectionBufferWidthOffset,
+                                   width) ||
+        !ngxWriteProcessExactRetry(m_ngxGameProcess,
+                                   m_ngxGameSettingsShadowRemoteAddr + kNgxShadowReflectionBufferHeightOffset,
+                                   height)) {
+      // A half-written size is written again on the next update.
+      m_ngxReflectionShadowSize[0] = 0;
+      m_ngxReflectionShadowSize[1] = 0;
+      ONCE(Logger::warn("[RTX NGX Passthrough] Could not update the reflection capture's buffer size in the "
+                        "renderer shadow. It will be retried."));
+      return false;
+    }
+
+    m_ngxReflectionShadowSize[0] = width;
+    m_ngxReflectionShadowSize[1] = height;
+    return true;
+  }
+
+  void D3D9Rtx::updateNgxReflectionRedirect() {
+    const bool wanted = m_frameOptions.ngxFullResolutionReflections && !m_passthroughSuspended &&
+                        !m_ngxReflectionRedirectFailed && m_ngxGameSettingsRedirectsValid;
+
+    if (!m_ngxReflectionRedirectInstalled && wanted) {
+      installNgxReflectionRedirect();
+    }
+
+    if (!m_ngxReflectionRedirectInstalled || m_ngxGameProcess == nullptr || m_ngxGameSettingsShadowRemoteAddr == 0) {
+      return;
+    }
+
+    const bool fullResolution = wanted && m_ngxReflectionCaptureRecognised;
+    uint32_t width = kNgxFullReflectionBufferSize;
+    uint32_t height = kNgxFullReflectionBufferSize;
+    if (!fullResolution &&
+        (!ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr, width) ||
+         !ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr + sizeof(uint32_t), height))) {
+      return;
+    }
+
+    const bool wasActive = ngxReflectionRedirectActive();
+    if (writeNgxReflectionShadow(width, height) && ngxReflectionRedirectActive() != wasActive) {
+      m_ngxReflectionPartialSinceFrame = 0;
+      Logger::info(fullResolution
+        ? "[RTX NGX Passthrough] Planar reflections render at their targets' full resolution."
+        : "[RTX NGX Passthrough] Planar reflections render at the resolution the game gives them.");
+    }
+  }
+
+  void D3D9Rtx::installNgxReflectionRedirect() {
+    if (m_ngxReflectionProbeScanDone || m_ngxGameProcess == nullptr ||
+        m_ngxGameSettingsShadowRemoteAddr == 0 || m_ngxSceneColorImage == nullptr) {
+      return;
+    }
+
+    const uint64_t nowMs = ::GetTickCount64();
+    if (nowMs < m_ngxReflectionNextScanMs) {
+      return;
+    }
+    m_ngxReflectionNextScanMs = nowMs + kNgxSettingsScanRetryIntervalMs;
+
+    const auto retryOrGiveUp = [&](const std::string& reason) {
+      if (++m_ngxReflectionScanAttempts < kNgxSettingsScanMaxAttempts) {
+        return;
+      }
+      m_ngxReflectionProbeScanDone = true;
+      Logger::warn(str::format("[RTX NGX Passthrough] ", reason,
+                               " Planar reflections keep the resolution the game gives them."));
+    };
+
+    if (m_ngxReflectionBufferSizeRemoteAddr == 0) {
+      uintptr_t moduleBase = 0;
+      uint32_t moduleSize = 0;
+      std::wstring modulePath;
+      if (!ngxGetMainModule(m_ngxGameProcessId, moduleBase, moduleSize, modulePath)) {
+        retryOrGiveUp("The game's module could not be listed to find its reflection capture.");
+        return;
+      }
+
+      NgxLocatedReflectionProbe located;
+      const NgxLocateResult result = ngxLocateReflectionProbe(m_ngxGameProcess, moduleBase, moduleSize, located);
+      if (result == NgxLocateResult::Incomplete) {
+        retryOrGiveUp("The game's code could not be read to find its reflection capture.");
+        return;
+      }
+      if (result == NgxLocateResult::Miss) {
+        m_ngxReflectionProbeScanDone = true;
+        Logger::info(str::format("[RTX NGX Passthrough] Planar reflections keep the resolution the game gives them: ",
+                                 located.missReason, "."));
+        return;
+      }
+
+      std::copy(std::begin(located.operandAddresses), std::end(located.operandAddresses),
+                std::begin(m_ngxReflectionProbeOperands));
+      m_ngxReflectionBufferSizeRemoteAddr = located.bufferWidthAddress;
+    }
+
+    // The located size has to be the one the scene colour was allocated with.
+    uint32_t liveWidth = 0;
+    uint32_t liveHeight = 0;
+    const VkExtent3D& sceneExtent = m_ngxSceneColorImage->info().extent;
+    if (!ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr, liveWidth) ||
+        !ngxReadProcessExact(m_ngxGameProcess, m_ngxReflectionBufferSizeRemoteAddr + sizeof(uint32_t), liveHeight) ||
+        liveWidth != sceneExtent.width || liveHeight != sceneExtent.height) {
+      retryOrGiveUp(str::format("The reflection capture's scene buffer size (", liveWidth, "x", liveHeight,
+                                ") is not the scene colour's ", sceneExtent.width, "x", sceneExtent.height, "."));
+      return;
+    }
+
+    // The shadow holds the live size before any operand reads it.
+    if (!writeNgxReflectionShadow(liveWidth, liveHeight)) {
+      return;
+    }
+
+    std::vector<NgxOperandRedirect> redirects;
+    redirects.reserve(std::size(m_ngxReflectionProbeOperands));
+    for (size_t site = 0; site < std::size(m_ngxReflectionProbeOperands); site++) {
+      const bool readsWidth = site < ngxPassthrough::kReflectionProbeWidthOperandCount;
+      const uintptr_t shadowOffset = readsWidth
+        ? kNgxShadowReflectionBufferWidthOffset
+        : kNgxShadowReflectionBufferHeightOffset;
+      const NgxOperandCategory category = readsWidth
+        ? NgxOperandCategory::ReflectionBufferWidth
+        : NgxOperandCategory::ReflectionBufferHeight;
+      redirects.push_back({
+        m_ngxReflectionProbeOperands[site],
+        uint32_t(m_ngxReflectionBufferSizeRemoteAddr + (readsWidth ? 0 : sizeof(uint32_t))),
+        uint32_t(m_ngxGameSettingsShadowRemoteAddr + shadowOffset),
+        0, false, false, category
+      });
+    }
+
+    std::vector<NgxOperandRedirect> activeRedirects;
+    activeRedirects.reserve(redirects.size());
+    NgxOperandApplyResult applyResult;
+    {
+      NgxScopedThreadSuspension suspended(m_ngxGameProcessId);
+      if (suspended.complete()) {
+        applyResult = ngxApplyOperandRedirects(m_ngxGameProcess, redirects, activeRedirects);
+      } else {
+        applyResult.skipped = redirects.size();
+      }
+    }
+
+    // A partial set would fill the target along one axis only.
+    const bool allApplied = applyResult.applied == redirects.size();
+    if (!allApplied) {
+      for (NgxOperandRedirect& redirect : activeRedirects) {
+        if (!redirect.forceRestore && !ngxRestoreCodeOperand(m_ngxGameProcess, redirect)) {
+          redirect.forceRestore = true;
+        }
+      }
+      activeRedirects.erase(
+        std::remove_if(activeRedirects.begin(), activeRedirects.end(),
+                       [](const NgxOperandRedirect& redirect) {
+                         return !redirect.forceRestore;
+                       }),
+        activeRedirects.end());
+    }
+
+    for (const NgxOperandRedirect& redirect : activeRedirects) {
+      m_ngxGameSettingsCodePatches.push_back({
+        redirect.address, redirect.original, redirect.redirected,
+        redirect.originalProtection,
+        redirect.originalProtectionKnown, redirect.forceRestore
+      });
+    }
+
+    if (!allApplied) {
+      if (activeRedirects.empty()) {
+        retryOrGiveUp("The reflection capture's reads of the scene buffer size could not be redirected.");
+        return;
+      }
+
+      // An operand that could not be restored keeps reading the live size through the shadow.
+      m_ngxReflectionRedirectInstalled = true;
+      m_ngxReflectionRedirectFailed = true;
+      m_ngxReflectionProbeScanDone = true;
+      Logger::err("[RTX NGX Passthrough] The reflection capture's redirect could not be applied or fully rolled "
+                  "back. Planar reflections keep the resolution the game gives them.");
+      return;
+    }
+
+    m_ngxReflectionRedirectInstalled = true;
+    m_ngxReflectionProbeScanDone = true;
+    Logger::info(str::format(
+      "[RTX NGX Passthrough] Reflection capture redirect installed: scene buffer size at 0x", std::hex,
+      m_ngxReflectionBufferSizeRemoteAddr, ", read at 0x", m_ngxReflectionProbeOperands[0],
+      ", 0x", m_ngxReflectionProbeOperands[1], ", 0x", m_ngxReflectionProbeOperands[2],
+      " and 0x", m_ngxReflectionProbeOperands[3], std::dec, "."));
   }
 
   // Reads the constants of the draw about to be suppressed. UE3's GammaCorrectionPixelShader is
@@ -5367,6 +5694,127 @@ namespace dxvk {
     }
 
     Logger::info(line);
+  }
+
+  void D3D9Rtx::tagNgxReflectionTarget() {
+    // A reflection capture ends with UE3's FinishRenderViewTarget gamma pass, which copies its scene into its target.
+    if (!m_parent->UseProgrammablePS() || d3d9State().pixelShader.ptr() == nullptr ||
+        !ngxShaderIsFinishRenderViewTargetGamma(getUe3ShaderFeatureInfo(d3d9State().pixelShader->GetCommonShader()))) {
+      return;
+    }
+
+    const uint32_t filledWidth = m_ngxMirroredCaptureExtent[0];
+    const uint32_t filledHeight = m_ngxMirroredCaptureExtent[1];
+    m_ngxMirroredCapturePending = false;
+    m_ngxMirroredCaptureExtent[0] = 0;
+    m_ngxMirroredCaptureExtent[1] = 0;
+
+    D3D9CommonTexture* pTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture();
+    if (pTarget == nullptr || pTarget->GetImage() == nullptr || pTarget->Desc()->MipLevels != 1) {
+      return;
+    }
+
+    const DxvkImage* pImage = pTarget->GetImage().ptr();
+    if (pImage == m_ngxSceneColorImage.ptr() || pImage == m_ngxFrameBackbufferImage.ptr()) {
+      return;
+    }
+
+    const VkExtent3D& extent = pImage->info().extent;
+    const VkExtent2D filled = { std::min(filledWidth, extent.width), std::min(filledHeight, extent.height) };
+
+    constexpr uint32_t kReflectionTargetLogLimit = 8;
+    if (!pTarget->IsNgxReflectionTarget() && m_ngxReflectionTargetsLogged < kReflectionTargetLogLimit) {
+      m_ngxReflectionTargetsLogged++;
+      Logger::info(str::format("[RTX NGX Passthrough] Planar reflection target: ", extent.width, "x", extent.height,
+                               ", captured into ", filled.width, "x", filled.height, "."));
+    }
+
+    pTarget->TagNgxReflectionTarget(filled);
+    m_parent->MarkNgxReflectionCopyStale(pTarget);
+    m_ngxReflectionCaptureRecognised = true;
+
+    if (!ngxReflectionRedirectActive()) {
+      return;
+    }
+
+    // With the redirect in place, every capture fills its whole target.
+    if (filled.width >= extent.width && filled.height >= extent.height) {
+      m_ngxReflectionPartialSinceFrame = 0;
+    } else if (m_ngxReflectionPartialSinceFrame == 0) {
+      m_ngxReflectionPartialSinceFrame = std::max(m_ue3FrameCounter, 1u);
+    } else if (!m_ngxReflectionRedirectFailed &&
+               m_ue3FrameCounter - m_ngxReflectionPartialSinceFrame >= kNgxReflectionPartialCaptureFrames) {
+      m_ngxReflectionRedirectFailed = true;
+      Logger::warn(str::format(
+        "[RTX NGX Passthrough] The reflection capture kept filling ", filled.width, "x", filled.height, " of its ",
+        extent.width, "x", extent.height, " target with the redirect in place. Planar reflections keep the "
+        "resolution the game gives them."));
+    }
+  }
+
+  void D3D9Rtx::refreshNgxReflectionBindings() {
+    // Only the main view samples a planar reflection through its copy, and a sampler stays bound across draws.
+    // A draw that enters or leaves the main view rebinds the reflection targets.
+    const bool mainView = ngxDrawSamplesThroughMainView();
+    if (mainView != m_ngxReflectionMainViewBinding) {
+      m_ngxReflectionMainViewBinding = mainView;
+      m_parent->MarkNgxReflectionTargetBindingsDirty();
+    }
+  }
+
+  bool D3D9Rtx::ngxDrawSamplesThroughMainView() const {
+    if (m_ngxSceneColorImage == nullptr || d3d9State().renderTargets[kRenderTargetIndex] == nullptr) {
+      return false;
+    }
+
+    const D3D9CommonTexture* pRenderTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture();
+    if (pRenderTarget == nullptr || pRenderTarget->GetImage().ptr() != m_ngxSceneColorImage.ptr()) {
+      return false;
+    }
+
+    const D3DVIEWPORT9& viewport = d3d9State().viewport;
+    const auto withinPixels = [](uint32_t a, uint32_t b) {
+      return a + kNgxViewportMatchPixels >= b && b + kNgxViewportMatchPixels >= a;
+    };
+    return withinPixels(viewport.Width, m_ngxSceneViewport.Width) &&
+           withinPixels(viewport.Height, m_ngxSceneViewport.Height);
+  }
+
+  VkExtent2D D3D9Rtx::GetNgxReflectionCopyExtent(const D3D9CommonTexture* pTarget) const {
+    const DxvkImageCreateInfo& targetInfo = pTarget->GetImage()->info();
+    const VkExtent2D sampledAsIs = { targetInfo.extent.width, targetInfo.extent.height };
+
+    const bool sceneViewportUsable =
+      m_ngxSceneViewportValid ||
+      (m_ngxSceneViewportLastValidFrame != 0 &&
+       m_ue3FrameCounter - m_ngxSceneViewportLastValidFrame <= kNgxSceneViewportStaleFrameLimit);
+    if (m_ngxReflectionRedirectFailed || m_ngxSceneColorImage == nullptr || !sceneViewportUsable ||
+        targetInfo.sampleCount != VK_SAMPLE_COUNT_1_BIT || !ngxDrawSamplesThroughMainView()) {
+      return sampledAsIs;
+    }
+
+    const VkExtent3D& bufferExtent = m_ngxSceneColorImage->info().extent;
+    const VkExtent2D filled = pTarget->GetNgxReflectionFilled();
+    const uint32_t width =
+      ngxPassthrough::reflectionCopySize(filled.width, m_ngxSceneViewport.Width, bufferExtent.width);
+    const uint32_t height =
+      ngxPassthrough::reflectionCopySize(filled.height, m_ngxSceneViewport.Height, bufferExtent.height);
+
+    // A capture within the view's share is sampled where it is.
+    if ((width <= sampledAsIs.width && height <= sampledAsIs.height) ||
+        width > caps::MaxTextureDimension || height > caps::MaxTextureDimension) {
+      return sampledAsIs;
+    }
+
+    return { std::max(width, sampledAsIs.width), std::max(height, sampledAsIs.height) };
+  }
+
+  void D3D9Rtx::NotifyNgxReflectionCopyFailed() {
+    if (!m_ngxReflectionRedirectFailed) {
+      Logger::warn("[RTX NGX Passthrough] A reflection target's copy could not be created. Planar reflections keep "
+                   "the resolution the game gives them.");
+    }
+    m_ngxReflectionRedirectFailed = true;
   }
 
   void D3D9Rtx::NotifyStretchRect(const Rc<DxvkImage>& sourceImage, const Rc<DxvkImage>& destImage) {
@@ -7136,6 +7584,15 @@ namespace dxvk {
       return false;
     }
 
+    // A planar reflection's gamma pass reads scene colour inside its capture, before the main view renders.
+    // Its viewport covers the main view's rect when the render resolution is near the reflection target's size.
+    if (d3d9State().renderTargets[kRenderTargetIndex] != nullptr) {
+      const D3D9CommonTexture* pRenderTarget = d3d9State().renderTargets[kRenderTargetIndex]->GetCommonTexture();
+      if (pRenderTarget != nullptr && pRenderTarget->IsNgxReflectionTarget()) {
+        return false;
+      }
+    }
+
     const bool coversBackbuffer = vp.Width + 1 >= backBufferWidth && vp.Height + 1 >= backBufferHeight;
 
     // ScreenPercentage and post-process volumes cover the scene viewport.
@@ -7257,6 +7714,8 @@ namespace dxvk {
         m_parent->m_flags.set(D3D9DeviceFlag::DirtyViewportScissor);
       }
     }
+
+    refreshNgxReflectionBindings();
 
     // Where the scene ends. Deliberately independent of camera reconstruction: the last depth
     // priority group is where the first person mesh and held weapon are, they are skinned, and
@@ -7461,6 +7920,13 @@ namespace dxvk {
     if (m_parent->UseProgrammableVS() && d3d9State().vertexShader.ptr() != nullptr) {
       tryNgxPassthroughCameraCapture(drawContext.PrimitiveCount);
     }
+
+    if (m_ngxMirroredCapturePending) {
+      tagNgxReflectionTarget();
+    }
+
+    // The camera capture can switch the scene colour to the frame's other surface.
+    refreshNgxReflectionBindings();
 
     // Dynamic object capture for the velocity raster pass
     tryCaptureNgxVelocityDraw(drawContext);
@@ -8001,6 +8467,7 @@ namespace dxvk {
 
     // Update the effective settings before the next frame.
     applyNgxPassthroughScreenPercentage();
+    updateNgxReflectionRedirect();
 
     const auto currentReflexFrameId = GetReflexFrameId();
 
@@ -8097,6 +8564,9 @@ namespace dxvk {
     m_ngxDiagSawPostQuad = false;
     m_ngxDiagSceneColorReady = false;
     m_ngxBackbufferDrawSeenThisFrame = false;
+    m_ngxMirroredCapturePending = false;
+    m_ngxMirroredCaptureExtent[0] = 0;
+    m_ngxMirroredCaptureExtent[1] = 0;
 
     logNgxUe3Profile();
     updateNgxInjectionFallbacks();

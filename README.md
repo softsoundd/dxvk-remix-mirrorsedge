@@ -25,6 +25,7 @@ How it works:
 - The upscaler runs on the game's HDR scene colour before its post-processing, so bloom, tonemapping, and depth of field work on the anti-aliased image. If the runtime can't find a post-process pass, it upscales the finished frame before the UI is drawn.
 - The runtime rebuilds depth and motion vectors from the game's depth buffer and camera, and adds true motion for moving objects, including skinned and CPU-animated meshes. DLSS, Frame Generation, DLSS-NR, and motion blur all use them.
 - The upscaler's quality mode sets the game's render resolution through UE3's ScreenPercentage. Full Resolution with DLSS is DLAA, and AMD FSR calls it Native AA.
+- Planar reflections keep their full resolution at every quality mode (`rtx.ngxPassthrough.fullResolutionReflections`). The game would otherwise shrink them with the render resolution.
 - Frame Generation gets a copy of each frame without the UI, which reduces HUD warping. DLSS-NR runs on the finished frame before the UI.
 
 Known issues:
