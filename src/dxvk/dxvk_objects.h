@@ -37,6 +37,9 @@
 // NV-DXVK start: HDR output
 #include "rtx_render/rtx_hdr.h"
 // NV-DXVK end
+// NV-DXVK start: HDR/SDR analysis overlay
+#include "rtx_render/rtx_hdr_analysis.h"
+// NV-DXVK end
 #include "rtx_render/rtx_ngx_wrapper.h"
 #include "rtx_render/rtx_ngx_passthrough.h"
 #include "rtx_render/rtx_dlfg.h"
@@ -134,6 +137,12 @@ namespace dxvk {
     // NV-DXVK start: HDR output
     RtxHdr& metaHdr() {
       return m_hdr.get();
+    }
+    // NV-DXVK end
+
+    // NV-DXVK start: HDR/SDR analysis overlay
+    RtxHdrAnalysis& metaHdrAnalysis() {
+      return m_hdrAnalysis.get();
     }
     // NV-DXVK end
 
@@ -256,6 +265,9 @@ namespace dxvk {
     Active<RtxNgxPassthrough>               m_ngxPassthrough;
     // NV-DXVK start: HDR output
     Active<RtxHdr>                          m_hdr;
+    // NV-DXVK end
+    // NV-DXVK start: HDR/SDR analysis overlay
+    Active<RtxHdrAnalysis>                  m_hdrAnalysis;
     // NV-DXVK end
     Active<DxvkDLFG>                        m_dlfg;
     Active<DxvkDLSS>                        m_dlss;

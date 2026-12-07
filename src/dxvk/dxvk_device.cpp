@@ -528,6 +528,9 @@ namespace dxvk {
     // NV-DXVK start: HDR output
     m_hdr(device),
     // NV-DXVK end
+    // NV-DXVK start: HDR/SDR analysis overlay
+    m_hdrAnalysis(device),
+    // NV-DXVK end
     m_dlfg(device),
     m_dlss(device),
     m_dlssNeuralRendering(device),

@@ -689,6 +689,8 @@ namespace dxvk {
       }
     }
 
+    m_device->getCommon()->metaHdrAnalysis().showOverlay();
+
     showHudMessages(ctx);
 
 #ifdef REMIX_DEVELOPMENT
@@ -2349,6 +2351,12 @@ namespace dxvk {
     if (RemixGui::CollapsingHeader("HDR", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
       common->metaHdr().showImguiSettings();
+      ImGui::Unindent();
+    }
+
+    if (RemixGui::CollapsingHeader("HDR Analysis", collapsingHeaderClosedFlags)) {
+      ImGui::Indent();
+      common->metaHdrAnalysis().showImguiSettings();
       ImGui::Unindent();
     }
 

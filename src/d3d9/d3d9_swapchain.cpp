@@ -1310,6 +1310,13 @@ namespace dxvk {
       m_device->getCommon()->metaNgxPassthrough().blitDebugOverlayToPresent(m_context.ptr(), swapImage);
       // NV-DXVK end
 
+      // NV-DXVK start: HDR/SDR analysis overlay
+      // The loop presents the same frame once per sync interval, so it is measured on the first pass only.
+      if (i == 0) {
+        m_device->getCommon()->metaHdrAnalysis().process(m_context.ptr(), swapImage, swapImageView, srcRect);
+      }
+      // NV-DXVK end
+
       // NV-DXVK start: HDR output
       // An HDR swap chain takes the back buffer through the encode pass. The HUD and the Remix menu draw
       // into an SDR overlay first, which the encode blends in as the game's own UI is blended.

@@ -63,14 +63,21 @@ float hdrDitherNoise(float2 pixel)
   return frac(sin(dot(pixel, float2(12.9898f, 78.233f))) * 43758.5453f);
 }
 
-float3 hdrEncodeOutput(float3 encoded, float2 pixel, HdrOutputPushConstants args)
+// Returns the light the display receives for a colour in the intermediate, in nits and in the output's primaries.
+// Those are BT.2020 for PQ and BT.709 for scRGB.
+float3 hdrDisplayNits(float3 encoded, float uiWhiteNits, float peakNits, uint encoding)
 {
   // The colour is clipped to BT.2020, the widest gamut either encoding carries.
-  const float3 bt2020 = max(mul(kBt709ToBt2020, hdrDecodeGamma22(encoded)), 0.0f) * args.uiWhiteNits;
-  float3 nits = args.encoding == HDR_OUTPUT_ENCODING_PQ ? bt2020 : mul(kBt2020ToBt709, bt2020);
+  const float3 bt2020 = max(mul(kBt709ToBt2020, hdrDecodeGamma22(encoded)), 0.0f) * uiWhiteNits;
+  const float3 nits = encoding == HDR_OUTPUT_ENCODING_PQ ? bt2020 : mul(kBt2020ToBt709, bt2020);
 
-  const float maxChannel = max(max(max(nits.r, nits.g), nits.b), args.peakNits);
-  nits *= args.peakNits / maxChannel;
+  const float maxChannel = max(max(max(nits.r, nits.g), nits.b), peakNits);
+  return nits * (peakNits / maxChannel);
+}
+
+float3 hdrEncodeOutput(float3 encoded, float2 pixel, HdrOutputPushConstants args)
+{
+  const float3 nits = hdrDisplayNits(encoded, args.uiWhiteNits, args.peakNits, args.encoding);
 
   if (args.encoding != HDR_OUTPUT_ENCODING_PQ)
   {

@@ -107,8 +107,9 @@ namespace ImGui_ImplDxvk {
     const VkDeviceSize alignment = 256;
   };
 
-  // Global singleton per ImGui context
-  static Backend* g = nullptr;
+  // Every translation unit that includes this header shares the backend.
+  // A file-scope static would give each .cpp its own copy, so Init in one and AddTexture in another would disagree.
+  inline Backend* g = nullptr;
 
   // Utility: (re)create a HOST_VISIBLE | HOST_COHERENT buffer of given size/usage, name is for debugging.
   static Rc<DxvkBuffer> CreateHostBuffer(const Rc<DxvkDevice>& dev,

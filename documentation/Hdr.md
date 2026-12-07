@@ -185,6 +185,38 @@ The metadata is applied when the presenter acquires an image, so frame generatio
 - **DLSS Frame Generation** presents HDR10, since it doesn't take scRGB: with values above 1, its standard model darkens the generated frames, which flickers. It sets `colorBuffersHDR` while the swap chain is HDR, and recreates its feature when the swap chain's format or encoding changes.
 - **AMD FSR Frame Generation** takes either encoding. It sets `FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE` for HDR swap chains, its swap chain reads the transfer function from the colour space, and the HDR metadata gives it the luminance range. Its context is recreated with the swap chain anyway.
 
+## Analysis
+
+The developer menu's Rendering > HDR Analysis section turns on an HDR/SDR analysis overlay. The colour science is built from the BT.709, DCI-P3 and BT.2020 primaries with D65, SMPTE ST 2084 PQ, and CIE 1976 u'v'. The spectral locus comes from published CIE 1931 2-degree chromaticities.
+
+### Panels and views
+
+The statistics, CIE and waveform panels are ImGui pop-outs, like the Reflex latency stats window. They show whenever analysis is on, whether or not the Remix menu is open. With the menu closed they ignore input. With it open they can be moved, resized and closed, and closing one turns off its option in the section. The section's Reset panel layout button returns them to their default corners: statistics top-left (or top-right), CIE bottom-left, waveform bottom-right. The brightness option sets the white of the panels and of the per-pixel views as a fraction of UI white rather than in nits, because the encode scales both by UI white.
+
+Values are in nits in HDR and in percent of white in SDR. The per-pixel views' levels use the same units, so a level set in one mode means something else in the other. The panels refresh their numbers at the update interval, and at once when the output switches between HDR and SDR.
+
+The statistics panel's CLL column is each pixel's content light level, max(R, G, B), before the row's max, average or min is taken. Its max is the frame's MaxCLL and its average is the frame-average light level, as CTA-861.3 defines them. In SDR the column is the same max(R, G, B), in percent. The optional R, G and B columns instead take each channel's max, average or min on its own. The probe reads the pixel under the cursor while the Remix menu is open, and the centre of the screen otherwise. The panel names the pixel it read, and notes when that pixel is at the peak in HDR or at white in SDR, where it may be clipped.
+
+The CIE diagram's axes share one scale, so it keeps its shape. Inside the locus a dim fill shows each chromaticity's hue, and the frame's chromaticities draw over it in their own colour, brighter where more pixels fall. A cross marks the probe's chromaticity. In SDR only the BT.709 outline is drawn, since SDR output can't leave it.
+
+The waveform's scale is PQ up to the cutoff in HDR, and gamma 2.2 up to white in SDR. Its legend names the lines for the frame's max and min luminance, and in HDR the game white and the peak. The parade draws the whole screen's R, G and B side by side, each over a third of the columns. An outline joins each column's highest and lowest occupied levels.
+
+The per-pixel views paint over the picture: a luminance heatmap, a gamut map in HDR, a pulsing highlight of the pixels between two levels, and black above or below a level.
+
+Gamut classes stop at BT.2020, because the encode clips there. There is no Pointer's gamut outline and no colour-space override, because the output encoding is known.
+
+### Measurement
+
+`RtxHdrAnalysis::process` runs once per present, on the first pass of the sync-interval loop, after the NGX debug overlay and before the Remix menu and the encode. It measures the game frame and HUD as they sit on the back buffer, over the part of it the game presents, less the crops. The Remix menu and the analysis panels themselves are excluded, because they draw later.
+
+In an HDR session the sample path matches the encode: gamma 2.2 decode, BT.2020 clip, UI-white scale and peak clamp, reported in BT.2020 nits. Luminance uses the BT.2020 Y coefficients. HDR10 and scRGB therefore report the same values, apart from saturated colours at the peak, where each encoding clamps its own channels. In an SDR session, or an HDR session's SDR fallback, the path is a gamma 2.2 decode clipped to 0 to 1, reported as percent of white in BT.709, with no gamut section.
+
+The GPU clears the histograms, measures the active area in 16×16 tiles (with CIE and waveform histograms at every second pixel), finds the histograms' peaks in a parallel pass, reduces the partials into a stats block, renders the CIE and waveform textures for the panels that are open, and optionally paints per-pixel views into an RGBA16F image that is blitted onto the back buffer. Stats are copied into a three-slot host-visible ring with a fence, so the panels never stall.
+
+The CIE diagram and the waveform have a histogram cell for each pixel they cover on screen, up to 1024 along an axis (and 512 levels for the waveform), so they stay sharp at any panel size. The panels report their sizes each frame, and the next frame renders at them.
+
+The waveform's columns don't divide the sampled screen columns evenly, so each cell's count is divided by the number of sampled screen columns its column holds before its brightness is taken. Without that, the waveform would show vertical stripes wherever a column caught one more screen column than its neighbour.
+
 ## Diagnostics
 
 The developer menu's Rendering > HDR section has the HDR tab's calibration settings, and tables of:
