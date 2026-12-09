@@ -178,6 +178,111 @@ namespace dxvk
       WinVerifyTrust(static_cast<HWND>(nullptr), &action, &trustData);
       return status != ERROR_SUCCESS;
     }
+
+    struct DlssNrForwarder {
+      HMODULE module = nullptr;
+      PFN_dlssnr_forwarder_last_error_message lastError = nullptr;
+      PFN_dlssnr_vulkan_init init = nullptr;
+      PFN_dlssnr_vulkan_create create = nullptr;
+      PFN_dlssnr_vulkan_evaluate evaluate = nullptr;
+      PFN_dlssnr_vulkan_release release = nullptr;
+      PFN_dlssnr_required_driver_version requiredDriverVersion = nullptr;
+      bool snippetInitialized = false;
+      bool loadAttempted = false;
+
+      bool load() {
+        if (loadAttempted) {
+          return module != nullptr && init != nullptr && create != nullptr && evaluate != nullptr && release != nullptr;
+        }
+        loadAttempted = true;
+
+        const std::string path = env::getDllDirectory() + "\\nvngx.dll_dlssnr.dll";
+        module = LoadLibraryW(str::tows(path.c_str()).c_str());
+        if (module == nullptr) {
+          Logger::warn(str::format("DLSS-NR forwarder was not loaded from ", path, " (", GetLastError(), ")"));
+          return false;
+        }
+
+        lastError = reinterpret_cast<PFN_dlssnr_forwarder_last_error_message>(GetProcAddress(module, "dlssnr_forwarder_last_error_message"));
+        init = reinterpret_cast<PFN_dlssnr_vulkan_init>(GetProcAddress(module, "dlssnr_vulkan_init"));
+        create = reinterpret_cast<PFN_dlssnr_vulkan_create>(GetProcAddress(module, "dlssnr_vulkan_create"));
+        evaluate = reinterpret_cast<PFN_dlssnr_vulkan_evaluate>(GetProcAddress(module, "dlssnr_vulkan_evaluate"));
+        release = reinterpret_cast<PFN_dlssnr_vulkan_release>(GetProcAddress(module, "dlssnr_vulkan_release"));
+        requiredDriverVersion = reinterpret_cast<PFN_dlssnr_required_driver_version>(GetProcAddress(module, "dlssnr_required_driver_version"));
+        if (init == nullptr || create == nullptr || evaluate == nullptr || release == nullptr) {
+          Logger::err("DLSS-NR forwarder is missing an export");
+          return false;
+        }
+        return true;
+      }
+
+      const char* error() const {
+        return lastError != nullptr ? lastError() : "";
+      }
+
+      bool queryRequiredDriver(uint32_t& version) {
+        if (!load() || requiredDriverVersion == nullptr) {
+          return false;
+        }
+
+        unsigned int major = 0;
+        unsigned int minor = 0;
+        const int result = requiredDriverVersion(&major, &minor);
+        if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(result))) {
+          Logger::warn(str::format(
+            "DLSS-NR minimum driver query failed: ", resultToString(static_cast<NVSDK_NGX_Result>(result)),
+            " ", error()));
+          return false;
+        }
+
+        version = VK_MAKE_API_VERSION(0, major, minor, 0);
+        return true;
+      }
+
+      bool ensureSnippet(DxvkDevice* device, NVSDK_NGX_Parameter* parameters) {
+        if (!load()) {
+          return false;
+        }
+        if (snippetInitialized) {
+          return true;
+        }
+
+        const std::string exePath = env::getExePath();
+        const std::string exeFolder = exePath.substr(0, exePath.find_last_of("\\/"));
+        const std::wstring logFolder = str::tows(exeFolder.c_str());
+        const int result = init(
+          RtxOptions::applicationId(),
+          logFolder.c_str(),
+          device->instance()->handle(),
+          device->adapter()->handle(),
+          device->handle(),
+          nullptr,
+          nullptr,
+          static_cast<unsigned int>(NVSDK_NGX_Version_API),
+          parameters);
+        if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(result))) {
+          Logger::err(str::format(
+            "DLSS-NR snippet init failed: ", resultToString(static_cast<NVSDK_NGX_Result>(result)),
+            " ", error()));
+          return false;
+        }
+
+        snippetInitialized = true;
+        Logger::info("DLSS-NR snippet initialized directly.");
+        return true;
+      }
+    };
+
+    DlssNrForwarder& dlssNrForwarder() {
+      static DlssNrForwarder forwarder;
+      return forwarder;
+    }
+
+    std::string describeOutdatedDlssNrDriver(uint32_t requiredDriver, uint32_t installedDriver) {
+      return str::format(
+        "NVIDIA DLSS-NR requires driver ", getDriverVersionString(requiredDriver),
+        " or newer, but driver ", getDriverVersionString(installedDriver), " is installed.");
+    }
   }
 
   void NVSDK_CONV NVSDK_NGX_AppLogCallback(const char* message, NVSDK_NGX_Logging_Level loggingLevel, NVSDK_NGX_Feature sourceComponent) {
@@ -204,6 +309,7 @@ namespace dxvk
     m_supportsDLSS = false;
     m_supportsDlssNeuralRendering = false;
     m_dlssNeuralRenderingDirectLoad = false;
+    m_dlssNeuralRenderingNotSupportedReason.clear();
 
     const std::string exePath = env::getExePath();
     const std::string exeFolder = exePath.substr(0, exePath.find_last_of("\\/"));
@@ -458,14 +564,17 @@ namespace dxvk
     }
 
     if (needsUpdatedDriver) {
-      std::string message = "NVIDIA DLSS-NR cannot be loaded due to an outdated driver.";
       unsigned int majorVersion = 0;
       unsigned int minorVersion = 0;
       if (!NVSDK_NGX_FAILED(params->Get(NVSDK_NGX_Parameter_DLSSNR_MinDriverVersionMajor, &majorVersion)) &&
           !NVSDK_NGX_FAILED(params->Get(NVSDK_NGX_Parameter_DLSSNR_MinDriverVersionMinor, &minorVersion))) {
-        message += " Minimum driver version required: " + std::to_string(majorVersion) + "." + std::to_string(minorVersion) + ".";
+        m_dlssNeuralRenderingNotSupportedReason = describeOutdatedDlssNrDriver(
+          VK_MAKE_API_VERSION(0, majorVersion, minorVersion, 0),
+          m_device->adapter()->deviceProperties().driverVersion);
+      } else {
+        m_dlssNeuralRenderingNotSupportedReason = "NVIDIA DLSS-NR cannot be loaded due to an outdated driver.";
       }
-      Logger::warn(message);
+      Logger::warn(m_dlssNeuralRenderingNotSupportedReason);
       return false;
     }
 
@@ -488,6 +597,19 @@ namespace dxvk
 
     // The core will not map an unsigned snippet, so this bit stays clear.
     if (localDlssNrSnippetLacksValidSignature()) {
+      // Loading the snippet directly skips the core's driver check.
+      uint32_t requiredDriver = 0;
+      if (NGX_CALL(dlssNrForwarder().queryRequiredDriver(requiredDriver))) {
+        const uint32_t installedDriver = m_device->adapter()->deviceProperties().driverVersion;
+        if (installedDriver < requiredDriver) {
+          m_dlssNeuralRenderingNotSupportedReason = describeOutdatedDlssNrDriver(requiredDriver, installedDriver);
+          Logger::warn(m_dlssNeuralRenderingNotSupportedReason);
+          return false;
+        }
+      } else {
+        Logger::warn("NVIDIA DLSS-NR did not report its minimum driver version, so the installed driver is not checked.");
+      }
+
       m_dlssNeuralRenderingDirectLoad = true;
       Logger::warn(str::format(
         "NVIDIA DLSS-NR capability reports unavailable. Available: ", dlssNeuralRenderingAvailable,
@@ -981,84 +1103,6 @@ namespace dxvk
 
 
   namespace {
-    struct DlssNrForwarder {
-      HMODULE module = nullptr;
-      PFN_dlssnr_forwarder_last_error_message lastError = nullptr;
-      PFN_dlssnr_vulkan_init init = nullptr;
-      PFN_dlssnr_vulkan_create create = nullptr;
-      PFN_dlssnr_vulkan_evaluate evaluate = nullptr;
-      PFN_dlssnr_vulkan_release release = nullptr;
-      bool snippetInitialized = false;
-      bool loadAttempted = false;
-
-      bool load() {
-        if (loadAttempted) {
-          return module != nullptr && init != nullptr && create != nullptr && evaluate != nullptr && release != nullptr;
-        }
-        loadAttempted = true;
-
-        const std::string path = env::getDllDirectory() + "\\nvngx.dll_dlssnr.dll";
-        module = LoadLibraryW(str::tows(path.c_str()).c_str());
-        if (module == nullptr) {
-          Logger::warn(str::format("DLSS-NR forwarder was not loaded from ", path, " (", GetLastError(), ")"));
-          return false;
-        }
-
-        lastError = reinterpret_cast<PFN_dlssnr_forwarder_last_error_message>(GetProcAddress(module, "dlssnr_forwarder_last_error_message"));
-        init = reinterpret_cast<PFN_dlssnr_vulkan_init>(GetProcAddress(module, "dlssnr_vulkan_init"));
-        create = reinterpret_cast<PFN_dlssnr_vulkan_create>(GetProcAddress(module, "dlssnr_vulkan_create"));
-        evaluate = reinterpret_cast<PFN_dlssnr_vulkan_evaluate>(GetProcAddress(module, "dlssnr_vulkan_evaluate"));
-        release = reinterpret_cast<PFN_dlssnr_vulkan_release>(GetProcAddress(module, "dlssnr_vulkan_release"));
-        if (init == nullptr || create == nullptr || evaluate == nullptr || release == nullptr) {
-          Logger::err("DLSS-NR forwarder is missing an export");
-          return false;
-        }
-        return true;
-      }
-
-      const char* error() const {
-        return lastError != nullptr ? lastError() : "";
-      }
-
-      bool ensureSnippet(DxvkDevice* device, NVSDK_NGX_Parameter* parameters) {
-        if (!load()) {
-          return false;
-        }
-        if (snippetInitialized) {
-          return true;
-        }
-
-        const std::string exePath = env::getExePath();
-        const std::string exeFolder = exePath.substr(0, exePath.find_last_of("\\/"));
-        const std::wstring logFolder = str::tows(exeFolder.c_str());
-        const int result = init(
-          RtxOptions::applicationId(),
-          logFolder.c_str(),
-          device->instance()->handle(),
-          device->adapter()->handle(),
-          device->handle(),
-          nullptr,
-          nullptr,
-          static_cast<unsigned int>(NVSDK_NGX_Version_API),
-          parameters);
-        if (NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(result))) {
-          Logger::err(str::format(
-            "DLSS-NR snippet init failed: ", resultToString(static_cast<NVSDK_NGX_Result>(result)),
-            " ", error()));
-          return false;
-        }
-
-        snippetInitialized = true;
-        Logger::info("DLSS-NR snippet initialized directly.");
-        return true;
-      }
-    };
-
-    DlssNrForwarder& dlssNrForwarder() {
-      static DlssNrForwarder forwarder;
-      return forwarder;
-    }
-
     // These writes match the SDK helper.
     // They are used when the snippet is called directly.
     void setDlssNrEvalParams(NVSDK_NGX_Parameter* parameters, const NVSDK_NGX_VK_DLSSNR_Eval_Params& evalParams) {

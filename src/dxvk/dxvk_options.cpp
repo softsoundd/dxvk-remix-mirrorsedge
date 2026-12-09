@@ -44,7 +44,9 @@ namespace dxvk {
     // NV-DXVK end
 
     // NV-DXVK start: tell the user they cant run Remix
-    float nvidiaMinDriverFloat = config.getOption<float>("dxvk.nvidiaMinDriver", 616.92f, "DXVK_REMIX_NVIDIA_MIN_DRIVER");
+    // DLSS 2.4.11 and newer need a driver issued after March 3, 2022, such as 512.15.
+    // DLSS Frame Generation and DLSS-NR check their own minimums.
+    float nvidiaMinDriverFloat = config.getOption<float>("dxvk.nvidiaMinDriver", 512.15f, "DXVK_REMIX_NVIDIA_MIN_DRIVER");
     float nvidiaGfnMinDriverFloat = config.getOption<float>("dxvk.nvidiaGfnMinDriver", 527.01f);
     float nvidiaLinuxMinDriverFloat = config.getOption<float>("dxvk.nvidiaLinuxMinDriver", 525.60f);
 

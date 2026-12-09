@@ -2308,6 +2308,8 @@ namespace dxvk {
       }
 
       auto& dlssNeuralRendering = common->metaDlssNeuralRendering();
+      const std::string& dlssNeuralRenderingReason = common->metaNGXContext().getDlssNeuralRenderingNotSupportedReason();
+
       if (dlssNeuralRendering.supportsDlssNeuralRendering()) {
         RemixGui::Separator();
 
@@ -2318,6 +2320,9 @@ namespace dxvk {
           ImGui::PopID();
           ImGui::Unindent();
         }
+      } else if (!dlssNeuralRenderingReason.empty()) {
+        RemixGui::Separator();
+        ImGui::TextWrapped("%s", dlssNeuralRenderingReason.c_str());
       }
 
       RemixGui::Separator();

@@ -2,7 +2,7 @@
 
 // The snippet rejects a caller whose module path does not contain "nvngx.dll".
 // This filename is what satisfies that check.
-// The DLL loads nvngx_dlssnr.dll from the same directory and forwards its Vulkan entry points.
+// The DLL loads nvngx_dlssnr.dll from the same directory and forwards the entry points the runtime calls.
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +30,7 @@ typedef int(__cdecl* PFN_dlssnr_vulkan_evaluate)(
   const void* featureHandle,
   const void* parameters);
 typedef int(__cdecl* PFN_dlssnr_vulkan_release)(void* featureHandle);
+typedef int(__cdecl* PFN_dlssnr_required_driver_version)(unsigned int* pMajor, unsigned int* pMinor);
 
 #ifdef __cplusplus
 }

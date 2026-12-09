@@ -408,6 +408,8 @@ namespace dxvk {
 
     // Neural Rendering Settings
 
+    const std::string& dlssNeuralRenderingReason = common->metaNGXContext().getDlssNeuralRenderingNotSupportedReason();
+
     if (dlssNeuralRenderingSupported) {
       ImGui::Dummy(ImVec2(0.0f, 3.0f));
       ImGui::TextSeparator("Neural Rendering Settings");
@@ -423,6 +425,10 @@ namespace dxvk {
         ImGui::Unindent(static_cast<float>(subItemIndent));
         ImGui::PopItemWidth();
       }
+    } else if (!dlssNeuralRenderingReason.empty()) {
+      ImGui::Dummy(ImVec2(0.0f, 3.0f));
+      ImGui::TextSeparator("Neural Rendering Settings");
+      ImGui::TextWrapped("%s", dlssNeuralRenderingReason.c_str());
     }
 
     // Frame Generation Settings

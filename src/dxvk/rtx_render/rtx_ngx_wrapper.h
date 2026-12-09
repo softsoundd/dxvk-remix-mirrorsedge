@@ -131,6 +131,13 @@ namespace dxvk {
       }
       return m_dlfgNotSupportedReason;
     }
+
+    // Returns why DLSS-NR is unavailable when the user can do something about it, such as updating the driver.
+    // Returns an empty string otherwise, and while NGX is initializing.
+    const std::string& getDlssNeuralRenderingNotSupportedReason() const {
+      static const std::string kNoReason;
+      return isInitializationComplete() ? m_dlssNeuralRenderingNotSupportedReason : kNoReason;
+    }
     
     std::unique_ptr<NGXDLSSContext> createDLSSContext();
     std::unique_ptr<NGXDLFGContext> createDLFGContext();
@@ -153,6 +160,7 @@ namespace dxvk {
     void checkDLFGSupport(NVSDK_NGX_Parameter* params);
 
     std::string m_dlfgNotSupportedReason;
+    std::string m_dlssNeuralRenderingNotSupportedReason;
     // Publish the capability fields together after the worker finishes writing them.
     std::atomic<bool> m_initializationComplete = false;
     std::future<void> m_initializationTask;

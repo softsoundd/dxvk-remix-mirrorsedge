@@ -76,12 +76,20 @@ using PFN_SnippetEvaluate = NVSDK_NGX_Result(NVSDK_CONV*)(
 
 using PFN_SnippetRelease = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 
+// Writes up to versionCount components of the snippet's minimum driver version to pVersions, starting with the major version.
+// pComponentCount is optional and receives how many components the snippet reports.
+using PFN_SnippetGetDriverVersionEx = NVSDK_NGX_Result(NVSDK_CONV*)(
+  unsigned int* pVersions,
+  unsigned int versionCount,
+  unsigned int* pComponentCount);
+
 struct SnippetApi {
   HMODULE module = nullptr;
   PFN_SnippetInit init = nullptr;
   PFN_SnippetCreate create = nullptr;
   PFN_SnippetEvaluate evaluate = nullptr;
   PFN_SnippetRelease release = nullptr;
+  PFN_SnippetGetDriverVersionEx getDriverVersionEx = nullptr;
   bool attempted = false;
 };
 
@@ -100,6 +108,7 @@ SnippetApi& snippetApi() {
   api.create = reinterpret_cast<PFN_SnippetCreate>(GetProcAddress(api.module, "NVSDK_NGX_VULKAN_CreateFeature1"));
   api.evaluate = reinterpret_cast<PFN_SnippetEvaluate>(GetProcAddress(api.module, "NVSDK_NGX_VULKAN_EvaluateFeature"));
   api.release = reinterpret_cast<PFN_SnippetRelease>(GetProcAddress(api.module, "NVSDK_NGX_VULKAN_ReleaseFeature"));
+  api.getDriverVersionEx = reinterpret_cast<PFN_SnippetGetDriverVersionEx>(GetProcAddress(api.module, "NVSDK_NGX_GetDriverVersionEx"));
   if (api.init == nullptr || api.create == nullptr || api.evaluate == nullptr || api.release == nullptr) {
     recordError("nvngx_dlssnr.dll is missing a Vulkan entry point.");
     api.init = nullptr;
@@ -212,5 +221,32 @@ extern "C" __declspec(dllexport) int __cdecl dlssnr_vulkan_release(void* feature
   } else {
     g_lastError[0] = '\0';
   }
+  return static_cast<int>(result);
+}
+
+extern "C" __declspec(dllexport) int __cdecl dlssnr_required_driver_version(unsigned int* pMajor, unsigned int* pMinor) {
+  if (pMajor == nullptr || pMinor == nullptr) {
+    return static_cast<int>(NVSDK_NGX_Result_FAIL_InvalidParameter);
+  }
+
+  const SnippetApi& api = snippetApi();
+  if (api.module == nullptr) {
+    return static_cast<int>(NVSDK_NGX_Result_FAIL_FeatureNotFound);
+  }
+  if (api.getDriverVersionEx == nullptr) {
+    recordError("nvngx_dlssnr.dll has no NVSDK_NGX_GetDriverVersionEx export.");
+    return static_cast<int>(NVSDK_NGX_Result_FAIL_FeatureNotFound);
+  }
+
+  unsigned int version[2] = {};
+  const NVSDK_NGX_Result result = api.getDriverVersionEx(version, 2, nullptr);
+  if (NVSDK_NGX_FAILED(result)) {
+    snprintf(g_lastError, sizeof(g_lastError), "NVSDK_NGX_GetDriverVersionEx returned 0x%08x", static_cast<unsigned int>(result));
+    return static_cast<int>(result);
+  }
+
+  g_lastError[0] = '\0';
+  *pMajor = version[0];
+  *pMinor = version[1];
   return static_cast<int>(result);
 }
