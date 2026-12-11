@@ -27,14 +27,7 @@
 struct MotionBlurSurfaceFlags
 {
   bool isViewModel;
-  bool isStatic;
-  bool isEmissive;
-  bool isMaskOut;
 };
-
-// Shares the primary surface flags texture with the motion blur bits. Marks pixels where the primary ray itself missed,
-// which a pixel without SharedFlags cannot otherwise tell from a PSR lobe that missed.
-static const uint kPrimarySurfaceFlagPrimaryRayMiss = 1 << 4;
 
 void motionBlurSurfaceFlagsWriteToGBuffer(
   MotionBlurSurfaceFlags motionBlurSurfaceFlags,
@@ -43,9 +36,6 @@ void motionBlurSurfaceFlagsWriteToGBuffer(
 {
   uint encodedFlags = 0;
   encodedFlags = packedFlagSet(encodedFlags, motionBlurSurfaceFlags.isViewModel ? (1 << 0) : 0);
-  encodedFlags = packedFlagSet(encodedFlags, motionBlurSurfaceFlags.isStatic ? (1 << 1) : 0);
-  encodedFlags = packedFlagSet(encodedFlags, motionBlurSurfaceFlags.isEmissive ? (1 << 2) : 0);
-  encodedFlags = packedFlagSet(encodedFlags, motionBlurSurfaceFlags.isMaskOut ? (1 << 3) : 0);
 
   motionBlurSurfaceFlagsTexture[position] = encodedFlags;
 }
@@ -53,10 +43,7 @@ void motionBlurSurfaceFlagsWriteToGBuffer(
 MotionBlurSurfaceFlags motionBlurSurfaceFlagsReadFromGBuffer(const uint encodedFlags)
 {
   MotionBlurSurfaceFlags motionBlurSurfaceFlags;
-  motionBlurSurfaceFlags.isViewModel   = packedFlagGet(encodedFlags, (1 << 0));
-  motionBlurSurfaceFlags.isStatic      = packedFlagGet(encodedFlags, (1 << 1));
-  motionBlurSurfaceFlags.isEmissive    = packedFlagGet(encodedFlags, (1 << 2));
-  motionBlurSurfaceFlags.isMaskOut     = packedFlagGet(encodedFlags, (1 << 3));
+  motionBlurSurfaceFlags.isViewModel = packedFlagGet(encodedFlags, (1 << 0));
 
   return motionBlurSurfaceFlags;
 }

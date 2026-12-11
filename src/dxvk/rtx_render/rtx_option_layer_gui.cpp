@@ -25,6 +25,7 @@
 #include <algorithm>
 
 #include "../imgui/imgui.h"
+#include "rtx_imgui.h"
 #include "rtx_option.h"
 #include "rtx_options.h"
 #include "../util/util_string.h"
@@ -93,7 +94,7 @@ namespace dxvk {
         if (savedValue.empty()) {
           modifiedItems.push_back(str::format("* ", name, ": ", currentValue, "\n"));
         } else {
-          modifiedItems.push_back(str::format("* ", name, ": ", savedValue, " -> ", currentValue, "\n"));
+          modifiedItems.push_back(str::format("* ", name, ": ", savedValue, " ", RemixGui::kRightArrow, " ", currentValue, "\n"));
         }
       },
       // Removed callback
@@ -189,7 +190,7 @@ namespace dxvk {
         
         std::string text = displaySavedValue.empty() 
           ? "* " + displayName + ": " + displayCurrentValue
-          : "* " + displayName + ": " + displaySavedValue + " -> " + displayCurrentValue;
+          : "* " + displayName + ": " + displaySavedValue + " " + RemixGui::kRightArrow + " " + displayCurrentValue;
         
         items.push_back({ text,
                           ImVec4(1.0f, 0.85f, 0.0f, 1.0f), "Modified from saved value", optionType });

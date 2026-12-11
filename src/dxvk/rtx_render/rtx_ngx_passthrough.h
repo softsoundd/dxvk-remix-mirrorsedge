@@ -696,8 +696,9 @@ namespace dxvk {
     DlssFeature m_dlssFeatures[2];
     int m_dlssLastContentHDR = -1;
 
-    // Whether the selected upscaler evaluated successfully last frame, for the status line
+    // Whether the selected upscaler evaluated successfully last frame, for the status line.
     bool m_upscalerActive = false;
+    // Whether post effects ran last frame while the upscaler was inactive.
     bool m_postFxActive = false;
 
     // Per-dispatch write-back configuration, consumed by the merge pass.
@@ -705,7 +706,7 @@ namespace dxvk {
     bool m_preserveOriginalAlpha = false;
 
     // Written on the CS thread and read by the menus.
-    const char* m_statusReason = "not dispatched yet";
+    const char* m_statusReason = "Waiting for a scene frame";
     uint32_t m_lastDispatchFrameId = 0;
     VkFormat m_lastSceneDepthFormat = VK_FORMAT_UNDEFINED;
     // Counts every DLSS feature rebuild.

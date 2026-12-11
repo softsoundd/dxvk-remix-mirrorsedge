@@ -174,20 +174,17 @@ void main(uint2 pixelCoordinate : SV_DispatchThreadID) {
 
   OutMotionVector[pixelCoordinate] = motionVectorPixels;
 
-  // Remix motion blur surface flags. First person pixels map onto the view model flag
-  // (excluded from blur like the path tracer's first person exclusion) unless
-  // cb.motionBlurFirstPerson opts them into world-style blur (vanilla UE3 camera motion
-  // blur smears the meshes the same way). Everything counts as static geometry (the
-  // velocity override already carries true object motion). Foreground-marked velocity
-  // coverage classifies the meshes robustly where the depth comparison cannot (equal-
-  // depth dual renders); camera-locked classification covers the uncaptured remainder.
+  // Writes the Remix motion blur surface flags.
+  // First person pixels map onto the view model flag, which excludes them from blur,
+  // unless cb.motionBlurFirstPerson opts them into world-style blur.
+  // Vanilla UE3 camera motion blur smears the meshes the same way.
+  // Foreground-marked velocity coverage classifies the meshes robustly
+  // where the depth comparison cannot, as with equal-depth dual renders.
+  // Camera-locked classification covers the uncaptured remainder.
   const bool firstPersonPixel = foregroundOverride || isCameraLocked;
 
   MotionBlurSurfaceFlags surfaceFlags;
   surfaceFlags.isViewModel = cb.motionBlurFirstPerson != 0 ? false : firstPersonPixel;
-  surfaceFlags.isStatic = true;
-  surfaceFlags.isEmissive = false;
-  surfaceFlags.isMaskOut = false;
   motionBlurSurfaceFlagsWriteToGBuffer(surfaceFlags, int2(pixelCoordinate), OutSurfaceFlags);
 
   // Interpretable debug visualizations (the raw outputs saturate a plain color view):

@@ -97,10 +97,7 @@ void main(in uint2 pixelPos : SV_DispatchThreadID)
   const MotionBlurSurfaceFlags surfaceFlags =
     motionBlurSurfaceFlagsReadFromGBuffer(PrimarySurfaceFlags[gbufferPixel]);
 
-  const bool isValid =
-    (cb.enableEmissive != 0 || !surfaceFlags.isEmissive) &&
-    !surfaceFlags.isViewModel &&
-    !surfaceFlags.isMaskOut;
+  const bool isValid = !surfaceFlags.isViewModel;
 
   const float linearZ = max(PrimaryLinearViewZ[gbufferPixel], 1e-4f);
 
@@ -110,8 +107,7 @@ void main(in uint2 pixelPos : SV_DispatchThreadID)
   const float2 gbufferToDisplay = 1.0f / max(cb.inputOverOutputViewSize, float2(1e-6f, 1e-6f));
   const float2 motionVectorDisplay = ScreenSpaceMotionVector[gbufferPixel] * gbufferToDisplay;
 
-  const float deduction = surfaceFlags.isStatic ? 1.0f : cb.dynamicDeduction;
-  const float shutterScale = cb.shutterFraction * deduction * cb.dlfgDeduction;
+  const float shutterScale = cb.shutterFraction * cb.dlfgDeduction;
 
   // Half extent of the trail: half a frame of displacement, scaled by the shutter fraction.
   float2 velocity = -0.5f * motionVectorDisplay * shutterScale;
@@ -164,10 +160,8 @@ void main(in uint2 pixelPos : SV_DispatchThreadID)
     // Sampling last frame's motion vector where this surface point was gives a genuine third
     // position p(-2), and the same quadratic fit recovers that bend.
     //
-    // Note this cannot key off the static surface flag: the NGX passthrough motion vector
-    // pass marks every pixel static because object motion is already folded into the vector
-    // field. Comparing the actual displacement against the camera's prediction identifies
-    // moving geometry in both pipelines.
+    // Object motion is already folded into the motion vectors,
+    // so moving geometry is found by comparing the actual displacement against the camera's prediction.
     if (cb.enableObjectCurvature != 0)
     {
       const float2 actualMinusOne = centerPixel + motionVectorDisplay;

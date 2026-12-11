@@ -112,7 +112,7 @@ namespace dxvk {
           break;
         }
         upscalerType.setImmediately(UpscalerType::DLSS);
-        qualityDLSS.setImmediately(DLSSProfile::Auto);
+        qualityDLSS.setImmediately(DLSSProfile::FullResolution);
         reflexMode.setImmediately(ReflexMode::LowLatency); // Reflex uses ON under G (not Boost)
         break;
       case DlssPreset::Custom:
@@ -171,13 +171,9 @@ namespace dxvk {
         reflexMode() == ReflexMode::None) {
       RtxOptions::dlssPreset.setDeferred(DlssPreset::Off);
     } else if (RtxOptions::upscalerType() == UpscalerType::DLSS &&
-               reflexMode() == ReflexMode::LowLatency) {
-      if ((graphicsPreset() == GraphicsPreset::Ultra || graphicsPreset() == GraphicsPreset::High) &&
-          qualityDLSS() == DLSSProfile::Auto) {
-        RtxOptions::dlssPreset.setDeferred(DlssPreset::On);
-      } else {
-        RtxOptions::dlssPreset.setDeferred(DlssPreset::Custom);
-      }
+               reflexMode() == ReflexMode::LowLatency &&
+               qualityDLSS() == DLSSProfile::FullResolution) {
+      RtxOptions::dlssPreset.setDeferred(DlssPreset::On);
     } else {
       RtxOptions::dlssPreset.setDeferred(DlssPreset::Custom);
     }

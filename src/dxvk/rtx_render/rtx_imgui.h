@@ -41,6 +41,18 @@ namespace RemixGui {
   IMGUI_API std::string FormatOptionLayerValues(dxvk::RtxOptionImpl* impl,
                                                 std::optional<XXH64_hash_t> hash = std::nullopt,
                                                 bool includeInactive = true);
+
+  // NVIDIA Sans has no arrows, so ImGUI::createFontsTexture draws this glyph into each menu font.
+  constexpr ImWchar kRightArrowCodepoint = 0x2192;
+
+  // These are UTF-8 for menu text, escaped because the sources are compiled without /utf-8.
+  constexpr char kRightArrow[] = "\xE2\x86\x92";
+  constexpr char kMultiplicationSign[] = "\xC3\x97";
+
+  // Formats a resolution as "2560 × 1440".
+  inline std::string FormatResolution(uint32_t width, uint32_t height) {
+    return dxvk::str::format(width, " ", kMultiplicationSign, " ", height);
+  }
   
 
   template<typename T>

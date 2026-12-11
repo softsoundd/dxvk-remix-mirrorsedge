@@ -51,9 +51,6 @@ void main(in uint2 pixelPos : SV_DispatchThreadID)
     const uint encodedFlags = PrimarySurfaceFlags[samplePos];
     MotionBlurSurfaceFlags motionBlurSurfaceFlags = motionBlurSurfaceFlagsReadFromGBuffer(encodedFlags);
 
-    // Don't do 3x3 region check for static, because dynamic objects have mild motion blur compare to the statics
-
-    centerMotionBlurSurfaceFlags.isEmissive = motionBlurSurfaceFlags.isEmissive ? true : centerMotionBlurSurfaceFlags.isEmissive;
     centerMotionBlurSurfaceFlags.isViewModel = motionBlurSurfaceFlags.isViewModel ? true : centerMotionBlurSurfaceFlags.isViewModel;
   }
 

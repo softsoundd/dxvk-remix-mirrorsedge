@@ -101,20 +101,14 @@ float2 OutputToInput(const uint2 pixelPos, const float2 inputOverOutputViewSize)
   return (float2(pixelPos) + 0.5f) * inputOverOutputViewSize - 0.5f;
 }
 
-bool isValidMotionBlurPixel(const uint2 pixelPos, inout bool isStaticPixel)
+bool isValidMotionBlurPixel(const uint2 pixelPos)
 {
   const float2 inputPos = OutputToInput(pixelPos, cb.inputOverOutputViewSize);
   const int2 inputPosInt = int2(round(inputPos));
 
   MotionBlurSurfaceFlags motionBlurSurfaceFlags = motionBlurSurfaceFlagsReadFromGBuffer(PrimarySurfaceFlags[inputPosInt]);
-  isStaticPixel = motionBlurSurfaceFlags.isStatic;
 
-  // Valid motion blur pixels: emissive opaque and view-model surfaces only when enabled by
-  // their settings (view models with animated first-person meshes benefit from blur; static
-  // held items are better excluded), never masked-out surfaces.
-  return (cb.enableMotionBlurEmissive || !motionBlurSurfaceFlags.isEmissive) &&
-         (cb.enableMotionBlurViewModel || !motionBlurSurfaceFlags.isViewModel) &&
-         (!motionBlurSurfaceFlags.isMaskOut);
+  return !motionBlurSurfaceFlags.isViewModel;
 }
 
 float3 calculatedBlurredColor(
@@ -159,9 +153,8 @@ float3 calculatedBlurredColor(
       const float2 texCoord = currentTexCoord[j] + cb.jitterStrength * sampleJitter;
       const int2 samplePosInt = int2(round(texCoord * cb.imageSize));
 
-      // Discard the sample when it's viewModel pixel or opaque emissives
-      bool isStatic = false;
-      const float isMotionBlurMultiplier = isValidMotionBlurPixel(samplePosInt, isStatic) ? 1.0f : 0.0f;
+      // Discard the sample when it is a view model pixel
+      const float isMotionBlurMultiplier = isValidMotionBlurPixel(samplePosInt) ? 1.0f : 0.0f;
 
       // Do reconstruction with sample color, velocity and depth
       const float4 sampleColor = float4(InColorTexture.SampleLevel(NearestSampler, texCoord, 0.0f).rgb, 1.0f) * isMotionBlurMultiplier;
@@ -192,18 +185,16 @@ void main(
   const float4 centerColor = float4(InColorTexture[pixelPos].rgb, 1.0f);
   const float centerDepth = PrimaryLinearViewZ.SampleLevel(LinearSampler, uv, 0.0f);
 
-  bool isStatic = false;
-  bool isValidMotionBlur = isValidMotionBlurPixel(pixelPos, isStatic);
-  const float dynamicMotionBlurDeduction = !isStatic ? cb.motionBlurDynamicDeduction : 1.0f;
+  bool isValidMotionBlur = isValidMotionBlurPixel(pixelPos);
 
   // Fetch velocity and adjust with exposure fraction
   const float2 velocity =
-    PrimaryScreenSpaceMotionVector.SampleLevel(LinearSampler, uv, 0.0f).xy * cb.exposureFraction * cb.invMainCameraResolution * dynamicMotionBlurDeduction * 0.5f ;
+    PrimaryScreenSpaceMotionVector.SampleLevel(LinearSampler, uv, 0.0f).xy * cb.exposureFraction * cb.invMainCameraResolution * 0.5f ;
   const float velocityLength = length(velocity);
   const float2 adjustedVelocity = velocityLength > 1e-7f ? normalize(velocity) * min(velocityLength, cb.blurDiameterFraction) * cb.motionBlurDlfgDeduction : velocity;
   const float2 minimunVelocity = (float2)cb.invImageSize * cb.motionBlurMinimumVelocityThresholdInPixel.xx;
 
-  // Mask out pixels if the primary ray hits viewModel, player hold model or the velocity less than 1 pixel in all dimensions
+  // Keep the colour of view model pixels and of pixels moving less than the minimum velocity on both axes
   if (!isValidMotionBlur || all(abs(adjustedVelocity) < minimunVelocity))
   {
     OutColorTexture[pixelPos] = centerColor;

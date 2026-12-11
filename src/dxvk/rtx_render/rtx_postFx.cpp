@@ -360,7 +360,6 @@ namespace dxvk {
       RemixGui::Checkbox("Motion Blur Enabled", &enableMotionBlurObject());
       if (enableMotionBlur()) {
         RemixGui::Combo("Motion Blur Mode", &motionBlurModeObject(), "Legacy\0Cinematic (Feature-Aware)\0");
-        RemixGui::Checkbox("Motion Blur View Model Enabled", &enableMotionBlurViewModelObject());
 
         if (motionBlurMode() == MotionBlurMode::Cinematic) {
           RemixGui::DragInt("Sample Count (N)", &motionBlurCineSampleCountObject(), 0.2f, 1, POST_FX_MB_MAX_SAMPLE_COUNT, "%d", ImGuiSliderFlags_AlwaysClamp);
@@ -372,9 +371,7 @@ namespace dxvk {
           if (motionBlurCineCurvedPaths()) {
             RemixGui::Checkbox("Per-Object Curvature", &motionBlurCineObjectCurvatureObject());
           }
-          RemixGui::Checkbox("Emissive Surface Enabled", &enableMotionBlurEmissiveObject());
           RemixGui::DragFloat("Minimum Velocity Threshold (pixels)", &motionBlurMinimumVelocityThresholdInPixelObject(), 0.01f, 0.01f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-          RemixGui::DragFloat("Dynamic Object Deduction", &motionBlurDynamicDeductionObject(), 0.001f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
 
           if (ImGui::CollapsingHeader("Filter Tuning (Guertin 2014)", ImGuiTreeNodeFlags_None)) {
             ImGui::Indent();
@@ -387,12 +384,10 @@ namespace dxvk {
           }
         } else {
           RemixGui::Checkbox("Motion Blur Noise Sample Enabled", &enableMotionBlurNoiseSampleObject());
-          RemixGui::Checkbox("Motion Blur Emissive Surface Enabled", &enableMotionBlurEmissiveObject());
           RemixGui::DragInt("Motion Blur Sample Count", &motionBlurSampleCountObject(), 0.1f, 1, 10, "%d", ImGuiSliderFlags_AlwaysClamp);
           RemixGui::DragFloat("Exposure Fraction", &exposureFractionObject(), 0.01f, 0.01f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
           RemixGui::DragFloat("Blur Diameter Fraction", &blurDiameterFractionObject(), 0.001f, 0.001f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
           RemixGui::DragFloat("Motion Blur Minimum Velocity Threshold (unit: pixel)", &motionBlurMinimumVelocityThresholdInPixelObject(), 0.01f, 0.01f, 3.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
-          RemixGui::DragFloat("Motion Blur Dynamic Deduction", &motionBlurDynamicDeductionObject(), 0.001f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
           RemixGui::DragFloat("Motion Blur Jitter Strength", &motionBlurJitterStrengthObject(), 0.001f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         }
       }
@@ -645,8 +640,8 @@ namespace dxvk {
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
-    // Same surface flag prefilter the legacy path uses: expands the view model and emissive
-    // flags by a pixel so their edges do not leak into the blur.
+    // This is the surface flag prefilter that the legacy path also runs.
+    // It expands the view model flag by a pixel so its edges do not leak into the blur.
     dispatchMotionBlurPrefilterPass(ctx,
                                     *inputs.surfaceFlags,
                                     inputs.surfaceFlagsScratch1->resource(Resources::AccessType::Write),
@@ -716,12 +711,10 @@ namespace dxvk {
     }
     setupArgs.shutterFraction = shutterFraction;
     setupArgs.maxBlurRadiusPixels = static_cast<float>(maxRadiusPixels);
-    setupArgs.dynamicDeduction = motionBlurDynamicDeduction();
     setupArgs.dlfgDeduction = dlfgDeduction;
     setupArgs.nearPlane = inputs.nearPlane;
     setupArgs.farPlane = inputs.farPlane;
     setupArgs.minVelocityPixels = motionBlurMinimumVelocityThresholdInPixel();
-    setupArgs.enableEmissive = enableMotionBlurEmissive() ? 1u : 0u;
 
     const bool curvesUsable = inputs.curves.valid && inputs.farPlane > inputs.nearPlane && inputs.nearPlane > 0.0f;
     setupArgs.enableCurvedPaths = motionBlurCineCurvedPaths() ? 1u : 0u;
@@ -809,13 +802,10 @@ namespace dxvk {
     postFxArgs.inputOverOutputViewSize = float2((float)mainCameraResolution.x * postFxArgs.invImageSize.x, (float)mainCameraResolution.y * postFxArgs.invImageSize.y);
     postFxArgs.frameIdx = frameIdx;
     postFxArgs.enableMotionBlurNoiseSample = enableMotionBlurNoiseSample();
-    postFxArgs.enableMotionBlurEmissive = enableMotionBlurEmissive();
-    postFxArgs.enableMotionBlurViewModel = enableMotionBlurViewModel();
     postFxArgs.motionBlurSampleCount = motionBlurSampleCount();
     postFxArgs.exposureFraction = exposureFraction();
     postFxArgs.blurDiameterFraction = blurDiameterFraction();
     postFxArgs.motionBlurMinimumVelocityThresholdInPixel = motionBlurMinimumVelocityThresholdInPixel();
-    postFxArgs.motionBlurDynamicDeduction = motionBlurDynamicDeduction();
     postFxArgs.jitterStrength = motionBlurJitterStrength();
     // Either frame generation backend shortens the time each frame stays on screen.
     postFxArgs.motionBlurDlfgDeduction = 1.0f / static_cast<float>(ctx->frameGenInterpolatedFrameCount() + 1);

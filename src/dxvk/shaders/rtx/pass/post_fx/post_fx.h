@@ -114,12 +114,8 @@ struct PostFxArgs {
   float  vignetteSoftness;
   uint   frameIdx;
 
-  float  motionBlurDynamicDeduction;
-  bool   enableMotionBlurEmissive;
   float  jitterStrength;
   float  motionBlurDlfgDeduction;
-
-  bool   enableMotionBlurViewModel;
 };
 
 struct PostFxMotionBlurPrefilterArgs {
@@ -145,18 +141,18 @@ struct PostFxMotionBlurCineSetupArgs {
 
   float  shutterFraction;          // shutterAngle / 360
   float  maxBlurRadiusPixels;
-  float  dynamicDeduction;
   float  dlfgDeduction;
+  float  minVelocityPixels;
 
   float  nearPlane;
   float  farPlane;
-  float  minVelocityPixels;
-  uint   enableEmissive;
-
   uint   enableCurvedPaths;
   uint   cameraValid;              // curve matrices are usable this frame
+
   uint   enableObjectCurvature;    // previous frame motion vectors are bound and valid
   uint   pad0;
+  uint   pad1;
+  uint   pad2;
 };
 
 // Shared by both separable TileMax passes and by NeighborMax (which leaves pixelStep and

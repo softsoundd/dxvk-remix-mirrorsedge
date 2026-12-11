@@ -852,7 +852,7 @@ namespace dxvk {
     // Resolution interception). Fatal regardless of a pending snapshot - synthesizing
     // inputs from the snapshot alone would feed DLSS subrect content in a full-size field.
     if (sceneDepthImage == nullptr) {
-      m_statusReason = "no scene depth identified";
+      m_statusReason = "No scene depth found";
       ONCE(Logger::warn("[RTX NGX Passthrough] No scene depth buffer identified this frame; DLSS/DLFG inputs unavailable."));
       return false;
     }
@@ -875,12 +875,12 @@ namespace dxvk {
     const char* liveFailureReason = nullptr;
 
     if (sceneDepthImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT) {
-      liveFailureReason = "multisampled depth unsupported";
+      liveFailureReason = "The game's MSAA is on";
       ONCE(Logger::warn("[RTX NGX Passthrough] The game's depth buffer is multisampled, which cannot be "
                         "resolved for the NGX inputs. Leave rtx.ngxPassthrough.disableGameMsaa enabled so "
                         "multisampling is refused at creation, then restart."));
     } else if (!isNgxDepthSampleable(sceneDepthImage)) {
-      liveFailureReason = "depth not shader-readable";
+      liveFailureReason = "Depth is not shader-readable";
       ONCE(Logger::warn("[RTX NGX Passthrough] Game depth buffer cannot be sampled. It was not created shader-readable."));
     }
 
@@ -923,7 +923,7 @@ namespace dxvk {
 
     if (depthExtent.width < uint32_t(subrectOffset.x) + m_renderExtent.width ||
         depthExtent.height < uint32_t(subrectOffset.y) + m_renderExtent.height) {
-      m_statusReason = "depth does not cover scene subrect";
+      m_statusReason = "Depth does not cover the scene";
       ONCE(Logger::warn(str::format("[RTX NGX Passthrough] Scene depth buffer (", depthExtent.width, "x", depthExtent.height,
                                     ") does not cover the scene subrect (", subrectOffset.x, ",", subrectOffset.y, " ",
                                     m_renderExtent.width, "x", m_renderExtent.height, "); skipping DLSS inputs.")));
@@ -1259,6 +1259,16 @@ namespace dxvk {
     case UpscalerType::FSR:  return "AMD FSR";
     default:                 return "None";
     }
+  }
+
+  // Describes the last dispatch, as "DLSS active" or "DLSS inactive: No scene depth found".
+  static std::string describeUpscalerStatus(bool upscalerActive, const char* statusReason) {
+    // Active statuses already name the upscaler, and without one selected there is nothing to name.
+    if (upscalerActive || RtxOptions::upscalerType() == UpscalerType::None) {
+      return statusReason;
+    }
+
+    return str::format(RtxNgxPassthrough::upscalerModeLabel(), " inactive: ", statusReason);
   }
 
   bool RtxNgxPassthrough::needsViewportJitter(DxvkDevice* device) {
@@ -1926,7 +1936,7 @@ namespace dxvk {
     NGXContext& ngxContext = m_device->getCommon()->metaNGXContext();
 
     if (!ngxContext.supportsDLSS()) {
-      m_statusReason = "DLSS not supported on this system";
+      m_statusReason = "Not supported on this system";
       ONCE(Logger::warn("[RTX NGX Passthrough] DLSS is not supported on this system."));
       return false;
     }
@@ -1970,7 +1980,7 @@ namespace dxvk {
     }
 
     if (!feature.context) {
-      m_statusReason = "DLSS context creation failed";
+      m_statusReason = "Context creation failed";
       ONCE(Logger::err("[RTX NGX Passthrough] DLSS context creation failed; presenting the game's unmodified output."));
       return false;
     }
@@ -2125,7 +2135,7 @@ namespace dxvk {
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_dlssOutput.image);
 
     if (!success) {
-      m_statusReason = "DLSS evaluation failed";
+      m_statusReason = "Evaluation failed";
       ONCE(Logger::err("[RTX NGX Passthrough] DLSS evaluation failed; presenting the game's unmodified output."));
       return false;
     }
@@ -2193,7 +2203,7 @@ namespace dxvk {
                                        bool resetHistory) {
     DxvkTemporalAA& taa = m_device->getCommon()->metaTAA();
     if (!RtxOptions::isTAAEnabled()) {
-      m_statusReason = "rtx.upscalerType is not TAA-U";
+      m_statusReason = "Not selected";
       return false;
     }
 
@@ -2245,7 +2255,7 @@ namespace dxvk {
     xess.beginPassthroughFrame(dxvkCtx, renderExtent3D, displayExtent3D, resetHistory, m_cameraCut);
 
     if (!xess.isActive()) {
-      m_statusReason = "XeSS activation failed or is not supported on this system";
+      m_statusReason = "Failed to start or not supported on this system";
       ONCE(Logger::warn("[RTX NGX Passthrough] XeSS is not active (activation failed or unsupported)."));
       return false;
     }
@@ -2285,7 +2295,7 @@ namespace dxvk {
     DxvkFSR& fsr = m_device->getCommon()->metaFSR();
 
     if (!fsr.isAvailable()) {
-      m_statusReason = "AMD FSR runtime not found";
+      m_statusReason = "Runtime not found";
       ONCE(Logger::warn("[RTX NGX Passthrough] AMD FSR is selected, but its runtime could not be loaded from the Remix runtime folder."));
       return false;
     }
@@ -2353,7 +2363,7 @@ namespace dxvk {
     }
 
     if (!success) {
-      m_statusReason = "AMD FSR upscaling failed";
+      m_statusReason = "Upscaling failed";
       ONCE(Logger::err("[RTX NGX Passthrough] AMD FSR upscaling failed; presenting the game's unmodified output."));
       return false;
     }
@@ -2563,36 +2573,36 @@ namespace dxvk {
       wroteOutputToTarget = evaluateUpscalerBypass(ctx, barriers, colorSourceImage, colorOffset, targetImage,
                                                    writebackOffset, preserveTargetAlpha, resetHistory);
       if (wroteOutputToTarget) {
-        m_statusReason = "upscaler bypassed (plain stretch)";
+        m_statusReason = "Bypassed (plain stretch)";
       } else {
-        m_statusReason = "upscaler bypass could not write its output";
+        m_statusReason = "Bypass could not write its output";
         m_statEvaluateFailedCount++;
       }
     } else if (!canRunUpscaler) {
       if (RtxOptions::upscalerType() == UpscalerType::None) {
-        m_statusReason = "rtx.upscalerType is None";
+        m_statusReason = "No upscaler selected";
       } else if (RtxOptions::isNISEnabled()) {
-        m_statusReason = "NIS upscaler inactive";
+        m_statusReason = "Could not run";
       } else if (!haveDepthMvInputs) {
-        m_statusReason = "depth/MV inputs unavailable";
+        // generateMotionVectorsAndDepth has already set the reason.
         m_statNoInputsCount++;
       } else {
-        m_statusReason = "selected upscaler unavailable";
+        m_statusReason = "Unavailable";
       }
       m_statUpscalerOffCount++;
 
+      // Running the post effects alone leaves the status on the reason the upscaler is inactive.
       if (evaluatePostFxOnly(ctx, barriers, colorSourceImage, colorOffset, targetImage,
                              writebackOffset, preserveTargetAlpha, resetHistory)) {
         wroteOutputToTarget = true;
         m_postFxActive = true;
-        m_statusReason = "active (postfx only)";
       }
     } else if (canRunNis) {
       upscalerActive = evaluateNis(ctx, barriers, colorSourceImage, colorOffset, targetImage,
                                    writebackOffset, preserveTargetAlpha, resetHistory);
       wroteOutputToTarget = upscalerActive;
       if (upscalerActive) {
-        m_statusReason = "active (NIS)";
+        m_statusReason = "NIS active";
       } else {
         m_statEvaluateFailedCount++;
       }
@@ -2601,7 +2611,7 @@ namespace dxvk {
                                     writebackOffset, preserveTargetAlpha, jitter, resetHistory);
       wroteOutputToTarget = upscalerActive;
       if (upscalerActive) {
-        m_statusReason = "active (TAA-U)";
+        m_statusReason = "TAA-U active";
       } else {
         m_statEvaluateFailedCount++;
       }
@@ -2611,7 +2621,7 @@ namespace dxvk {
                                     writebackOffset, preserveTargetAlpha, resetHistory);
       wroteOutputToTarget = upscalerActive;
       if (upscalerActive) {
-        m_statusReason = "active (XeSS)";
+        m_statusReason = "XeSS active";
       } else {
         m_statEvaluateFailedCount++;
       }
@@ -2621,7 +2631,7 @@ namespace dxvk {
                                    writebackOffset, preserveTargetAlpha, jitter, resetHistory);
       wroteOutputToTarget = upscalerActive;
       if (upscalerActive) {
-        m_statusReason = "active (AMD FSR)";
+        m_statusReason = "AMD FSR active";
       } else {
         m_statEvaluateFailedCount++;
       }
@@ -2631,7 +2641,7 @@ namespace dxvk {
       wroteOutputToTarget = upscalerActive;
 
       if (upscalerActive) {
-        m_statusReason = "active (DLSS)";
+        m_statusReason = "DLSS active";
       } else {
         m_statEvaluateFailedCount++;
       }
@@ -2685,7 +2695,8 @@ namespace dxvk {
                                  m_statUpscalerOffCount, " with upscaler off/unavailable, ",
                                  m_statCameraInvalidCount, " frames skipped for invalid camera, ",
                                  m_statContentHdrFlips, " HDR/LDR content changes, peak camera reprojection ",
-                                 m_statReprojectionFromIdentityMax, " from identity; last status: ", m_statusReason));
+                                 m_statReprojectionFromIdentityMax, " from identity; last status: ",
+                                 describeUpscalerStatus(upscalerActive, m_statusReason)));
       }
       m_statDispatchCount = 0;
       m_statUpscalerActiveCount = 0;
@@ -2796,24 +2807,37 @@ namespace dxvk {
     }
   }
 
-  void RtxNgxPassthrough::showImguiStatusLine() {
-    if (m_upscalerActive || m_postFxActive) {
-      ImGui::TextWrapped(str::format(m_statusReason, ": ",
-                                     m_renderExtent.width, "x", m_renderExtent.height,
-                                     " -> ", m_displayExtent.width, "x", m_displayExtent.height).c_str());
-      return;
+  // Formats the render and display resolutions as "2560 × 1440 → 3840 × 2160".
+  // Matching resolutions are shown once, as "3840 × 2160 (native resolution)".
+  static std::string formatResolutionChange(const VkExtent2D& render, const VkExtent2D& display) {
+    if (render.width == display.width && render.height == display.height) {
+      return str::format(RemixGui::FormatResolution(display.width, display.height), " (native resolution)");
     }
 
-    ImGui::TextWrapped(str::format(upscalerModeLabel(), " inactive: ", m_statusReason).c_str());
+    return str::format(RemixGui::FormatResolution(render.width, render.height), " ", RemixGui::kRightArrow, " ",
+                       RemixGui::FormatResolution(display.width, display.height));
+  }
+
+  void RtxNgxPassthrough::showImguiStatusLine() {
+    const std::string status = describeUpscalerStatus(m_upscalerActive, m_statusReason);
+
+    if (m_upscalerActive) {
+      ImGui::TextWrapped("%s: %s", status.c_str(), formatResolutionChange(m_renderExtent, m_displayExtent).c_str());
+    } else {
+      ImGui::TextWrapped("%s", status.c_str());
+    }
   }
 
   void RtxNgxPassthrough::showImguiDiagnostics() {
     const uint32_t currentFrameId = m_device->getCurrentFrameId();
     const NgxVelocityCaptureStats& stats = m_lastCaptureStats;
 
-    const std::string statusText = (m_upscalerActive || m_postFxActive)
-      ? std::string(m_statusReason)
-      : str::format(upscalerModeLabel(), " inactive: ", m_statusReason);
+    // Post effects can still run while the upscaler is inactive.
+    const std::string statusText = str::format(describeUpscalerStatus(m_upscalerActive, m_statusReason),
+                                               m_postFxActive ? " (post effects only)" : "");
+    const std::string resolutionText = m_displayExtent.width > 0
+      ? formatResolutionChange(m_renderExtent, m_displayExtent)
+      : std::string("None");
     const char* presetText = m_activeRenderPreset >= 0
       ? renderPresetToString(static_cast<NVSDK_NGX_DLSS_Hint_Render_Preset>(m_activeRenderPreset))
       : "Not initialized";
@@ -2844,8 +2868,7 @@ namespace dxvk {
     ImGui::TextSeparator("Dispatch");
     if (beginStatTable("##ngx_diag_dispatch")) {
       statRow("Status", statusText);
-      statRow("Resolution", str::format(m_renderExtent.width, "x", m_renderExtent.height,
-                                        " -> ", m_displayExtent.width, "x", m_displayExtent.height));
+      statRow("Resolution", resolutionText);
       statRow("Injection", m_lastDispatchPrePost ? "Pre-post-process" : "Late injection",
               "Pre-post-process reads linear scene colour before the game's post chain. "
               "Late injection reads the post-processed output.");

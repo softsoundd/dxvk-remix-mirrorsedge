@@ -495,7 +495,6 @@ namespace dxvk {
       { "rtx.postfx.exposureFraction",                          "0.4"   },
       { "rtx.postfx.blurDiameterFraction",                      "0.02"  },
       { "rtx.postfx.motionBlurMinimumVelocityThresholdInPixel", "1.5"   },
-      { "rtx.postfx.motionBlurDynamicDeduction",                "0.075" },
       { "rtx.postfx.motionBlurJitterStrength",                  "0.6"   },
       { "rtx.postfx.enableMotionBlurNoiseSample",               "True"  },
       { "rtx.postfx.chromaticAberrationAmount",                 "0.0"   },

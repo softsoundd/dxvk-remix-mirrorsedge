@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -585,8 +586,6 @@ namespace dxvk {
     ImGui::ProgressBar(vidmemUsedSizeMB / vidmemTotalSizeMB);
     ImGui::PopStyleColor();
 
-    ImGui::TextWrapped("RTX Remix dynamically uses available VRAM to maximize texture quality.");
-    
     ImGui::Dummy(ImVec2 { 4, 0 });
   }
 
@@ -855,8 +854,7 @@ namespace dxvk {
       ImGui::Text("Remix Config (rtx.conf):");
       if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("The main place where Remix configuration is stored.\n"
-          "Saves to rtx.conf. This should be where mod\n"
-          "developers configure game-specific settings.");
+          "Saves to rtx.conf. Game-specific settings belong here.");
       }
       if (rtxHasUnsaved) {
         ImGui::SameLine();
@@ -898,7 +896,7 @@ namespace dxvk {
 
         // Tooltip needs to come after the PopStyleColor button to avoid having black text on a dark background
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("The rtx.conf file contains settings that should be in user.conf (end user options that should not be in mods).\n\n"
+          ImGui::SetTooltip("The rtx.conf file contains settings that should be in user.conf (end user preferences and graphics quality settings).\n\n"
                             "This button will move these settings from rtx.conf to user.conf.\n"
                             "It does not save the changes.");
         }
@@ -2309,7 +2307,7 @@ namespace dxvk {
           uint32_t(ImGui::GetIO().DisplaySize.x),
           uint32_t(ImGui::GetIO().DisplaySize.y),
           inputWidth, inputHeight);
-        ImGui::TextWrapped(str::format("Render Resolution: ", inputWidth, "x", inputHeight).c_str());
+        ImGui::TextWrapped("Render Resolution: %s", RemixGui::FormatResolution(inputWidth, inputHeight).c_str());
       } else if (RtxOptions::upscalerType() == UpscalerType::TAAU) {
         RemixGui::SliderFloat("Resolution scale", &RtxOptions::resolutionScaleObject(), 0.5f, 1.0f);
       } else if (RtxOptions::upscalerType() == UpscalerType::FSR) {
@@ -2440,6 +2438,76 @@ namespace dxvk {
     ImGui_ImplDxvk::RenderDrawData(ImGui::GetDrawData(), ctx.ptr(), surfaceSize.width, surfaceSize.height);
   }
 
+  // The rightwards arrow's width, side bearing and head size are fractions of the font size, tuned against NVIDIA Sans.
+  constexpr float kRightArrowWidthFraction = 0.72f;
+  constexpr float kRightArrowSideBearingFraction = 0.06f;
+  constexpr float kRightArrowHeadSizeFraction = 0.18f;
+
+  // Reserves atlas space for the rightwards arrow, which NVIDIA Sans lacks.
+  // The glyph spans the whole line so the arrow can be centred on the font's plus sign once the atlas is built.
+  static int addRightArrowGlyph(ImFontAtlas* pAtlas, ImFont* pFont, float fontSize) {
+    const int width = static_cast<int>(std::round(fontSize * kRightArrowWidthFraction));
+    const float sideBearing = std::round(fontSize * kRightArrowSideBearingFraction);
+
+    return pAtlas->AddCustomRectFontGlyph(pFont, RemixGui::kRightArrowCodepoint, width, static_cast<int>(fontSize),
+                                          width + 2.0f * sideBearing, ImVec2(sideBearing, 0.0f));
+  }
+
+  static float distanceToSegment(float x, float y, float x0, float y0, float x1, float y1) {
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float t = std::clamp(((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy), 0.0f, 1.0f);
+
+    return std::hypot(x - (x0 + t * dx), y - (y0 + t * dy));
+  }
+
+  // Draws the arrow into its atlas rect, as thick as the font's hyphen and centred on its plus sign.
+  static void drawRightArrowGlyph(unsigned char* pPixels, int atlasWidth, int atlasHeight,
+                                  const ImFontAtlasCustomRect& rect, const ImFont* pFont) {
+    const ImFontGlyph* pHyphen = pFont->FindGlyphNoFallback('-');
+    const ImFontGlyph* pPlus = pFont->FindGlyphNoFallback('+');
+
+    if (pHyphen == nullptr || pPlus == nullptr) {
+      return;
+    }
+
+    // The hyphen's coverage down its middle column adds up to the stroke width.
+    const int column = static_cast<int>((pHyphen->U0 + pHyphen->U1) * 0.5f * atlasWidth);
+    const int firstRow = static_cast<int>(std::lround(pHyphen->V0 * atlasHeight));
+    const int endRow = static_cast<int>(std::lround(pHyphen->V1 * atlasHeight));
+    float strokeWidth = 0.0f;
+
+    for (int row = firstRow; row < endRow; ++row) {
+      strokeWidth += pPixels[(static_cast<size_t>(row) * atlasWidth + column) * 4 + 3] / 255.0f;
+    }
+
+    // The shaft sits on the middle of a pixel row so that it stays sharp.
+    const float centreY = std::floor((pPlus->Y0 + pPlus->Y1) * 0.5f) + 0.5f;
+    const float halfStroke = strokeWidth * 0.5f;
+    const float headSize = pFont->FontSize * kRightArrowHeadSizeFraction;
+    const float tailX = halfStroke + 0.5f;
+    const float tipX = rect.Width - halfStroke - 0.5f;
+
+    for (int y = 0; y < rect.Height; ++y) {
+      for (int x = 0; x < rect.Width; ++x) {
+        const float pixelX = x + 0.5f;
+        const float pixelY = y + 0.5f;
+        const float distance = std::min({
+          distanceToSegment(pixelX, pixelY, tailX, centreY, tipX, centreY),
+          distanceToSegment(pixelX, pixelY, tipX - headSize, centreY - headSize, tipX, centreY),
+          distanceToSegment(pixelX, pixelY, tipX - headSize, centreY + headSize, tipX, centreY)
+        });
+        const float coverage = std::clamp(halfStroke + 0.5f - distance, 0.0f, 1.0f);
+
+        unsigned char* pTexel = pPixels + ((static_cast<size_t>(rect.Y) + y) * atlasWidth + rect.X + x) * 4;
+        pTexel[0] = 255;
+        pTexel[1] = 255;
+        pTexel[2] = 255;
+        pTexel[3] = static_cast<unsigned char>(std::lround(coverage * 255.0f));
+      }
+    }
+  }
+
   void ImGUI::createFontsTexture(const Rc<DxvkContext>& ctx) {
     ImGuiIO& io = ImGui::GetIO();
     ImGui_ImplDxvk::Data* bd = (ImGui_ImplDxvk::Data*)io.BackendRendererUserData;
@@ -2449,6 +2517,7 @@ namespace dxvk {
     {
       ImFontGlyphRangesBuilder builder;
       builder.AddText("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$ % &\'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c");
+      builder.AddText(RemixGui::kMultiplicationSign);
       builder.BuildRanges(&characterRange);
     }
 
@@ -2465,6 +2534,7 @@ namespace dxvk {
     {
       ImFontGlyphRangesBuilder builder;
       builder.AddText("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!\"#$ % &\'()*+,-./:;<=>?@[\\]^_`{|}~ \t\n\r\x0b\x0c");
+      builder.AddText(RemixGui::kMultiplicationSign);
       builder.BuildRanges(&allRange);
     }
 
@@ -2509,6 +2579,10 @@ namespace dxvk {
       io.Fonts->AddFontFromMemoryTTF(&___RobotoMonoRg[0], robotoMonoLength, 0, &largeFontCfg, numericalRange.Data);
     }
 
+    const int regularArrowRect = addRightArrowGlyph(io.Fonts, m_regularFont, normalFontCfg.SizePixels);
+    const int boldArrowRect = addRightArrowGlyph(io.Fonts, m_boldFont, normalFontCfg.SizePixels);
+    const int largeArrowRect = addRightArrowGlyph(io.Fonts, m_largeFont, largeFontCfg.SizePixels);
+
     // Build the fonts
 
     io.Fonts->Build();
@@ -2522,6 +2596,9 @@ namespace dxvk {
     unsigned char* pixels;
     int width, height;
     io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+    drawRightArrowGlyph(pixels, width, height, *io.Fonts->GetCustomRectByIndex(regularArrowRect), m_regularFont);
+    drawRightArrowGlyph(pixels, width, height, *io.Fonts->GetCustomRectByIndex(boldArrowRect), m_boldFont);
+    drawRightArrowGlyph(pixels, width, height, *io.Fonts->GetCustomRectByIndex(largeArrowRect), m_largeFont);
     size_t row_pitch = (size_t)width * 4 * sizeof(char);
     size_t upload_size = height * row_pitch;
 

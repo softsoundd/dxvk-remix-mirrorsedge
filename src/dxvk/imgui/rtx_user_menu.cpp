@@ -275,14 +275,7 @@ namespace dxvk {
 
     // Describe the tab
 
-    const char* tabDescriptionText = "General performance settings. Enabling upscaling is recommended to significantly increase performance.";
-
-    // Note: Specifically reference the DLSS preset when present.
-    if (dlssSupported) {
-      tabDescriptionText = "General performance settings. Enabling the DLSS preset is recommended to significantly increase performance.";
-    }
-
-    ImGui::TextWrapped(tabDescriptionText);
+    ImGui::TextWrapped("Anti-aliasing, upscaling, neural rendering, frame generation and latency reduction settings.");
 
     ImGui::Dummy(ImVec2(0.0f, 5.0f));
 
@@ -340,7 +333,24 @@ namespace dxvk {
           // The mode drives ScreenPercentage through rtx.ngxPassthrough.driveGameScreenPercentage.
           ImGui::EndDisabled();
           dlssRenderPresetCombo.getKey(&DxvkDLSS::presetObject());
-          dlssProfileCombo.getKey(&RtxOptions::qualityDLSSObject());
+
+          {
+            RemixGui::RtxOptionUxWrapper wrapper(&RtxOptions::qualityDLSSObject());
+            DLSSProfile mode = RtxOptions::qualityDLSS();
+
+            // The combo also reports picking the current mode, which changes nothing.
+            if (dlssProfileCombo.getKey(&mode) && mode != RtxOptions::qualityDLSS()) {
+              RemixGui::CheckRtxOptionPopups(&RtxOptions::qualityDLSSObject());
+              RtxOptions::qualityDLSS.setDeferred(mode);
+
+              // The DLSS preset reapplies its mode every frame, so another mode switches it to Custom.
+              if (RtxOptions::dlssPreset() == DlssPreset::On) {
+                RemixGui::CheckRtxOptionPopups(&RtxOptions::dlssPresetObject());
+                RtxOptions::dlssPreset.setDeferred(DlssPreset::Custom);
+              }
+            }
+          }
+
           common->metaNgxPassthrough().showImguiStatusLine();
           ImGui::BeginDisabled(disableNonPresetSettings);
           break;
@@ -384,7 +394,7 @@ namespace dxvk {
             uint32_t(ImGui::GetIO().DisplaySize.x),
             uint32_t(ImGui::GetIO().DisplaySize.y),
             inputWidth, inputHeight);
-          ImGui::TextWrapped(str::format("Render Resolution: ", inputWidth, "x", inputHeight).c_str());
+          ImGui::TextWrapped("Render Resolution: %s", RemixGui::FormatResolution(inputWidth, inputHeight).c_str());
 
           break;
         }

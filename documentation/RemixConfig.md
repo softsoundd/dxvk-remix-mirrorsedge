@@ -87,7 +87,7 @@ RTX Remix includes several built-in layers, each serving a specific purpose:
 
 | Layer | What It Does |
 |-------|--------------|
-| **Remix Config** | The main `rtx.conf` file where mod developers configure game-specific settings. |
+| **Remix Config** | The main `rtx.conf` file, where game-specific settings are configured. |
 | **baseGameMod Config** | **Deprecated** An additional `rtx.conf` that is included for legacy support, but generally shouldn't be used.  Overrides the main `rtx.conf`. |
 
 ### Per-GPU Overrides
@@ -114,7 +114,7 @@ These keys are dynamic options; see [Dynamic Option Namespaces](#dynamic-option-
 
 On RTX Spark, Auto graphics selection defaults to Medium, and Auto DLSS selection defaults to Performance. Per-GPU graphics and DLSS overrides take precedence over these defaults.
 
-Selecting a graphics preset other than Auto bypasses automatic graphics selection. To preserve an explicit `rtx.qualityDLSS` value, select the Custom DLSS preset (`rtx.dlssPreset = 2`). The On preset resets the DLSS mode to Auto.
+Selecting a graphics preset other than Auto bypasses automatic graphics selection. To preserve an explicit `rtx.qualityDLSS` value, select the Custom DLSS preset (`rtx.dlssPreset = 2`). The On preset sets the DLSS mode to Full Resolution, so Auto DLSS selection only applies with the Custom preset.
 
 RTX Spark detection requires Vulkan to report an NVIDIA integrated GPU and NVAPI to identify the same adapter by LUID as an integrated Blackwell GPU. Core count does not affect detection. If the required facts are unavailable or do not match, the standard automatic heuristics apply. The log records detection results and query failures, including `RTX Spark detected` on success.
 
