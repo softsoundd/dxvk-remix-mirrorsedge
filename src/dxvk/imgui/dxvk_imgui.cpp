@@ -1886,6 +1886,10 @@ namespace dxvk {
       return;
     }
 
+    RemixGui::Checkbox("Log Latency Reports", &RtxReflex::logLatencyReportsObject());
+
+    RemixGui::Separator();
+
     RtxReflex& reflex = m_device->getCommon()->metaReflex();
     const auto latencyStats = reflex.getLatencyStats();
 

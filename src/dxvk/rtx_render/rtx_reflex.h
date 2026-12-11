@@ -21,7 +21,9 @@
 */
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <fstream>
 #include <vulkan/vulkan.h>
 
 #include "rtx_resources.h"
@@ -149,6 +151,15 @@ namespace dxvk {
       * frames to generate reliable stats.
       */
     LatencyStats getLatencyStats() const;
+    /**
+      * \brief: Appends the latency reports of finished frames to reflex_latency.csv while logLatencyReports is on.
+      * Call it once per frame from the presenting thread, right before beginSimulation for the next frame.
+      */
+    void updateLatencyLog(std::uint64_t nextFrameId);
+
+    RTX_OPTION_FLAG("rtx.reflex", bool, logLatencyReports, false, RtxOptionFlags::NoSave,
+                    "Writes Reflex's latency report for each frame to reflex_latency.csv in the log folder, with the simulation, render submit, present, driver, OS queue and GPU render times in microseconds on Reflex's clock.\n"
+                    "Each row also holds its simulation start in QueryPerformanceCounter ticks, the clock of the bridge's Present timeline (logPresentTimeline in bridge.conf), so the two logs line up exactly.");
 
     /**
       * \brief: Returns true if Reflex is requested to be enabled. This does not mean Reflex is in use
@@ -183,6 +194,23 @@ namespace dxvk {
     // say this anywhere but it is reasonable to assume).
     ReflexMode m_currentReflexMode = ReflexMode::None;
 
+    // Holds a frame's simulation start on the QueryPerformanceCounter clock.
+    struct SimulationStart {
+      std::uint64_t frameId = 0;
+      std::int64_t ticks = 0;
+    };
+
+    // Reflex keeps the last 64 frames, so reading its reports every 16th frame never misses one.
+    static constexpr std::uint32_t kFramesPerLatencyRead = 16;
+
+    // These hold the latency log, the recent frames' simulation starts, the newest frame written to the log,
+    // and the frames since Reflex's reports were last read.
+    std::ofstream m_latencyLog;
+    std::array<SimulationStart, LatencyStats::statFrames> m_simulationStarts;
+    std::uint64_t m_lastLoggedFrameId = 0;
+    std::uint32_t m_framesSinceLatencyRead = 0;
+
+    void writeLatencyReports();
     void setMarker(std::uint64_t frameId, std::uint32_t marker) const;
   };
 

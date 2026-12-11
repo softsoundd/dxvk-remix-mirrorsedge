@@ -57,6 +57,7 @@
 #include <map>
 #include <atomic>
 #include <array>
+#include <fstream>
 #include <vector>
 
 using namespace Commands;
@@ -168,6 +169,55 @@ static void deserializeFromQueue(SerializableT& serializableT) {
   dslz.deserialize();
   serializableT = std::move(dslz);
 }
+
+// Writes bridge_present_timeline.csv, which logPresentTimeline in bridge.conf describes.
+class PresentTimelineLog {
+public:
+  // The first BeginScene after a Present marks when the client started drawing the next frame.
+  // Commands before it, such as a game's GPU throttling query after Present, aren't part of the drawing.
+  void noteBeginScene() {
+    if (m_beginSceneTicks == 0) {
+      LARGE_INTEGER now;
+      QueryPerformanceCounter(&now);
+      m_beginSceneTicks = now.QuadPart;
+    }
+  }
+
+  void record(LONGLONG clientCallTicks, LONGLONG serverReceiveTicks, LONGLONG serverReturnTicks) {
+    const LONGLONG beginSceneTicks = m_beginSceneTicks;
+    m_beginSceneTicks = 0;
+    if (!m_file.is_open()) {
+      if (m_openFailed) {
+        return;
+      }
+      const auto path = dxvk::util::RtxFileSys::path(dxvk::util::RtxFileSys::Logs) / "bridge_present_timeline.csv";
+      m_file.open(path, std::ios::out | std::ios::trunc);
+      if (!m_file.is_open()) {
+        m_openFailed = true;
+        Logger::warn("Unable to open " + path.string() + " for the Present timeline.");
+        return;
+      }
+      LARGE_INTEGER frequency;
+      QueryPerformanceFrequency(&frequency);
+      m_file << "# qpc_frequency=" << frequency.QuadPart << "\n";
+      m_file << "frame,server_begin_scene_ticks,client_present_ticks,server_receive_ticks,server_return_ticks\n";
+    }
+    m_file << m_frame << ',' << beginSceneTicks << ',' << clientCallTicks << ','
+           << serverReceiveTicks << ',' << serverReturnTicks << '\n';
+    // Flushing in batches keeps the file current without a write per frame.
+    if ((++m_frame % 64) == 0) {
+      m_file.flush();
+    }
+  }
+
+private:
+  std::ofstream m_file;
+  uint64_t m_frame = 0;
+  LONGLONG m_beginSceneTicks = 0;
+  bool m_openFailed = false;
+};
+
+PresentTimelineLog gPresentTimelineLog;
 }
 
 static inline void safeDestroy(IUnknown* obj, uint32_t x86handle) {
@@ -1074,6 +1124,9 @@ void ProcessDeviceCommandQueue() {
       }
       case IDirect3DDevice9Ex_BeginScene:
       {
+        if (GlobalOptions::getLogPresentTimeline()) {
+          gPresentTimelineLog.noteBeginScene();
+        }
         GET_RES(pD3DDevice, gpD3DDevices);
         const auto hresult = pD3DDevice->BeginScene();
         assert(SUCCEEDED(hresult));
@@ -1756,6 +1809,8 @@ void ProcessDeviceCommandQueue() {
       case IDirect3DSwapChain9_Present:
       {
         FrameMark;
+        LARGE_INTEGER presentReceiveTime;
+        QueryPerformanceCounter(&presentReceiveTime);
 #ifdef ENABLE_PRESENT_SEMAPHORE_TRACE
         Logger::trace("Server side Present call received, releasing semaphore...");
 #endif
@@ -1766,10 +1821,16 @@ void ProcessDeviceCommandQueue() {
         PULL(uint32_t, hDestWindowOverride);
         PULL_OBJ(RGNDATA, pDirtyRegion);
         PULL(uint32_t, dwFlags);
+        PULL_OBJ(LONGLONG, pPresentCallTime);
+        // The time is copied before the semaphore release,
+        // because the client's next frame can then reuse this part of the data queue.
+        const LONGLONG presentCallTicks = *pPresentCallTime;
 
         HWND hwnd = TRUNCATE_HANDLE(HWND, hDestWindowOverride);
 
         const auto hresult = pSwapChain->Present(pSourceRect, pDestRect, hwnd, pDirtyRegion, dwFlags);
+        LARGE_INTEGER presentReturnTime;
+        QueryPerformanceCounter(&presentReturnTime);
 
         if (!SUCCEEDED(hresult)) {
           std::stringstream ss;
@@ -1782,6 +1843,11 @@ void ProcessDeviceCommandQueue() {
 #ifdef ENABLE_PRESENT_SEMAPHORE_TRACE
           Logger::trace("Present semaphore released successfully.");
 #endif
+        }
+
+        // This runs after the release, so the file write never delays the client.
+        if (GlobalOptions::getLogPresentTimeline()) {
+          gPresentTimelineLog.record(presentCallTicks, presentReceiveTime.QuadPart, presentReturnTime.QuadPart);
         }
         break;
       }

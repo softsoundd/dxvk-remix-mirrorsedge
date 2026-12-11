@@ -155,6 +155,9 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
                                         DWORD dwFlags) {
   ZoneScoped;
   LogFunctionCall();
+  // The server logs this with its own Present times when logPresentTimeline is on.
+  LARGE_INTEGER presentCallTime;
+  QueryPerformanceCounter(&presentCallTime);
 #ifdef ENABLE_PRESENT_SEMAPHORE_TRACE
   Logger::trace(format_string("Present(): ClientMessage counter is at %d.", ClientMessage::get_counter()));
 #endif
@@ -176,6 +179,7 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
     c.send_data((uint32_t) hDestWindowOverride);
     c.send_data(sizeof(RGNDATA), (void*) pDirtyRegion);
     c.send_data(dwFlags);
+    c.send_data(sizeof(presentCallTime.QuadPart), &presentCallTime.QuadPart);
   }
 
   extern HRESULT syncOnPresent();

@@ -184,6 +184,10 @@ public:
     return get().presentSemaphoreEnabled;
   }
 
+  static bool getLogPresentTimeline() {
+    return get().logPresentTimeline;
+  }
+
   static bool getCommandBatchingEnabled() {
     return get().commandBatchingEnabled;
   }
@@ -384,6 +388,9 @@ private:
     presentSemaphoreMaxFrames = bridge_util::Config::getOption<uint8_t>("presentSemaphoreMaxFrames", 3);
     presentSemaphoreEnabled = bridge_util::Config::getOption<bool>("presentSemaphoreEnabled", true);
 
+    // Writes each frame's BeginScene and Present times to bridge_present_timeline.csv.
+    logPresentTimeline = bridge_util::Config::getOption<bool>("logPresentTimeline", false);
+
     // Toggles between waiting on and triggering the command queue semaphore for each
     // command separately when batching is off compared to waiting for it only once per
     // frame, used in conjunction with the Present semaphore above. Fewer semaphore
@@ -469,6 +476,7 @@ private:
   uint16_t keyStateCircBufMaxSize;
   uint8_t presentSemaphoreMaxFrames;
   bool presentSemaphoreEnabled;
+  bool logPresentTimeline;
   bool commandBatchingEnabled;
   bool disableTimeoutsWhenDebugging;
   bool disableTimeouts;

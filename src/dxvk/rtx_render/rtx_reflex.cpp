@@ -21,6 +21,7 @@
 */
 #include "rtx_reflex.h"
 #include "dxvk_device.h"
+#include "../../util/util_filesys.h"
 
 #include <limits>
 #include <cassert>
@@ -522,6 +523,73 @@ namespace dxvk {
     });
 
     return latencyStats;
+  }
+
+  void RtxReflex::updateLatencyLog(std::uint64_t nextFrameId) {
+    if (!reflexInitialized() || !logLatencyReports()) {
+      return;
+    }
+
+    if (++m_framesSinceLatencyRead == kFramesPerLatencyRead) {
+      m_framesSinceLatencyRead = 0;
+      writeLatencyReports();
+    }
+
+    // The time is taken after the write, so it stays next to the simulation start marker that follows.
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    m_simulationStarts[nextFrameId % m_simulationStarts.size()] = { nextFrameId, now.QuadPart };
+  }
+
+  void RtxReflex::writeLatencyReports() {
+    if (!m_latencyLog.is_open()) {
+      const auto path = util::RtxFileSys::path(util::RtxFileSys::Logs) / "reflex_latency.csv";
+      m_latencyLog.open(path, std::ios::out | std::ios::trunc);
+      if (!m_latencyLog.is_open()) {
+        ONCE(Logger::warn(str::format("Unable to open ", path.string(), " for the Reflex latency log.")));
+        return;
+      }
+
+      LARGE_INTEGER frequency;
+      QueryPerformanceFrequency(&frequency);
+      m_latencyLog << "# qpc_frequency=" << frequency.QuadPart << "\n";
+      m_latencyLog << "frame_id,sim_start_qpc_ticks,input_sample,sim_start,sim_end,render_submit_start,render_submit_end,"
+                      "present_start,present_end,driver_start,driver_end,os_queue_start,os_queue_end,gpu_render_start,gpu_render_end\n";
+    }
+
+    NVLL_VK_LATENCY_RESULT_PARAMS latencyResultParams = {};
+    if (NvLL_VK_GetLatency(m_device->vkd()->device(), &latencyResultParams) != NVLL_VK_OK) {
+      return;
+    }
+
+    // Reports run from oldest to newest.
+    // The newest frames may still be in flight, so each read writes only frames from before the previous read.
+    // Frames that never reached the GPU are written with zero GPU times.
+    const auto& newestReport = latencyResultParams.frameReport[std::size(latencyResultParams.frameReport) - 1];
+    for (const auto& report : latencyResultParams.frameReport) {
+      if (report.frameID <= m_lastLoggedFrameId) {
+        continue;
+      }
+      if (report.frameID + kFramesPerLatencyRead > newestReport.frameID) {
+        break;
+      }
+
+      // Frames that started before logging was on have no QueryPerformanceCounter time, so they're skipped.
+      const SimulationStart& simulationStart = m_simulationStarts[report.frameID % m_simulationStarts.size()];
+      if (simulationStart.frameId != report.frameID) {
+        continue;
+      }
+
+      m_latencyLog << report.frameID << ',' << simulationStart.ticks << ',' << report.inputSampleTime << ','
+                   << report.simStartTime << ',' << report.simEndTime << ','
+                   << report.renderSubmitStartTime << ',' << report.renderSubmitEndTime << ','
+                   << report.presentStartTime << ',' << report.presentEndTime << ','
+                   << report.driverStartTime << ',' << report.driverEndTime << ','
+                   << report.osRenderQueueStartTime << ',' << report.osRenderQueueEndTime << ','
+                   << report.gpuRenderStartTime << ',' << report.gpuRenderEndTime << '\n';
+      m_lastLoggedFrameId = report.frameID;
+    }
+    m_latencyLog.flush();
   }
 
   void RtxReflex::updateMode() {

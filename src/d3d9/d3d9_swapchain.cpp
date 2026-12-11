@@ -1399,6 +1399,8 @@ namespace dxvk {
     // otherwise inconsistent frame IDs may be passed to Reflex.
     d3d9Rtx.IncrementReflexFrameId();
 
+    reflex.updateLatencyLog(d3d9Rtx.GetReflexFrameId());
+
     // Note: After presentation is typically where the application calling into DXVK will start its next frame simulation wise, so we put the marker here
     // on the main thread after the Reflex sleep has completed to encompass this region.
     reflex.beginSimulation(d3d9Rtx.GetReflexFrameId());

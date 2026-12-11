@@ -135,6 +135,11 @@ namespace bridge_util {
   std::vector<Config::AppDefaultConfig> Config::appDefaultConfigs = {
     { "Source Engine", R"(\\hl2\.exe$)", {
       { "presentSemaphoreMaxFrames ", "1" }
+    }},
+    // Mirror's Edge sets every value of a blend, depth, rasterizer or sampler state each time it binds one,
+    // and most of those values are already set.
+    { "Mirror's Edge", R"(\\MirrorsEdge\.exe$)", {
+      { "eliminateRedundantSetterCalls", "True" }
     }}
   };
 
