@@ -143,7 +143,7 @@ namespace dxvk {
 
     /**
       * \brief: Gets the Reflex frame ID for the current frame on the main thread. This is incremented after each present.
-      * Only intended for use with Reflex, other methods for getting a frame ID exist which may make more sense for other systems.
+      * It is only intended for use with Reflex and AMD Radeon Anti-Lag 2. Other systems have frame IDs that may suit them better.
       */
     uint64_t GetReflexFrameId() const {
       return m_reflexFrameId;

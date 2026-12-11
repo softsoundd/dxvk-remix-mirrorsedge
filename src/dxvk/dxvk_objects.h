@@ -52,6 +52,9 @@
 #include "rtx_render/rtx_initializer.h"
 #include "rtx_render/rtx_scene_manager.h"
 #include "rtx_render/rtx_reflex.h"
+// NV-DXVK start: AMD Radeon Anti-Lag 2
+#include "rtx_render/rtx_anti_lag.h"
+// NV-DXVK end
 #include "rtx_render/rtx_asset_exporter.h"
 #include "rtx_render/rtx_gpu_crash.h"
 #include "rtx_render/rtx_dlss_neural_rendering.h"
@@ -200,6 +203,12 @@ namespace dxvk {
       return m_reflex.get(m_device);
     }
 
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    RtxAntiLag& metaAntiLag() {
+      return m_antiLag.get(m_device);
+    }
+    // NV-DXVK end
+
     SceneManager& getSceneManager() {
       return m_sceneManager;
     }
@@ -284,6 +293,9 @@ namespace dxvk {
     Active<DxvkBloom>                       m_bloom;
     Active<DxvkPostFx>                      m_postFx;
     Lazy<RtxReflex>                         m_reflex;
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    Lazy<RtxAntiLag>                        m_antiLag;
+    // NV-DXVK end
     Lazy<RtxGpuPassTimer>                   m_gpuPassTimer;
 
     std::atomic<HWND>                       m_lastKnownWindowHandle;

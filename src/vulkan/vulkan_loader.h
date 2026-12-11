@@ -401,6 +401,12 @@ namespace dxvk::vk {
     #endif
     // NV-DXVK end
 
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    #ifdef VK_AMD_anti_lag
+    VULKAN_FN(vkAntiLagUpdateAMD);
+    #endif
+    // NV-DXVK end
+
     #ifdef VK_EXT_host_query_reset
     VULKAN_FN(vkResetQueryPoolEXT);
     #endif

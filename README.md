@@ -12,13 +12,13 @@ dxvk-remix also contains a subproject in the `bridge` folder, which enables 32 b
 
 ## NGX passthrough branch (`mirrors-edge-ngx`)
 
-Mirror's Edge renders through its own raster pipeline on this branch (no path tracing). The runtime adds DLSS Super Resolution/DLAA, DLSS Frame Generation, DLSS 3D-Guided Neural Rendering (DLSS-NR), Reflex, and Remix post effects (motion blur, chromatic aberration, vignette) on top. NIS, TAA-U, XeSS, and AMD FSR Upscaling are available as alternative upscalers, and AMD FSR Frame Generation as an alternative to DLSS Frame Generation. Like the rest of this fork, NGX passthrough may work in other UE3 titles, but support is not guaranteed.
+Mirror's Edge renders through its own raster pipeline on this branch (no path tracing). The runtime adds DLSS Super Resolution/DLAA, DLSS Frame Generation, DLSS 3D-Guided Neural Rendering (DLSS-NR), Reflex, and Remix post effects (motion blur, chromatic aberration, vignette) on top. NIS, TAA-U, XeSS, and AMD FSR Upscaling are available as alternative upscalers, AMD FSR Frame Generation as an alternative to DLSS Frame Generation, and AMD Radeon Anti-Lag 2 as an alternative to Reflex where Reflex is unavailable (AMD RDNA GPUs with Adrenalin 24.9.1 or newer). Like the rest of this fork, NGX passthrough may work in other UE3 titles, but support is not guaranteed.
 
 ### Setup
 
 **The game's MSAA must be off** because depth cannot be resolved while it is active (plus you want DLSS/DLAA anyway, right?). The runtime forces it off by default (`rtx.ngxPassthrough.disableGameMsaa`). In the rare case that fails, disable MSAA in the game's settings or config files and restart.
 
-Press Alt + X to open the Remix menu. Upscaling, frame generation, neural rendering, and Reflex are under User Graphics Settings > General, and post effects and V-Sync are on the Graphics tab.
+Press Alt + X to open the Remix menu. Upscaling, frame generation, neural rendering, and latency reduction (Reflex or Anti-Lag 2) are under User Graphics Settings > General, and post effects and V-Sync are on the Graphics tab.
 
 How it works:
 

@@ -258,6 +258,10 @@ namespace dxvk {
           const auto cachedAcquiredImageIndex = entry.present.cachedAcquiredImageIndex;
           // NV-DXVK end
 
+          // NV-DXVK start: AMD Radeon Anti-Lag 2
+          m_device->getCommon()->metaAntiLag().markPresent(cachedReflexFrameId);
+          // NV-DXVK end
+
           // m_device->vkd()->vkQueueWaitIdle(m_device->queues().graphics.queueHandle);
           {
             // NV-DXVK start: CPU frame breakdown for the built-in pass timer

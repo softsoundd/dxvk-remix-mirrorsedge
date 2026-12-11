@@ -522,6 +522,21 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    if (m_deviceFeatures.amdAntiLag.antiLag) {
+      enabledFeatures.amdAntiLag.antiLag = VK_TRUE;
+
+      std::array devAntiLagExtensions = {
+        &devExtensions.amdAntiLag,
+      };
+
+      m_deviceExtensions.enableExtensions(
+        devAntiLagExtensions.size(),
+        devAntiLagExtensions.data(),
+        extensionsEnabled);
+    }
+    // NV-DXVK end
+
     // Enable additional extensions if necessary
     extensionsEnabled.merge(m_extraExtensions);
     DxvkNameList extensionNameList = extensionsEnabled.toNameList();
@@ -687,6 +702,13 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    if (devExtensions.amdAntiLag) {
+      enabledFeatures.amdAntiLag.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+      enabledFeatures.amdAntiLag.pNext = std::exchange(enabledFeatures.core.pNext, &enabledFeatures.amdAntiLag);
+    }
+    // NV-DXVK end
+
     // NV-DXVK start: Moved logging to where it is on more recent DXVK to properly show enabled features, also added more information to be logged
     // (Still needs driver version from latest DXVK though at the time of writing this, but we can wait on that since it needs larger changes)
 
@@ -727,6 +749,11 @@ namespace dxvk {
         "\n  shaderImageInt64Atomics                : ", (devExtensions.extShaderImageAtomicInt64 && enabledFeatures.extShaderImageAtomicInt64.shaderImageInt64Atomics) ? "1" : "0",
         "\n  subgroupSizeControl                    : ", (devExtensions.extSubgroupSizeControl && enabledFeatures.extSubgroupSizeControl.subgroupSizeControl) ? "1" : "0",
         "\n  computeFullSubgroups                   : ", (devExtensions.extSubgroupSizeControl && enabledFeatures.extSubgroupSizeControl.computeFullSubgroups) ? "1" : "0"));
+    }
+
+    if (devExtensions.amdAntiLag) {
+      Logger::info(str::format("Device features for AMD Radeon Anti-Lag 2:",
+        "\n  antiLag                                : ", enabledFeatures.amdAntiLag.antiLag ? "1" : "0"));
     }
 
     // NV-DXVK end
@@ -1319,6 +1346,13 @@ namespace dxvk {
     if (m_deviceExtensions.supports(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
       m_deviceFeatures.extSubgroupSizeControl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
       m_deviceFeatures.extSubgroupSizeControl.pNext = std::exchange(m_deviceFeatures.core.pNext, &m_deviceFeatures.extSubgroupSizeControl);
+    }
+    // NV-DXVK end
+
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    if (m_deviceExtensions.supports(VK_AMD_ANTI_LAG_EXTENSION_NAME)) {
+      m_deviceFeatures.amdAntiLag.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD;
+      m_deviceFeatures.amdAntiLag.pNext = std::exchange(m_deviceFeatures.core.pNext, &m_deviceFeatures.amdAntiLag);
     }
     // NV-DXVK end
 

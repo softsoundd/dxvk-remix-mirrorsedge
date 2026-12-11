@@ -63,6 +63,9 @@ namespace dxvk {
     VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT         extShaderImageAtomicInt64;
     VkPhysicalDeviceSubgroupSizeControlFeatures               extSubgroupSizeControl;
     // NV-DXVK end
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    VkPhysicalDeviceAntiLagFeaturesAMD                        amdAntiLag;
+    // NV-DXVK end
   };
 
 }

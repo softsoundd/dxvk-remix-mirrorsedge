@@ -97,7 +97,7 @@ namespace dxvk {
       AppPresentWait,   // application thread: frame-latency signal wait inside Present (SyncFrameLatency)
       AppPrevPresentWait,// application thread: wait for the previous present to have been processed by the submit thread (SynchronizePresent)
       AppAcquireWait,   // application thread: vkAcquireNextImage inside Present (waits for a free swap chain image)
-      AppReflexSleep,   // application thread: Reflex sleep inside Present
+      AppLatencySleep,  // application thread: Reflex or Anti-Lag sleep inside Present
       AppCsSync,        // application thread: blocked in DxvkCsThread::synchronize (resource readbacks, CS back-pressure)
       AppEventQueryWait,// application thread: polling a pending D3DQUERYTYPE_EVENT (the game's own GPU throttle)
       AppResourceWait,  // application thread: D3D9DeviceEx::WaitForResource (Lock on a GPU-busy resource)

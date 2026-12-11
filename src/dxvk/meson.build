@@ -173,6 +173,8 @@ dxvk_src = files([
   'dxvk_memory_tracker.h',
 
   'rtx_render/rtx.h',
+  'rtx_render/rtx_anti_lag.cpp',
+  'rtx_render/rtx_anti_lag.h',
   'rtx_render/rtx_asset_exporter.cpp',
   'rtx_render/rtx_asset_exporter.h',
   'rtx_render/rtx_auto_exposure.cpp',

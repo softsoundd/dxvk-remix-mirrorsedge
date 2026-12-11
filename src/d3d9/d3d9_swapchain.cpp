@@ -1211,6 +1211,11 @@ namespace dxvk {
 
     // NV-DXVK end
 
+    // NV-DXVK start: AMD Radeon Anti-Lag 2
+    // Fetching this before the frame's present is submitted keeps its construction off the submission thread.
+    auto& antiLag = m_device->getCommon()->metaAntiLag();
+    // NV-DXVK end
+
     // Retrieve the image and image view to present
     auto swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
     auto swapImageView = m_backBuffers[0]->GetImageView(false);
@@ -1390,7 +1395,7 @@ namespace dxvk {
     // Note: Sleeping here in the present function essentially makes it so when the application calls into a D3D Present function it will block for the desired amount of time Reflex indicates.
     // This helps accomplish what Reflex desires by delaying the point at which the application does input sampling likely near the start of its simulation on the next frame, thus reducing latency.
     {
-      RtxGpuPassTimer::CpuScope reflexSleepScope(passTimer, RtxGpuPassTimer::CpuCounter::AppReflexSleep);
+      RtxGpuPassTimer::CpuScope reflexSleepScope(passTimer, RtxGpuPassTimer::CpuCounter::AppLatencySleep);
       reflex.sleep();
     }
 
@@ -1398,6 +1403,12 @@ namespace dxvk {
     // Take care to ensure this happens after all other application thread operations call GetReflexFrameId for this frame
     // otherwise inconsistent frame IDs may be passed to Reflex.
     d3d9Rtx.IncrementReflexFrameId();
+
+    // Anti-Lag stands in for Reflex where Reflex is unavailable, and delays the game here as the Reflex sleep above does.
+    {
+      RtxGpuPassTimer::CpuScope antiLagScope(passTimer, RtxGpuPassTimer::CpuCounter::AppLatencySleep);
+      antiLag.markInput(d3d9Rtx.GetReflexFrameId());
+    }
 
     reflex.updateLatencyLog(d3d9Rtx.GetReflexFrameId());
 

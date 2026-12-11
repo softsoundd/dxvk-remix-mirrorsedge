@@ -34,6 +34,7 @@
 #include "rtx_render/rtx_fsr_framegen.h"
 #include "rtx_render/rtx_ngx_passthrough.h"
 #include "rtx_render/rtx_reflex.h"
+#include "rtx_render/rtx_anti_lag.h"
 #include "rtx_render/rtx_xess.h"
 #include "rtx_render/rtx_postFx.h"
 #include "rtx_render/rtx_option_layer_gui.h"
@@ -270,6 +271,7 @@ namespace dxvk {
     const bool fsrFrameGenSupported = common->metaFSRFrameGen().isSupported();
     const bool dlssNeuralRenderingSupported = ngxInitializing || dlssNeuralRendering.supportsDlssNeuralRendering();
     const bool reflexInitialized = reflex.reflexInitialized();
+    const bool antiLagSupported = common->metaAntiLag().isSupported();
 
     // Describe the tab
 
@@ -441,7 +443,7 @@ namespace dxvk {
 
     // Latency Reduction Settings
 
-    if (reflexInitialized) {
+    if (reflexInitialized || antiLagSupported) {
       ImGui::Dummy(ImVec2(0.0f, 3.0f));
       ImGui::TextSeparator("Latency Reduction Settings");
 
@@ -451,6 +453,7 @@ namespace dxvk {
         // Note: Option to toggle the stats window is set to false here as this window is currently
         // set up to display only when the "advanced" developer settings UI is active.
         showReflexOptions(ctx, false);
+        showAntiLagOptions();
 
         ImGui::EndDisabled();
       }

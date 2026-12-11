@@ -908,7 +908,7 @@ namespace dxvk {
           << ": frame latency wait=" << avg(CpuCounter::AppPresentWait)
           << ", prev present wait=" << avg(CpuCounter::AppPrevPresentWait)
           << ", acquire wait=" << avg(CpuCounter::AppAcquireWait)
-          << ", reflex sleep=" << avg(CpuCounter::AppReflexSleep)
+          << ", reflex/anti-lag sleep=" << avg(CpuCounter::AppLatencySleep)
           << "; cs sync=" << avg(CpuCounter::AppCsSync)
           << "; event query wait=" << avg(CpuCounter::AppEventQueryWait)
           << "; resource wait=" << avg(CpuCounter::AppResourceWait) << ")"
@@ -1028,9 +1028,9 @@ namespace dxvk {
     {
       const CpuSummary cpu = computeCpuSummary();
       const auto avg = [&cpu](CpuCounter c) { return cpu.avgMs[static_cast<std::size_t>(c)]; };
-      ImGui::Text("Frame %.3f ms (%.1f fps) | app thread: work %.3f, Present %.3f (latency %.3f, prev present %.3f, acquire %.3f, Reflex sleep %.3f), CS sync %.3f, event query wait %.3f, resource wait %.3f | CS thread: busy %.3f (injectRTX %.3f, submit back-pressure %.3f), idle %.3f | submit thread: vkQueueSubmit %.3f, vkQueuePresent %.3f",
+      ImGui::Text("Frame %.3f ms (%.1f fps) | app thread: work %.3f, Present %.3f (latency %.3f, prev present %.3f, acquire %.3f, Reflex/Anti-Lag sleep %.3f), CS sync %.3f, event query wait %.3f, resource wait %.3f | CS thread: busy %.3f (injectRTX %.3f, submit back-pressure %.3f), idle %.3f | submit thread: vkQueueSubmit %.3f, vkQueuePresent %.3f",
                   cpu.frameIntervalMs, cpu.frameIntervalMs > 0.0f ? 1000.0f / cpu.frameIntervalMs : 0.0f,
-                  cpu.appWorkMs, avg(CpuCounter::AppPresent), avg(CpuCounter::AppPresentWait), avg(CpuCounter::AppPrevPresentWait), avg(CpuCounter::AppAcquireWait), avg(CpuCounter::AppReflexSleep), avg(CpuCounter::AppCsSync),
+                  cpu.appWorkMs, avg(CpuCounter::AppPresent), avg(CpuCounter::AppPresentWait), avg(CpuCounter::AppPrevPresentWait), avg(CpuCounter::AppAcquireWait), avg(CpuCounter::AppLatencySleep), avg(CpuCounter::AppCsSync),
                   avg(CpuCounter::AppEventQueryWait), avg(CpuCounter::AppResourceWait),
                   avg(CpuCounter::CsBusy), avg(CpuCounter::CsInjectRtx), avg(CpuCounter::CsSubmitBackpressure), cpu.csIdleMs,
                   avg(CpuCounter::SubmitQueueSubmit), avg(CpuCounter::SubmitQueuePresent));

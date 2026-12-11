@@ -235,6 +235,8 @@ namespace dxvk {
     void showFrameGenerationOptions(const Rc<DxvkContext>& ctx);
     void showReflexOptions(const Rc<DxvkContext>& ctx, bool displayStatsWindowToggle);
     void showReflexLatencyStats();
+    // Shows the AMD Radeon Anti-Lag 2 toggle where Anti-Lag can run.
+    void showAntiLagOptions();
 
     void showDevelopmentSettings(const Rc<DxvkContext>& ctx);
 

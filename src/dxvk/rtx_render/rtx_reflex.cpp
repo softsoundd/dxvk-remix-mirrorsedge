@@ -89,6 +89,13 @@ namespace dxvk {
       return;
     }
 
+    // Reflex only runs on NVIDIA GPUs, so other GPUs skip it without reporting an error.
+    if (m_device->properties().core.properties.vendorID != static_cast<uint32_t>(DxvkGpuVendor::Nvidia)) {
+      Logger::info("Reflex requires an NVIDIA GPU, so it was not initialized.");
+
+      return;
+    }
+
     // Initialize Reflex
 
     NvLL_VK_Status status = NvLL_VK_Initialize();

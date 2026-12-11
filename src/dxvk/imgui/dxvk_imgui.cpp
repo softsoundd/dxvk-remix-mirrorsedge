@@ -57,6 +57,7 @@
 #include "rtx_render/rtx_fsr.h"
 #include "rtx_render/rtx_fsr_framegen.h"
 #include "rtx_render/rtx_ngx_passthrough.h"
+#include "rtx_render/rtx_anti_lag.h"
 #include "dxvk_image.h"
 #include "../util/rc/util_rc_ptr.h"
 #include "../util/util_math.h"
@@ -1798,7 +1799,7 @@ namespace dxvk {
         DxvkFSRFrameGen::enable.setDeferred(enableFsr);
       }
 
-      // Need to change Reflex in sync with frame generation, not on the next frame.
+      // Need to change Reflex and Anti-Lag in sync with frame generation, not on the next frame.
       if (enableDlfg) {
         // DLFG was just enabled.  force Reflex to Low Latency.
         RtxOptions::reflexMode.setDeferred(ReflexMode::LowLatency);
@@ -1806,6 +1807,9 @@ namespace dxvk {
         // AMD FSR Frame Generation does not need Reflex, but Reflex takes back some of the latency it adds.
         // A mode the user picked is left alone.
         RtxOptions::reflexMode.setDeferred(ReflexMode::LowLatency);
+      } else if (enableFsr && common->metaAntiLag().isSupported() && !RtxAntiLag::enable()) {
+        // Where Reflex is unavailable, Anti-Lag takes back some of the latency that AMD FSR Frame Generation adds.
+        RtxAntiLag::enable.setDeferred(true);
       }
     }
 
@@ -1873,6 +1877,14 @@ namespace dxvk {
       }
     }
 
+  }
+
+  void ImGUI::showAntiLagOptions() {
+    if (!m_device->getCommon()->metaAntiLag().isSupported()) {
+      return;
+    }
+
+    RemixGui::Checkbox("AMD Radeon Anti-Lag 2", &RtxAntiLag::enableObject());
   }
 
   void ImGUI::showReflexLatencyStats() {
@@ -2265,6 +2277,7 @@ namespace dxvk {
       RemixGui::Separator();
 
       showReflexOptions(ctx, true);
+      showAntiLagOptions();
 
       RemixGui::Separator();
 
