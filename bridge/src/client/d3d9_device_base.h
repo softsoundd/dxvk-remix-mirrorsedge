@@ -292,4 +292,10 @@ protected:
 
   State m_state;
   Direct3DStateBlock9_LSS* m_stateRecording = nullptr;
+
+  // Marks the pixel shader float constants the game has set through this device since it was created or reset.
+  // Only these hold values in m_state that are known to match the server's.
+  std::array<bool, caps::MaxFloatConstantsPS> m_knownPixelConstantsF = {};
+  // Set when SetFVF or a state block may have replaced the server's vertex declaration without updating m_state.
+  bool m_vertexDeclUnknown = false;
 };

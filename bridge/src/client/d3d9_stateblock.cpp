@@ -209,6 +209,8 @@ HRESULT Direct3DStateBlock9_LSS::Capture() {
 HRESULT Direct3DStateBlock9_LSS::Apply() {
   LogFunctionCall();
   StateTransfer(m_dirtyFlags, m_captureState, m_pDevice->m_state);
+  // The block may hold a SetFVF, which the captured state does not record.
+  m_pDevice->m_vertexDeclUnknown = true;
   {
     ClientMessage { Commands::IDirect3DStateBlock9_Apply, getId() };
   }

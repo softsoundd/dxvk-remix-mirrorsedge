@@ -138,6 +138,7 @@ namespace bridge_util {
     }},
     // Mirror's Edge sets every value of a blend, depth, rasterizer or sampler state each time it binds one,
     // and most of those values are already set.
+    // It also binds the same shaders, textures and buffers again before many draws.
     { "Mirror's Edge", R"(\\MirrorsEdge\.exe$)", {
       { "eliminateRedundantSetterCalls", "True" }
     }}

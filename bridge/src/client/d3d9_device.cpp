@@ -1966,6 +1966,9 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetTexture(DWORD Stage, IDirect3DBase
       m_stateRecording->m_captureState.textureTypes[idx] = type;
       m_stateRecording->m_dirtyFlags.textures[idx] = true;
     } else {
+      if (GlobalOptions::getEliminateRedundantSetterCalls() && *m_state.textures[idx] == *objectRef) {
+        return S_OK;
+      }
       m_state.textures[idx] = std::move(objectRef);
       m_state.textureTypes[idx] = type;
     }
@@ -2374,6 +2377,11 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::DrawPrimitiveUP(D3DPRIMITIVETYPE Prim
     c.send_data(vertexDataSize, (void*) pVertexStreamZeroData);
     c.send_data(VertexStreamZeroStride);
   }
+  if (GlobalOptions::getEliminateRedundantSetterCalls()) {
+    BRIDGE_DEVICE_LOCKGUARD();
+    // D3D9 unbinds stream 0 after an UP draw, so its next bind must not be skipped.
+    m_state.streams[0].reset(nullptr);
+  }
   WAIT_FOR_OPTIONAL_SERVER_RESPONSE("DrawPrimitiveUP()", D3DERR_INVALIDCALL, currentUID);
 }
 
@@ -2394,6 +2402,12 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::DrawIndexedPrimitiveUP(D3DPRIMITIVETY
 
     c.send_data(indexDataSize, (void*) pIndexData);
     c.send_data(vertexDataSize, (void*) pVertexStreamZeroData);
+  }
+  if (GlobalOptions::getEliminateRedundantSetterCalls()) {
+    BRIDGE_DEVICE_LOCKGUARD();
+    // D3D9 unbinds stream 0 and the index buffer after an indexed UP draw, so their next binds must not be skipped.
+    m_state.streams[0].reset(nullptr);
+    m_state.indices.reset(nullptr);
   }
   WAIT_FOR_OPTIONAL_SERVER_RESPONSE("DrawIndexedPrimitiveUP()", D3DERR_INVALIDCALL, currentUID);
 }
@@ -2468,7 +2482,17 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetVertexDeclaration(IDirect3DVertexD
   {
     {
       BRIDGE_DEVICE_LOCKGUARD();
-      m_state.vertexDecl = MakeD3DAutoPtr(pLssVtxDecl);
+      if (m_stateRecording) {
+        m_stateRecording->m_captureState.vertexDecl = MakeD3DAutoPtr(pLssVtxDecl);
+        m_stateRecording->m_dirtyFlags.vertexDecl = true;
+      } else {
+        if (GlobalOptions::getEliminateRedundantSetterCalls() && !m_vertexDeclUnknown && pLssVtxDecl != nullptr &&
+            *m_state.vertexDecl == static_cast<D3DRefCounted*>(pLssVtxDecl)) {
+          return S_OK;
+        }
+        m_state.vertexDecl = MakeD3DAutoPtr(pLssVtxDecl);
+        m_vertexDeclUnknown = false;
+      }
     }
     {
       ClientMessage c(Commands::IDirect3DDevice9Ex_SetVertexDeclaration, getId());
@@ -2508,6 +2532,9 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetFVF(DWORD FVF) {
     {
       BRIDGE_DEVICE_LOCKGUARD();
       m_FVF = FVF;
+      if (!m_stateRecording) {
+        m_vertexDeclUnknown = true;
+      }
     }
     {
       ClientMessage c(Commands::IDirect3DDevice9Ex_SetFVF, getId());
@@ -2584,6 +2611,10 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetVertexShader(IDirect3DVertexShader
         m_stateRecording->m_captureState.vertexShader = MakeD3DAutoPtr(pLssVertexShader);
         m_stateRecording->m_dirtyFlags.vertexShader = true;
       } else {
+        if (GlobalOptions::getEliminateRedundantSetterCalls() && pLssVertexShader != nullptr &&
+            *m_state.vertexShader == static_cast<D3DRefCounted*>(pLssVertexShader)) {
+          return S_OK;
+        }
         m_state.vertexShader = MakeD3DAutoPtr(pLssVertexShader);
       }
     }
@@ -2628,6 +2659,8 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetVertexShaderConstantF(UINT StartRe
     return D3DERR_INVALIDCALL;
   }
 
+  // Repeated vertex shader constants are sent even when eliminateRedundantSetterCalls is on,
+  // because the runtime's NGX velocity capture tracks every upload.
   HRESULT hresult = D3DERR_INVALIDCALL;
   {
     BRIDGE_DEVICE_LOCKGUARD();
@@ -2800,6 +2833,11 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetStreamSource(UINT StreamNumber, ID
         }
         m_stateRecording->m_dirtyFlags.streams[StreamNumber] = true;
       } else {
+        if (GlobalOptions::getEliminateRedundantSetterCalls() && pStreamData != nullptr &&
+            *m_state.streams[StreamNumber] == static_cast<D3DRefCounted*>(pLssStreamData) &&
+            m_state.streamOffsets[StreamNumber] == OffsetInBytes && m_state.streamStrides[StreamNumber] == Stride) {
+          return S_OK;
+        }
         m_state.streams[StreamNumber] = MakeD3DAutoPtr(pLssStreamData);
         if (pStreamData != nullptr) {
           m_state.streamOffsets[StreamNumber] = OffsetInBytes;
@@ -2890,6 +2928,10 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetIndices(IDirect3DIndexBuffer9* pIn
         m_stateRecording->m_captureState.indices = MakeD3DAutoPtr(pLssIndexData);
         m_stateRecording->m_dirtyFlags.indices = true;
       } else {
+        if (GlobalOptions::getEliminateRedundantSetterCalls() && pLssIndexData != nullptr &&
+            *m_state.indices == static_cast<D3DRefCounted*>(pLssIndexData)) {
+          return S_OK;
+        }
         m_state.indices = MakeD3DAutoPtr(pLssIndexData);
       }
     }
@@ -2972,6 +3014,10 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetPixelShader(IDirect3DPixelShader9*
       m_stateRecording->m_captureState.pixelShader = MakeD3DAutoPtr(pLssPixelShader);
       m_stateRecording->m_dirtyFlags.pixelShader = true;
     } else {
+      if (GlobalOptions::getEliminateRedundantSetterCalls() && pLssPixelShader != nullptr &&
+          *m_state.pixelShader == static_cast<D3DRefCounted*>(pLssPixelShader)) {
+        return S_OK;
+      }
       m_state.pixelShader = MakeD3DAutoPtr(pLssPixelShader);
     }
   }
@@ -3016,7 +3062,17 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::SetPixelShaderConstantF(UINT StartReg
   HRESULT hresult = D3DERR_INVALIDCALL;
   {
     BRIDGE_DEVICE_LOCKGUARD();
+    const bool inRange = Vector4fCount <= caps::MaxFloatConstantsPS && StartRegister <= caps::MaxFloatConstantsPS - Vector4fCount;
+    if (GlobalOptions::getEliminateRedundantSetterCalls() && !m_stateRecording && inRange &&
+        std::all_of(m_knownPixelConstantsF.begin() + StartRegister, m_knownPixelConstantsF.begin() + StartRegister + Vector4fCount,
+                    [](bool known) { return known; }) &&
+        std::memcmp(m_state.pixelConstants.fConsts[StartRegister].data, pConstantData, Vector4fCount * 4 * sizeof(float)) == 0) {
+      return S_OK;
+    }
     hresult = setShaderConstants<ShaderType::Pixel, ConstantType::Float>(StartRegister, pConstantData, Vector4fCount);
+    if (SUCCEEDED(hresult) && !m_stateRecording && inRange) {
+      std::fill_n(m_knownPixelConstantsF.begin() + StartRegister, Vector4fCount, true);
+    }
   }
 
   if (SUCCEEDED(hresult)) {
@@ -3738,7 +3794,7 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::ResetState() {
   m_state.renderStates[D3DRS_MULTISAMPLEMASK] = 0xFFFFffff;
   m_state.renderStates[D3DRS_PATCHEDGESTYLE] = D3DPATCHEDGE_DISCRETE;
   m_state.renderStates[D3DRS_DEBUGMONITORTOKEN] = D3DDMT_ENABLE;
-  m_state.renderStates[D3DRS_POINTSIZE_MAX] = bit_cast<DWORD>(8192.f);
+  m_state.renderStates[D3DRS_POINTSIZE_MAX] = bit_cast<DWORD>(64.f);
   m_state.renderStates[D3DRS_INDEXEDVERTEXBLENDENABLE] = FALSE;
   m_state.renderStates[D3DRS_COLORWRITEENABLE] = 0x0000000F;
   m_state.renderStates[D3DRS_TWEENFACTOR] = bit_cast<DWORD>(0.f);
@@ -3783,6 +3839,9 @@ HRESULT Direct3DDevice9Ex_LSS<EnableSync>::ResetState() {
   for (uint32_t i = 0; i < caps::MaxStreams; ++i) {
     m_state.streamFreqs[i] = 1;
   }
+
+  // A reset may clear the server's constants, so none are known to match until the game sets them again.
+  m_knownPixelConstantsF.fill(false);
 
   // Set The Current Texture Palette entry to it's default
   // found through experimentation.
