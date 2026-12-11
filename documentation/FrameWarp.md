@@ -1,0 +1,123 @@
+# NVIDIA Reflex Frame Warp
+
+Frame Warp turns each finished frame to where the mouse points just before the frame is shown, so camera turns reach the screen sooner than the game can draw them. Remix runs NVIDIA's own Frame Warp runtime, `nvngx_latewarp.dll`, through NGX on Vulkan. NVIDIA does not distribute that runtime on its own yet, so you supply your own copy.
+
+Frame Warp only speeds up camera turns. Clicks, movement and everything else the game does take as long as before.
+
+## Using Frame Warp
+
+### Requirements
+
+- An NVIDIA GPU and driver that NGX reports as supporting Frame Warp. It was tested on an RTX 4090.
+- A game that runs through the Remix bridge and reads the mouse with DirectInput, such as Mirror's Edge. See [Limitations](#limitations).
+- NVIDIA's Frame Warp runtime, `nvngx_latewarp.dll`, as described below.
+
+### Adding nvngx_latewarp.dll
+
+Copy `nvngx_latewarp.dll` into the folder that holds the Remix runtime, next to `d3d9.dll` and `nvngx_dlss.dll`. For a game that runs through the bridge, that is the `.trex` folder. The runtime is NVIDIA's, so this repository does not include it.
+
+Remix was tested with version 310.7.0.0, signed by NVIDIA Corporation. Other versions may not behave the same. To check a copy:
+
+```powershell
+(Get-Item nvngx_latewarp.dll).VersionInfo.FileVersion
+Get-AuthenticodeSignature nvngx_latewarp.dll
+```
+
+### Turning it on
+
+In the Remix menu, Frame Warp is on the General tab, under Latency Reduction Settings, as "NVIDIA Reflex Frame Warp". The developer menu has the same settings on the Rendering tab, under General. In `rtx.conf`, set:
+
+```
+rtx.frameWarp.enable = True
+```
+
+The status line under the checkbox says what Frame Warp is doing. When the checkbox is greyed out, the text below it gives the reason, such as the runtime not being found or NGX not supporting the feature.
+
+Keep Reflex on. Frame Warp only makes up for the delay of camera turns, and Reflex still shortens the delay of everything else. Reflex also keeps each frame younger when it is shown, so the warps are smaller.
+
+Frame Warp does not run with DLSS Frame Generation or AMD FSR Frame Generation. While either is on, Frame Warp stays off and its status says so.
+
+### What to expect
+
+For the first seconds of turning, the status reads "learning how the mouse turns the camera". Remix works out how far one mouse count turns the camera, and the warp starts once its predictions hold. After a change to the game's mouse sensitivity, it learns the new ratio within a few seconds of turning.
+
+A turn reveals a strip at the edge of the screen that the frame never drew. NVIDIA's runtime fills it from the frame as it was drawn, which shows as a dithered seam on the side you turn toward. The strip is wider for faster turns and lower frame rates. Input Delay narrows it, for less of a latency gain.
+
+The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on.
+
+These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the game's 62 fps cap with Reflex on. Each is the time from an injected mouse movement to the first change on screen, over 120 movements, or 240 for the default.
+
+| Frame Warp | Mean | Median |
+|---|---|---|
+| Off | 15.0 ms | 15.0 ms |
+| On, reading the mouse when the frame is recorded | 11.0 ms | 10.9 ms |
+| On, reading the mouse when the GPU reaches the warp, the default | 9.5 ms | 10.1 ms |
+| On, the default with an Input Delay of 5 ms | 14.5 ms | 14.7 ms |
+
+At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more.
+
+### Options
+
+These are in the menu with Frame Warp. [RtxOptions.md](../RtxOptions.md) lists every option with its default.
+
+- `rtx.frameWarp.enable`, off by default, turns Frame Warp on.
+- `rtx.frameWarp.maskFirstPerson`, "Keep First Person Meshes Still", on by default, keeps the first person arms and legs where they were drawn.
+- `rtx.frameWarp.inputDelayMs`, "Input Delay (ms)", 0 by default, aims the warp where the mouse pointed this many milliseconds ago. Each millisecond added is a millisecond of turning the warp no longer makes up, so warps get smaller and the edge strip narrower, and turns reach the screen that much later. Past the game's own delay, more changes nothing.
+
+These are diagnostics, under Frame Warp Diagnostics.
+
+- `rtx.frameWarp.lateCamera`, on by default, reads the mouse when the GPU reaches the warp. When off, the mouse is read when the frame's commands are recorded. See [The late camera](#the-late-camera).
+- `rtx.frameWarp.followMouse`, on by default, turns the frame by the mouse. When off, only the debug turns apply.
+- `rtx.frameWarp.debugYawDegrees` and `rtx.frameWarp.debugPitchDegrees`, 0 by default, add a fixed turn to every warp. They check the warp's direction, and that the HUD and the first person meshes stay where they were drawn.
+- `rtx.frameWarp.zUp`, on by default, makes Z the world's up axis, as in UE3 games. When off, Y is up.
+
+The diagnostics also show how many mouse reports have arrived, each axis's measured degrees per count and its trust, the last turn, and how old the camera is at the warp with and without Frame Warp.
+
+### Limitations
+
+- Only turns made with the mouse are warped. Movement, turns made with a gamepad or keys, and camera motion the game animates, such as head bob, show up when the game draws them.
+- The bridge client times the game's DirectInput mouse reads. A game that reads the mouse another way, or a 64-bit game that runs without the bridge, reports no reads. Frame Warp then has nothing to follow, and it stays at "learning".
+- Remix reads the mouse through the window that takes the Remix menu's input, which needs `rtx.useNewGuiInputMethod`, on by default. With it off, Frame Warp receives no mouse reports and stays at "learning".
+- Remix assumes that each mouse count turns the camera by the same angle. Mouse smoothing or acceleration in the game breaks that. So do moments when the game moves the camera itself, such as cutscenes, menus and moves that limit where you can look. Remix stops warping an axis while its predictions miss, and starts again once they hold.
+
+## How it works
+
+This part describes the implementation, for anyone changing it.
+
+Frame Warp is NGX feature 15. Its runtime has a Vulkan path: it exports `NVSDK_NGX_VULKAN_*` functions and launches its kernels through `VK_NVX_binary_import`. `RtxFrameWarp` creates the feature on the NGX context that Remix already has for DLSS. `NGXContext::checkLatewarpSupport` looks for `nvngx_latewarp.dll` next to the runtime and asks NGX for the feature's requirements. `NGXLatewarpContext` sets the feature's parameters and evaluates it.
+
+The warp runs once a frame, from `D3D9Rtx::EndFrame`, after Remix has finished the frame and before the present. Its inputs are:
+
+- The HUD-less color. This is a copy of the back buffer, taken after the game's scene reaches it and before the game draws its UI over it. DLSS Frame Generation in the NGX passthrough uses the same copy.
+- The back buffer with the UI, and a UI alpha that `frame_warp_ui_alpha.comp.slang` makes by comparing the two copies. A pixel that changed by more than half an 8-bit step in any channel is UI. With both, the runtime warps only the HUD-less color and puts the UI back where it was drawn: `out = backbuffer(dst) + (hudless(src) - hudless(dst)) * (1 - uiAlpha(dst))`.
+- The depth and the first person mask, at render resolution, from the NGX passthrough's motion vector pass. The mask is the runtime's no-warp mask, so the pixels it covers stay where they were drawn.
+- The camera the frame was drawn with, and the target camera, which is the same camera turned by the mouse. [Following the mouse](#following-the-mouse) and [The late camera](#the-late-camera) describe how the target is found, and when.
+
+The runtime writes a storage image in the back buffer's format, or in RGBA16F when that format cannot be a storage image, and Remix copies it back into the back buffer.
+
+NGX takes its matrices as Direct3D does, row-major and multiplying row vectors. Remix's matrices are column-major and multiply column vectors, which gives the same layout in memory, so they are copied as they are.
+
+### Following the mouse
+
+Remix knows the camera that each frame was drawn with, but not the game's input. It works out the target camera from the mouse itself.
+
+1. The bridge client stamps each DirectInput mouse read by the game with the performance counter, in `di_hook.cpp`. Reads less than 1 ms apart count as one. Each Present carries the latest read and the one before it to the server, which passes them to the runtime through `remixinternal_SetFrameWarpMouseReads`.
+2. `RtxFrameWarpMouse` keeps the runtime's own history of the mouse. It holds the cumulative counts on each axis and the time each report arrived, about two seconds of them. The reports come from the overlay window that takes the Remix menu's input, through `RtxFrameWarp::recordRawInput`. A process can register only one window for the mouse's raw input, and a second registration would take the mouse away from the menu, so Frame Warp shares the overlay's. The overlay's message loop passes each report on as soon as it retrieves it, because its own work on a message takes long enough to make the report's time late.
+3. From that history, Remix finds the counts the game had taken by the read that each frame was drawn from. Between two frames, the camera's heading about the world's up axis and its pitch changed by some angle, and the counts changed by some number. Each pair of frames therefore measures the angle per count on each axis.
+4. A frame adds its ratio to a window of the last 15 when the mouse moved at least 6 counts and the camera turned at least 0.0001 radians. Once the window holds 8 ratios and 60% of them agree within 15% of their median, that median becomes the axis's measure.
+5. Each frame with at least 2 counts tests the measure. The prediction holds when it misses the camera's actual turn by no more than 25% of the predicted turn plus 0.004 radians, which covers the game's own camera motion, such as head bob. A hit adds 1 to the axis's trust and a miss takes away 6, up to 24. The warp uses an axis only while its trust is at least 8. A measure therefore has to hold for a while before it is used, and a few misses turn it off, as in menus, cutscenes and moves that hold the camera.
+6. The game may draw a frame from the latest read, or from the read before it when its renderer runs a frame behind its game thread, as with UE3's `OneFrameThreadLag`. Remix keeps a model for each case and uses the one whose predictions miss less, by a running average. It switches only after 30 tested frames, and only when the other model misses at least 30% less.
+7. The warp turns the camera by each axis's measure times the counts that arrived after the frame's read. A turn of more than 20° means the model has gone wrong, and that frame is shown as drawn. The pitch stops 1° short of straight up and down.
+
+Frames with a camera cut, and frames where the camera turned more than 30° since the previous frame, are left out of the measures.
+
+### The late camera
+
+The CS thread records the warp before the GPU has drawn the frame, so the mouse keeps moving for several milliseconds before the warp runs. With `rtx.frameWarp.lateCamera` on, the mouse is read when the GPU reaches the warp instead.
+
+1. `RtxFrameWarp::apply` records the copies of the back buffer and the UI alpha pass. It then submits the command list with a signal of the "inputs ready" timeline semaphore to a new value, N.
+2. The NGX evaluation and the copy back go into the next command list, which waits for the gate semaphore to reach N. The evaluation reads its matrices from `Latewarp.MatrixBuffer` rather than from host parameters. The buffer is 128 bytes of host-visible memory, one of a ring of four. A barrier from host writes to compute reads makes the gate thread's write visible.
+3. `RtxFrameWarpGate` runs a thread that waits for "inputs ready" to reach N, reads the mouse and turns the camera. It writes M, which takes the target camera's clip space to the drawn camera's, and the inverse of M into the buffer. It then signals the gate from the host, and the GPU runs the warp.
+4. When the GPU has not reached the warp 50 ms after the gate thread started waiting for it, the watchdog writes the camera as it stands and opens the gate, so a stalled frame cannot hold the GPU. When Remix shuts down, the thread opens every gate still pending.
+
+In Mirror's Edge at 62 fps, this took 1.5 ms off the mean latency, compared with reading the mouse when the frame is recorded. It left the GPU idle for about 0.1 ms a frame.

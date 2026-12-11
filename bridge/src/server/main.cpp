@@ -140,6 +140,18 @@ struct SentryShutdownOnExit {
   }
 };
 
+// Hands the runtime's Frame Warp the game's mouse reads for the frame being presented.
+// A runtime without the export ignores them.
+static void setFrameWarpMouseReads(LONGLONG latestTicks, LONGLONG previousTicks) {
+  typedef void (__stdcall * SetFrameWarpMouseReadsFn)(int64_t, int64_t);
+  static const auto fn = ghModule != nullptr
+    ? reinterpret_cast<SetFrameWarpMouseReadsFn>(GetProcAddress(ghModule, "remixinternal_SetFrameWarpMouseReads"))
+    : nullptr;
+  if (fn != nullptr) {
+    fn(latestTicks, previousTicks);
+  }
+}
+
 bool gOverwriteConditionAlreadyActive = false;
 
 // Mapping between client and server pointer addresses
@@ -1822,11 +1834,16 @@ void ProcessDeviceCommandQueue() {
         PULL_OBJ(RGNDATA, pDirtyRegion);
         PULL(uint32_t, dwFlags);
         PULL_OBJ(LONGLONG, pPresentCallTime);
+        PULL_OBJ(LONGLONG, pMouseReadTime);
+        PULL_OBJ(LONGLONG, pPreviousMouseReadTime);
         // The time is copied before the semaphore release,
         // because the client's next frame can then reuse this part of the data queue.
         const LONGLONG presentCallTicks = *pPresentCallTime;
 
         HWND hwnd = TRUNCATE_HANDLE(HWND, hDestWindowOverride);
+
+        // The runtime reads these while it presents this frame.
+        setFrameWarpMouseReads(*pMouseReadTime, *pPreviousMouseReadTime);
 
         const auto hresult = pSwapChain->Present(pSourceRect, pDestRect, hwnd, pDirtyRegion, dwFlags);
         LARGE_INTEGER presentReturnTime;

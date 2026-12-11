@@ -531,6 +531,9 @@ namespace dxvk {
     // NV-DXVK start: HDR/SDR analysis overlay
     m_hdrAnalysis(device),
     // NV-DXVK end
+    // NV-DXVK start: Reflex Frame Warp
+    m_frameWarp(device),
+    // NV-DXVK end
     m_dlfg(device),
     m_dlss(device),
     m_dlssNeuralRendering(device),
@@ -556,6 +559,9 @@ namespace dxvk {
     m_dlss.get().onDestroy();
     m_dlfg.get().onDestroy();
     m_ngxPassthrough.get().onDestroy();
+    // NV-DXVK start: Reflex Frame Warp
+    m_frameWarp.get().onDestroy();
+    // NV-DXVK end
     // NV-DXVK start: AMD FSR
     m_fsrFrameGen.get().onDestroy();
     m_fsr.get().onDestroy();

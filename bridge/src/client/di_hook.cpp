@@ -20,6 +20,7 @@
  * DEALINGS IN THE SOFTWARE.
  */
 #include <cstddef>
+#include <mutex>
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <dinput.h>
@@ -314,6 +315,34 @@ public:
 };
 
 
+namespace {
+  // The game reads the mouse on its own thread, and Present takes these times on the render thread.
+  std::mutex gMouseReadMutex;
+  DI::MouseReadTimes gMouseReadTimes;
+  int64_t gLastMouseReadCall = 0;
+
+  // Records a read of the mouse for Frame Warp.
+  // A game drains its buffered mouse data with several calls in a row, which count as one read.
+  void noteMouseRead() {
+    static const int64_t kSameReadTicks = [] {
+      LARGE_INTEGER frequency;
+      QueryPerformanceFrequency(&frequency);
+      return frequency.QuadPart / 1000;
+    }();
+
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const int64_t readTime = RemixState::isUIActive() ? 0 : now.QuadPart;
+
+    std::lock_guard<std::mutex> lock(gMouseReadMutex);
+    if (now.QuadPart - gLastMouseReadCall > kSameReadTicks) {
+      gMouseReadTimes.previous = gMouseReadTimes.latest;
+    }
+    gMouseReadTimes.latest = readTime;
+    gLastMouseReadCall = now.QuadPart;
+  }
+}
+
 // DirectInput hook base class to be shared across all API versions.
 // Holds original function pointers and implements the hooked versions.
 template<int Version>
@@ -453,6 +482,10 @@ protected:
       return hr;
     }
 
+    if (thiz == MouseDevice) {
+      noteMouseRead();
+    }
+
     switch (size) {
     case sizeof(DIMOUSESTATE):
       DirectInputForwarder::updateMouseState(static_cast<DIMOUSESTATE*>(data),
@@ -495,6 +528,11 @@ protected:
     LogStaticFunctionCall();
 
     const HRESULT hr = OrigGetDeviceData(thiz, cbObjectData, rgdod, pdwInOut, dwFlags);
+
+    // A peek leaves the data in the buffer, so the game has not consumed it.
+    if (MouseDevice == thiz && SUCCEEDED(hr) && (dwFlags & DIGDD_PEEK) == 0) {
+      noteMouseRead();
+    }
 
     if (rgdod) {
       if(hr == DI_OK) {
@@ -1310,6 +1348,11 @@ void unsetCooperativeLevel() {
 void resetCooperativeLevel() {
   DirectInput7Hook::resetCooperativeLevel();
   DirectInput8Hook::resetCooperativeLevel();
+}
+
+MouseReadTimes getMouseReadTimes() {
+  std::lock_guard<std::mutex> lock(gMouseReadMutex);
+  return gMouseReadTimes;
 }
 
 }

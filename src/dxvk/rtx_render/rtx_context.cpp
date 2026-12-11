@@ -466,10 +466,25 @@ namespace dxvk {
     m_common->metaNgxPassthrough().captureDepthSnapshot(this, sceneDepthImage);
   }
 
-  void RtxContext::captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage) {
+  void RtxContext::captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage, bool forFrameGeneration, bool forFrameWarp) {
     ScopedGpuProfileZone(this, "NGX Passthrough HUD-less Capture");
     spillRenderPass(false);
-    m_common->metaNgxPassthrough().captureHudless(this, backbufferImage);
+
+    if (forFrameGeneration) {
+      m_common->metaNgxPassthrough().captureHudless(this, backbufferImage);
+    }
+
+    if (forFrameWarp) {
+      m_common->metaFrameWarp().captureHudless(this, backbufferImage);
+    }
+  }
+
+  void RtxContext::applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads) {
+    // The warp can submit the command list partway through, so its GPU zones are opened inside it, on either side.
+    ScopedCpuProfileZone();
+    spillRenderPass(false);
+    m_execBarriers.recordCommands(m_cmd);
+    m_common->metaFrameWarp().apply(this, m_execBarriers, backbufferImage, mouseReads);
   }
 
   void RtxContext::applyNgxPassthroughNeuralRendering(const Rc<DxvkImage>& backbufferImage) {

@@ -83,6 +83,10 @@ RWTexture2D<uint> OutSurfaceFlags;
 layout(binding = 10)
 Texture2D<float4> ObjectVelocity;
 
+// Holds Frame Warp's no-warp mask, which is 1 on the first person meshes so that they stay where they were drawn.
+layout(binding = 11, r8)
+RWTexture2D<float> OutFirstPersonMask;
+
 [shader("compute")]
 [numthreads(16, 16, 1)]
 void main(uint2 pixelCoordinate : SV_DispatchThreadID) {
@@ -186,6 +190,10 @@ void main(uint2 pixelCoordinate : SV_DispatchThreadID) {
   MotionBlurSurfaceFlags surfaceFlags;
   surfaceFlags.isViewModel = cb.motionBlurFirstPerson != 0 ? false : firstPersonPixel;
   motionBlurSurfaceFlagsWriteToGBuffer(surfaceFlags, int2(pixelCoordinate), OutSurfaceFlags);
+
+  if (cb.writeFirstPersonMask) {
+    OutFirstPersonMask[pixelCoordinate] = firstPersonPixel ? 1.0f : 0.0f;
+  }
 
   // Interpretable debug visualizations (the raw outputs saturate a plain color view):
   // motion vectors are centered at neutral gray and scaled so +-16 pixels spans the range,

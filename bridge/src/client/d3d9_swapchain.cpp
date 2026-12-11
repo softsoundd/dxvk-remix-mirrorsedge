@@ -24,6 +24,7 @@
 #include "d3d9_swapchain.h"
 #include "d3d9_surface.h"
 #include "d3d9_surfacebuffer_helper.h"
+#include "di_hook.h"
 #include "swapchain_map.h"
 
 extern std::mutex gSwapChainMapMutex;
@@ -171,6 +172,9 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
     return D3D_OK;
   }
 
+  // The runtime's Frame Warp turns this frame by the mouse movement that came after these reads.
+  const DI::MouseReadTimes mouseReads = DI::getMouseReadTimes();
+
   // Send present first
   {
     ClientMessage c(Commands::IDirect3DSwapChain9_Present, getId());
@@ -180,6 +184,8 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
     c.send_data(sizeof(RGNDATA), (void*) pDirtyRegion);
     c.send_data(dwFlags);
     c.send_data(sizeof(presentCallTime.QuadPart), &presentCallTime.QuadPart);
+    c.send_data(sizeof(mouseReads.latest), (void*) &mouseReads.latest);
+    c.send_data(sizeof(mouseReads.previous), (void*) &mouseReads.previous);
   }
 
   extern HRESULT syncOnPresent();

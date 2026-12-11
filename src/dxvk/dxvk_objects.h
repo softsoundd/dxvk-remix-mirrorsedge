@@ -40,6 +40,9 @@
 // NV-DXVK start: HDR/SDR analysis overlay
 #include "rtx_render/rtx_hdr_analysis.h"
 // NV-DXVK end
+// NV-DXVK start: Reflex Frame Warp
+#include "rtx_render/rtx_frame_warp.h"
+// NV-DXVK end
 #include "rtx_render/rtx_ngx_wrapper.h"
 #include "rtx_render/rtx_ngx_passthrough.h"
 #include "rtx_render/rtx_dlfg.h"
@@ -146,6 +149,12 @@ namespace dxvk {
     // NV-DXVK start: HDR/SDR analysis overlay
     RtxHdrAnalysis& metaHdrAnalysis() {
       return m_hdrAnalysis.get();
+    }
+    // NV-DXVK end
+
+    // NV-DXVK start: Reflex Frame Warp
+    RtxFrameWarp& metaFrameWarp() {
+      return m_frameWarp.get();
     }
     // NV-DXVK end
 
@@ -277,6 +286,9 @@ namespace dxvk {
     // NV-DXVK end
     // NV-DXVK start: HDR/SDR analysis overlay
     Active<RtxHdrAnalysis>                  m_hdrAnalysis;
+    // NV-DXVK end
+    // NV-DXVK start: Reflex Frame Warp
+    Active<RtxFrameWarp>                    m_frameWarp;
     // NV-DXVK end
     Active<DxvkDLFG>                        m_dlfg;
     Active<DxvkDLSS>                        m_dlss;

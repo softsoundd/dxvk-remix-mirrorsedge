@@ -430,6 +430,7 @@ namespace dxvk
     s_dlssNeuralRenderingStatus.store(m_supportsDlssNeuralRendering ? 1 : 0, std::memory_order_release);
     m_supportsDLSS = checkDLSSSupport(tempParams);
     checkDLFGSupport(tempParams);
+    checkLatewarpSupport(featureDirectory, featureCommonInfo, logFolder);
 
     NGX_CALL(NVSDK_NGX_VULKAN_DestroyParameters(tempParams));
     m_initialized = true;
@@ -521,6 +522,65 @@ namespace dxvk
     }
 
     return createFeatureContext<NGXNeuralRenderingContext>(m_device);
+  }
+
+  std::unique_ptr<NGXLatewarpContext> NGXContext::createLatewarpContext() {
+    waitForInitialization();
+    if (!supportsLatewarp()) {
+      return nullptr;
+    }
+
+    return createFeatureContext<NGXLatewarpContext>(m_device);
+  }
+
+  void NGXContext::checkLatewarpSupport(const std::string& featureDirectory,
+                                        const NVSDK_NGX_FeatureCommonInfo& featureCommonInfo,
+                                        const std::wstring& logFolder) {
+    m_supportsLatewarp = false;
+
+    const std::wstring dllPath = str::tows((featureDirectory + "\\nvngx_latewarp.dll").c_str());
+    const DWORD attributes = GetFileAttributesW(dllPath.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      m_latewarpNotSupportedReason = "nvngx_latewarp.dll is not next to the Remix runtime. See documentation/FrameWarp.md.";
+      Logger::info(str::format("NVIDIA Frame Warp is not available: ", m_latewarpNotSupportedReason));
+      return;
+    }
+
+    NVSDK_NGX_FeatureDiscoveryInfo discoveryInfo = {};
+    discoveryInfo.SDKVersion = NVSDK_NGX_Version_API;
+    discoveryInfo.FeatureID = NVSDK_NGX_Feature_Reserved15;
+    discoveryInfo.Identifier.IdentifierType = NVSDK_NGX_Application_Identifier_Type_Application_Id;
+    discoveryInfo.Identifier.v.ApplicationId = RtxOptions::applicationId();
+    discoveryInfo.ApplicationDataPath = logFolder.c_str();
+    discoveryInfo.FeatureInfo = &featureCommonInfo;
+
+    NVSDK_NGX_FeatureRequirement requirement = {};
+    const NVSDK_NGX_Result result = NGX_CALL(NVSDK_NGX_VULKAN_GetFeatureRequirements(
+      m_device->instance()->handle(), m_device->adapter()->handle(), &discoveryInfo, &requirement));
+    if (NVSDK_NGX_FAILED(result)) {
+      m_latewarpNotSupportedReason = str::format("NGX could not report the feature's requirements (", resultToString(result), ").");
+      Logger::warn(str::format("NVIDIA Frame Warp is not available: ", m_latewarpNotSupportedReason));
+      return;
+    }
+
+    if (requirement.FeatureSupported != NVSDK_NGX_FeatureSupportResult_Supported) {
+      const uint32_t flags = requirement.FeatureSupported;
+      if ((flags & NVSDK_NGX_FeatureSupportResult_AdapterUnsupported) != 0) {
+        m_latewarpNotSupportedReason = "NGX does not support Frame Warp on this GPU.";
+      } else if ((flags & NVSDK_NGX_FeatureSupportResult_DriverVersionUnsupported) != 0) {
+        m_latewarpNotSupportedReason = "The NVIDIA driver is too old.";
+      } else if ((flags & NVSDK_NGX_FeatureSupportResult_OSVersionBelowMinimumSupported) != 0) {
+        m_latewarpNotSupportedReason = str::format("The OS is too old. Frame Warp needs ", requirement.MinOSVersion, ".");
+      } else {
+        m_latewarpNotSupportedReason = str::format("NGX reports the feature as unsupported (flags ", flags, ").");
+      }
+      Logger::warn(str::format("NVIDIA Frame Warp is not available: ", m_latewarpNotSupportedReason));
+      return;
+    }
+
+    m_latewarpNotSupportedReason.clear();
+    m_supportsLatewarp = true;
+    Logger::info("NVIDIA Frame Warp is available.");
   }
 
   bool NGXContext::checkDLSSSupport(NVSDK_NGX_Parameter* params) {
@@ -1359,6 +1419,155 @@ namespace dxvk
       m_neuralRenderingFeature = nullptr;
     }
     m_directSnippet = false;
+  }
+
+  namespace {
+    // Writes a resource's Latewarp subrect. A zero extent stands for the whole texture.
+    void setLatewarpSubrect(NVSDK_NGX_Parameter* parameters, const char* resource, const VkExtent2D& extent) {
+      char name[96];
+      std::snprintf(name, sizeof(name), "Latewarp.%s.Subrect.Base.X", resource);
+      NVSDK_NGX_Parameter_SetUI(parameters, name, 0);
+      std::snprintf(name, sizeof(name), "Latewarp.%s.Subrect.Base.Y", resource);
+      NVSDK_NGX_Parameter_SetUI(parameters, name, 0);
+      std::snprintf(name, sizeof(name), "Latewarp.%s.Subrect.Width", resource);
+      NVSDK_NGX_Parameter_SetUI(parameters, name, extent.width);
+      std::snprintf(name, sizeof(name), "Latewarp.%s.Subrect.Height", resource);
+      NVSDK_NGX_Parameter_SetUI(parameters, name, extent.height);
+    }
+
+    VkExtent2D viewExtent(const Rc<DxvkImageView>& view) {
+      const VkExtent3D& extent = view->image()->info().extent;
+      return { extent.width, extent.height };
+    }
+  }
+
+  NGXLatewarpContext::NGXLatewarpContext(DxvkDevice* device)
+    : NGXFeatureContext(device) { }
+
+  NGXLatewarpContext::~NGXLatewarpContext() {
+    releaseNGXFeature();
+  }
+
+  bool NGXLatewarpContext::initialize(Rc<DxvkContext> renderContext, uint32_t width, uint32_t height) {
+    releaseNGXFeature();
+
+    if (m_parameters == nullptr) {
+      return false;
+    }
+
+    NVSDK_NGX_Parameter_SetUI(m_parameters, "Latewarp.Output.Width", width);
+    NVSDK_NGX_Parameter_SetUI(m_parameters, "Latewarp.Output.Height", height);
+
+    const VkCommandBuffer commandBuffer = renderContext->getCommandList()->getCmdBuffer(DxvkCmdBuffer::ExecBuffer);
+    const NVSDK_NGX_Result result = NGX_CALL(NVSDK_NGX_VULKAN_CreateFeature1(
+      m_device->handle(), commandBuffer, NVSDK_NGX_Feature_Reserved15, m_parameters, &m_feature));
+    m_lastResult = static_cast<uint32_t>(result);
+
+    if (NVSDK_NGX_FAILED(result) || m_feature == nullptr) {
+      Logger::err(str::format("Failed to create the NVIDIA Frame Warp feature: ", resultToString(result)));
+      m_feature = nullptr;
+      return false;
+    }
+
+    Logger::info(str::format("NVIDIA Frame Warp feature created for ", width, "x", height, "."));
+    return true;
+  }
+
+  bool NGXLatewarpContext::evaluate(Rc<DxvkContext> renderContext, const Inputs& inputs) {
+    ScopedCpuProfileZone();
+
+    const bool hasMatrixBuffer = inputs.matrixBuffer != nullptr;
+    const bool hasMatrices = inputs.targetWorldToView != nullptr && inputs.targetViewToClip != nullptr &&
+                             inputs.renderedWorldToView != nullptr && inputs.renderedViewToClip != nullptr;
+    if (m_feature == nullptr || inputs.hudlessColor == nullptr || inputs.depth == nullptr || inputs.output == nullptr ||
+        (!hasMatrixBuffer && !hasMatrices)) {
+      return false;
+    }
+
+    const bool backbufferMode = inputs.backbuffer != nullptr && inputs.uiColorAlpha != nullptr;
+    const bool hasNoWarpMask = inputs.noWarpMask != nullptr;
+
+    // NGX reads these during the evaluate call below.
+    NVSDK_NGX_Resource_VK hudless = ViewToResourceVK(inputs.hudlessColor, false);
+    NVSDK_NGX_Resource_VK depth = ViewToResourceVK(inputs.depth, false);
+    NVSDK_NGX_Resource_VK output = ViewToResourceVK(inputs.output, true);
+    NVSDK_NGX_Resource_VK backbuffer = {};
+    NVSDK_NGX_Resource_VK uiColorAlpha = {};
+    NVSDK_NGX_Resource_VK noWarpMask = {};
+    NVSDK_NGX_Resource_VK matrixBuffer = {};
+
+    if (backbufferMode) {
+      backbuffer = ViewToResourceVK(inputs.backbuffer, false);
+      uiColorAlpha = ViewToResourceVK(inputs.uiColorAlpha, false);
+    }
+
+    if (hasNoWarpMask) {
+      noWarpMask = ViewToResourceVK(inputs.noWarpMask, false);
+    }
+
+    if (hasMatrixBuffer) {
+      matrixBuffer = NVSDK_NGX_Create_Buffer_Resource_VK(
+        inputs.matrixBuffer->getBufferRaw(), static_cast<unsigned int>(inputs.matrixBuffer->info().size), false);
+    }
+
+    if (hasMatrices) {
+      std::memcpy(m_matrices[0], inputs.targetWorldToView, sizeof(m_matrices[0]));
+      std::memcpy(m_matrices[1], inputs.targetViewToClip, sizeof(m_matrices[1]));
+      std::memcpy(m_matrices[2], inputs.renderedWorldToView, sizeof(m_matrices[2]));
+      std::memcpy(m_matrices[3], inputs.renderedViewToClip, sizeof(m_matrices[3]));
+    }
+
+    const VkExtent2D outputExtent = viewExtent(inputs.output);
+    const VkExtent2D noExtent = { 0, 0 };
+
+    NVSDK_NGX_Parameter* parameters = m_parameters;
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.HudlessColor", &hudless);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.Backbuffer", backbufferMode ? &backbuffer : nullptr);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.UIColorAlpha", backbufferMode ? &uiColorAlpha : nullptr);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Depth, &depth);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_MotionVectors, nullptr);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.NoWarpMask", hasNoWarpMask ? &noWarpMask : nullptr);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, NVSDK_NGX_Parameter_Output, &output);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.MatrixBuffer", hasMatrixBuffer ? &matrixBuffer : nullptr);
+
+    setLatewarpSubrect(parameters, "HudlessColor", viewExtent(inputs.hudlessColor));
+    setLatewarpSubrect(parameters, "Depth", inputs.depthExtent);
+    setLatewarpSubrect(parameters, "Output", outputExtent);
+    setLatewarpSubrect(parameters, "Backbuffer", backbufferMode ? outputExtent : noExtent);
+    setLatewarpSubrect(parameters, "UIColorAlpha", backbufferMode ? outputExtent : noExtent);
+    setLatewarpSubrect(parameters, "NoWarpMask", hasNoWarpMask ? inputs.noWarpMaskExtent : noExtent);
+
+    // The runtime copies 64 bytes from each pointer whenever the matrix buffer is not set.
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.WorldToViewMatrix", m_matrices[0]);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.ViewToClipMatrix", m_matrices[1]);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.PrevRenderedWorldToViewMatrix", m_matrices[2]);
+    NVSDK_NGX_Parameter_SetVoidPointer(parameters, "Latewarp.PrevRenderedViewToClipMatrix", m_matrices[3]);
+
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.DepthInverted", inputs.depthInverted ? 1 : 0);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.EvalFlags", 0);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.UsePremultiplyUIAlpha", 0);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.IsRenderedFrame", 0);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.FrameID", ++m_frameId);
+    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
+    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
+
+    const VkCommandBuffer commandBuffer = renderContext->getCommandList()->getCmdBuffer(DxvkCmdBuffer::ExecBuffer);
+    const NVSDK_NGX_Result result = NGX_CALL(NVSDK_NGX_VULKAN_EvaluateFeature(commandBuffer, m_feature, parameters));
+
+    // A failure repeats every frame, so only a change of result is logged.
+    if (NVSDK_NGX_FAILED(result) && static_cast<uint32_t>(result) != m_lastResult) {
+      Logger::err(str::format("NVIDIA Frame Warp evaluation failed: ", resultToString(result)));
+    }
+    m_lastResult = static_cast<uint32_t>(result);
+
+    return !NVSDK_NGX_FAILED(result);
+  }
+
+  void NGXLatewarpContext::releaseNGXFeature() {
+    if (m_feature != nullptr) {
+      NGX_CALL(NVSDK_NGX_VULKAN_ReleaseFeature(m_feature));
+      m_feature = nullptr;
+    }
   }
 
 } // namespace dxvk

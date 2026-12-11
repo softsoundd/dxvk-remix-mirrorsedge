@@ -388,6 +388,18 @@ namespace dxvk {
     // Shows the upscaler state and resolution in the user menu.
     void showImguiStatusLine();
 
+    // Holds this frame's scene inputs for Frame Warp, at the render extent.
+    struct FrameWarpInputs {
+      Rc<DxvkImageView> depth;
+      Rc<DxvkImageView> firstPersonMask;
+      VkExtent2D renderExtent = { 0, 0 };
+      bool depthReversed = false;
+      bool cameraCut = false;
+    };
+
+    // Returns false when this frame produced no depth, as in menus, loading screens and movies.
+    bool getFrameWarpInputs(FrameWarpInputs& inputs) const;
+
     // Extents of the last dispatched frame; zero before the first dispatch.
     const VkExtent2D& getRenderExtent() const {
       return m_renderExtent;
@@ -792,6 +804,9 @@ namespace dxvk {
     Resources::Resource m_surfaceFlags;
     Resources::AliasedResource m_surfaceFlagsScratch1;
     Resources::AliasedResource m_surfaceFlagsScratch2;
+
+    // R8 mask of the first person meshes, written while Frame Warp keeps them still.
+    Resources::Resource m_firstPersonMask;
 
     // Per-object velocity raster target (RGBA16F: RG = NDC delta over a sentinel clear,
     // B = phase ownership marker separating world and foreground DPG draws)

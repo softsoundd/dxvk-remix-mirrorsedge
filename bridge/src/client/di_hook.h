@@ -21,6 +21,7 @@
  */
 #pragma once
 
+#include <cstdint>
 #include <windows.h>
 
 extern void DInputHookAttach();
@@ -51,5 +52,15 @@ extern void resetCooperativeLevel();
 // Seed the cursor echoed to the game while Remix UI is open, and hand the OS cursor back on close.
 extern void onRemixUIActivated();
 extern void onRemixUIDeactivated();
+
+// Holds when the game last read the mouse, and the read before that, as QPC ticks.
+// Frame Warp turns the frame by the mouse movement that came after the read the frame was drawn from.
+// Zero stands for no read yet, and for a read the Remix menu emptied.
+struct MouseReadTimes {
+  int64_t latest = 0;
+  int64_t previous = 0;
+};
+
+extern MouseReadTimes getMouseReadTimes();
 
 }

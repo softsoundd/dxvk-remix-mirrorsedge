@@ -24,6 +24,7 @@
 #include "../dxvk_context.h"
 #include "rtx_resources.h"
 #include "rtx_camera_manager.h"
+#include "rtx_frame_warp.h"
 #include "rtx_ngx_passthrough.h"
 
 #include <cstdint>
@@ -102,8 +103,12 @@ namespace dxvk {
                                     const Matrix4& worldToView,
                                     const Matrix4& viewToProjection);
 
-    // Copies the pre-UI backbuffer into the HUD-less slot. Emitted by the D3D9 layer.
-    void captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage);
+    // Copies the pre-UI backbuffer into the HUD-less copies of frame generation and Frame Warp. Emitted by the D3D9 layer.
+    void captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage, bool forFrameGeneration, bool forFrameWarp);
+
+    // Warps the finished backbuffer with NVIDIA Frame Warp, as the frame's last work ahead of its present.
+    // Emitted by the D3D9 layer, with the game's mouse reads the bridge reported for this frame.
+    void applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads);
 
     // Runs DLSS-NR on the pre-UI backbuffer of a pre-post frame. Emitted by the D3D9 layer.
     void applyNgxPassthroughNeuralRendering(const Rc<DxvkImage>& backbufferImage);

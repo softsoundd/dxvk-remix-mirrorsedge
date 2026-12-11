@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <algorithm>
 #include "rtx_overlay_window.h"
+#include "rtx_frame_warp.h"
 #include "../imgui/dxvk_imgui.h"
 #include "imgui/imgui_impl_win32.h"
 
@@ -527,6 +528,13 @@ void GameOverlay::windowThreadMain() {
         m_running.store(false); 
         break;
       }
+
+      // This window holds the process's raw input registration for the mouse, so Frame Warp follows the mouse through it.
+      // Each report is timed here, ahead of the overlay's own work on the message.
+      if (msg.message == WM_INPUT) {
+        RtxFrameWarp::recordRawInput(reinterpret_cast<HRAWINPUT>(msg.lParam));
+      }
+
       show();
       TranslateMessage(&msg);
       DispatchMessage(&msg);

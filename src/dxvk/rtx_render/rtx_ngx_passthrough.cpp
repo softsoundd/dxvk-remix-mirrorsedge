@@ -41,6 +41,7 @@
 #include "rtx_auto_exposure.h"
 #include "rtx_bloom.h"
 #include "rtx_dlss_neural_rendering.h"
+#include "rtx_frame_warp.h"
 #include "rtx_imgui.h"
 #include "rtx_initializer.h"
 #include "rtx_ngx_passthrough_helpers.h"
@@ -76,6 +77,7 @@ namespace dxvk {
         RW_TEXTURE2D(8)
         RW_TEXTURE2D(9)
         TEXTURE2D(10)
+        RW_TEXTURE2D(11)
       END_PARAMETER()
     };
 
@@ -268,6 +270,7 @@ namespace dxvk {
     m_surfaceFlags = Resources::createImageResource(ctx, "NGX passthrough surface flags", renderExtent3D, VK_FORMAT_R8_UINT);
     m_surfaceFlagsScratch1 = Resources::AliasedResource(ctx, renderExtent3D, VK_FORMAT_R8_UINT, "NGX passthrough surface flags scratch 1");
     m_surfaceFlagsScratch2 = Resources::AliasedResource(ctx, renderExtent3D, VK_FORMAT_R8_UINT, "NGX passthrough surface flags scratch 2");
+    m_firstPersonMask = Resources::createImageResource(ctx, "NGX passthrough first person mask", renderExtent3D, VK_FORMAT_R8_UNORM);
 
     // Cinematic motion blur intermediates. These live at display resolution because the
     // filter runs on the upscaled colour; the tile textures are sized for the smallest
@@ -370,6 +373,21 @@ namespace dxvk {
   bool RtxNgxPassthrough::isLinearColorSource(const Rc<DxvkImage>& image, bool prePostProcess) const {
     return isHdrColorFormat(image->info().format) &&
            (prePostProcess || !m_device->getCommon()->metaHdr().pipelineActive());
+  }
+
+  bool RtxNgxPassthrough::getFrameWarpInputs(FrameWarpInputs& inputs) const {
+    const Resources::Resource& depth = m_depthQueue.get();
+    if (m_lastDispatchFrameId != m_device->getCurrentFrameId() || !m_depthMvInputsValid ||
+        depth.view == nullptr || m_firstPersonMask.view == nullptr) {
+      return false;
+    }
+
+    inputs.depth = depth.view;
+    inputs.firstPersonMask = m_firstPersonMask.view;
+    inputs.renderExtent = m_renderExtent;
+    inputs.depthReversed = m_sceneDepthLayout.reversed;
+    inputs.cameraCut = m_cameraCut;
+    return true;
   }
 
   void RtxNgxPassthrough::captureHudless(RtxContext* ctx, const Rc<DxvkImage>& backbufferImage) {
@@ -1020,6 +1038,7 @@ namespace dxvk {
     args.foregroundVelocityValid = (velocityTargets & 2u) != 0 ? 1u : 0u;
     args.depthReversed = m_sceneDepthLayout.reversed;
     args.foregroundDepthMirrorOffset = foregroundDepthMirrorOffset;
+    args.writeFirstPersonMask = m_device->getCommon()->metaFrameWarp().isActive() && RtxFrameWarp::maskFirstPerson();
 
     args.outputResolution = vec2(float(m_displayExtent.width), float(m_displayExtent.height));
     args.outputTransformEnabled = m_outputTransform.enabled ? 1u : 0u;
@@ -1062,8 +1081,8 @@ namespace dxvk {
         VK_ACCESS_SHADER_READ_BIT);
     }
 
-    const std::array<const Resources::Resource*, 5> computeOutputs = {
-      &depthOutput, &motionVectorOutput, &m_dlssOutput, &m_linearViewZ, &m_surfaceFlags
+    const std::array<const Resources::Resource*, 6> computeOutputs = {
+      &depthOutput, &motionVectorOutput, &m_dlssOutput, &m_linearViewZ, &m_surfaceFlags, &m_firstPersonMask
     };
 
     for (const Resources::Resource* output : computeOutputs) {
@@ -1093,6 +1112,7 @@ namespace dxvk {
       ctx->bindResourceView(8, m_linearViewZ.view, nullptr);
       ctx->bindResourceView(9, m_surfaceFlags.view, nullptr);
       ctx->bindResourceView(10, m_objectVelocity.view, nullptr);
+      ctx->bindResourceView(11, m_firstPersonMask.view, nullptr);
 
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, NgxPassthroughMvShader::getShader());
 
@@ -1144,6 +1164,7 @@ namespace dxvk {
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(motionVectorOutput.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_linearViewZ.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_surfaceFlags.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_firstPersonMask.image);
 
     return true;
   }
@@ -2741,6 +2762,12 @@ namespace dxvk {
     // The HUD-less copy below then includes DLSS-NR.
     if (!prePostProcess) {
       applyNeuralRendering(ctx, barriers, targetImage);
+    }
+
+    // Frame Warp keeps its own HUD-less copy, in the back buffer's format.
+    RtxFrameWarp& frameWarp = m_device->getCommon()->metaFrameWarp();
+    if (!prePostProcess && frameWarp.isActive()) {
+      frameWarp.captureHudless(ctx, targetImage);
     }
 
     // Hands this frame's camera, depth and motion vectors to the presenter of whichever frame generation backend is enabled.

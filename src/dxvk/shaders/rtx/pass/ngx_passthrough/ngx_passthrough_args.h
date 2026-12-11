@@ -85,6 +85,12 @@ struct NgxPassthroughArgs {
   // Set when the colour is the HDR pipeline's intermediate, gamma 2.2 with highlights above 1.
   // Linearizing decodes that curve, and the merge encodes it again ahead of the output transform, without a clip at 1.
   uint hdrIntermediate;
+
+  // Set when Frame Warp keeps the first person meshes still, and reads their pixels from the first person mask.
+  uint writeFirstPersonMask;
+  uint firstPersonMaskPad0;
+  uint firstPersonMaskPad1;
+  uint firstPersonMaskPad2;
 };
 
 // Push constants for the object velocity raster pass: clip transforms composed from the

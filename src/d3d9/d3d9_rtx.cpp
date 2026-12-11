@@ -1002,6 +1002,7 @@ namespace dxvk {
     const bool fsrFrameGenInUse = m_parent->GetDXVKDevice()->getCommon()->metaFSRFrameGen().isActive();
     o.ngxDlfgHudless = RtxNgxPassthrough::dlfgHudlessInput() && (dlfgInUse || fsrFrameGenInUse);
     o.ngxDlfgHudlessPreview = RtxNgxPassthrough::dlfgHudlessPreview();
+    o.ngxFrameWarp = m_parent->GetDXVKDevice()->getCommon()->metaFrameWarp().isActive();
     o.ngxNeuralRendering = DlssNeuralRendering::enable() &&
                            m_parent->GetDXVKDevice()->getCommon()->metaDlssNeuralRendering().supportsDlssNeuralRendering();
     o.ngxObjectVelocities = RtxNgxPassthrough::objectVelocities();
@@ -6960,7 +6961,7 @@ namespace dxvk {
     // Late injection runs DLSS-NR and takes the HUD-less copy in its own dispatch.
     const bool needsNeuralRendering =
       m_frameOptions.ngxNeuralRendering && !m_ngxNeuralRenderingAppliedThisFrame && m_ngxColorTargetImage != nullptr;
-    const bool needsHudless = m_frameOptions.ngxDlfgHudless && !m_ngxHudlessCapturedThisFrame;
+    const bool needsHudless = (m_frameOptions.ngxDlfgHudless || m_frameOptions.ngxFrameWarp) && !m_ngxHudlessCapturedThisFrame;
     if ((!needsNeuralRendering && !needsHudless) || m_ngxFrameBackbufferImage == nullptr) {
       return;
     }
@@ -6995,8 +6996,10 @@ namespace dxvk {
       m_ngxHudlessCapturedThisFrame = true;
       noteNgxHudlessCapture(NgxHudlessCaptureSite::AfterSceneComposite);
 
-      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
-        static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer);
+      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage,
+                        cForFrameGeneration = m_frameOptions.ngxDlfgHudless,
+                        cForFrameWarp = m_frameOptions.ngxFrameWarp](DxvkContext* ctx) {
+        static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer, cForFrameGeneration, cForFrameWarp);
       });
     }
   }
@@ -8330,7 +8333,7 @@ namespace dxvk {
     // Pre-post injection copies it on the first draw after the scene blit.
     if (m_ngxColorTargetImage == nullptr) {
       m_ngxHudlessCapturedThisFrame = true;
-      if (m_frameOptions.ngxDlfgHudless) {
+      if (m_frameOptions.ngxDlfgHudless || m_frameOptions.ngxFrameWarp) {
         noteNgxHudlessCapture(NgxHudlessCaptureSite::LateInjection);
       }
     }
@@ -8496,13 +8499,15 @@ namespace dxvk {
     // The presenter already holds this frame's slot.
     // Leaving the slot unfilled repeats the previous frame.
     if (m_rtxInjectTriggered && callInjectRtx &&
-        m_frameOptions.ngxDlfgHudless && !m_ngxHudlessCapturedThisFrame &&
+        (m_frameOptions.ngxDlfgHudless || m_frameOptions.ngxFrameWarp) && !m_ngxHudlessCapturedThisFrame &&
         m_ngxFrameBackbufferImage != nullptr) {
       m_ngxHudlessCapturedThisFrame = true;
       noteNgxHudlessCapture(NgxHudlessCaptureSite::FrameEnd);
 
-      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
-        static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer);
+      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage,
+                        cForFrameGeneration = m_frameOptions.ngxDlfgHudless,
+                        cForFrameWarp = m_frameOptions.ngxFrameWarp](DxvkContext* ctx) {
+        static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer, cForFrameGeneration, cForFrameWarp);
       });
     }
 
@@ -8518,6 +8523,14 @@ namespace dxvk {
     m_parent->EmitCs([currentReflexFrameId, targetImage, callInjectRtx](DxvkContext* ctx) { 
       static_cast<RtxContext*>(ctx)->endFrame(currentReflexFrameId, targetImage, callInjectRtx); 
     });
+
+    // The warp follows the fallback injection in endFrame, and the present's blit follows the warp.
+    // The bridge reports the frame's mouse reads ahead of this present, and later presents replace them.
+    if (callInjectRtx && m_frameOptions.ngxFrameWarp && targetImage != nullptr) {
+      m_parent->EmitCs([targetImage, cMouseReads = RtxFrameWarp::getReportedMouseReads()](DxvkContext* ctx) {
+        static_cast<RtxContext*>(ctx)->applyFrameWarp(targetImage, cMouseReads);
+      });
+    }
 
     // Wait for injectRTX to finish upscaling the backbuffer before the external presenter
     // (or deferred UI replay) touches it on the same thread.

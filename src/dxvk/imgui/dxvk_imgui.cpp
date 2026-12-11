@@ -2276,6 +2276,7 @@ namespace dxvk {
 
       showReflexOptions(ctx, true);
       showAntiLagOptions();
+      common->metaFrameWarp().showImguiSettings();
 
       RemixGui::Separator();
 

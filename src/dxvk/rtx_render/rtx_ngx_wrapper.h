@@ -68,6 +68,7 @@
 // Forward declarations from NGX library.
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
+struct NVSDK_NGX_FeatureCommonInfo;
 
 namespace dxvk {
   class RtCamera;
@@ -77,6 +78,7 @@ namespace dxvk {
   class NGXDLSSContext;
   class NGXDLFGContext;
   class NGXNeuralRenderingContext;
+  class NGXLatewarpContext;
 
   class NGXContext final {
   public:
@@ -138,10 +140,21 @@ namespace dxvk {
       static const std::string kNoReason;
       return isInitializationComplete() ? m_dlssNeuralRenderingNotSupportedReason : kNoReason;
     }
+
+    // NVIDIA Reflex Frame Warp ships as nvngx_latewarp.dll, which the user places next to the runtime.
+    bool supportsLatewarp() const {
+      return isInitializationComplete() && m_initialized && m_supportsLatewarp;
+    }
+
+    const std::string& getLatewarpNotSupportedReason() const {
+      static const std::string kInitializingReason = "NGX is initializing.";
+      return isInitializationComplete() ? m_latewarpNotSupportedReason : kInitializingReason;
+    }
     
     std::unique_ptr<NGXDLSSContext> createDLSSContext();
     std::unique_ptr<NGXDLFGContext> createDLFGContext();
     std::unique_ptr<NGXNeuralRenderingContext> createDlssNeuralRenderingContext();
+    std::unique_ptr<NGXLatewarpContext> createLatewarpContext();
     
   private:
     bool initialize();
@@ -154,13 +167,17 @@ namespace dxvk {
     uint32_t m_dlfgMaxInterpolatedFrames = 0;
     bool m_supportsDlssNeuralRendering = false;
     bool m_dlssNeuralRenderingDirectLoad = false;
+    bool m_supportsLatewarp = false;
 
     bool checkDLSSSupport(NVSDK_NGX_Parameter* params);
     bool checkDlssNeuralRenderingSupport(NVSDK_NGX_Parameter* params);
     void checkDLFGSupport(NVSDK_NGX_Parameter* params);
+    void checkLatewarpSupport(const std::string& featureDirectory, const NVSDK_NGX_FeatureCommonInfo& featureCommonInfo,
+                              const std::wstring& logFolder);
 
     std::string m_dlfgNotSupportedReason;
     std::string m_dlssNeuralRenderingNotSupportedReason;
+    std::string m_latewarpNotSupportedReason;
     // Publish the capability fields together after the worker finishes writing them.
     std::atomic<bool> m_initializationComplete = false;
     std::future<void> m_initializationTask;
@@ -383,6 +400,66 @@ namespace dxvk {
     bool m_directSnippet = false;
     uint64_t m_vramAllocationBytes = 0;
     NVSDK_NGX_Handle* m_neuralRenderingFeature = nullptr;
+  };
+
+  // Drives NVIDIA Reflex Frame Warp, NGX feature 15. See documentation/FrameWarp.md, "How it works".
+  class NGXLatewarpContext final : public NGXFeatureContext {
+  public:
+    struct Inputs {
+      // Sampled inputs. The back buffer and the UI alpha are given together or not at all.
+      Rc<DxvkImageView> hudlessColor;
+      Rc<DxvkImageView> backbuffer;
+      Rc<DxvkImageView> uiColorAlpha;
+      Rc<DxvkImageView> depth;
+      VkExtent2D depthExtent = { 0, 0 };
+      // Red above zero keeps a pixel where it is.
+      Rc<DxvkImageView> noWarpMask;
+      VkExtent2D noWarpMaskExtent = { 0, 0 };
+      // Written as a storage image.
+      Rc<DxvkImageView> output;
+      bool depthInverted = false;
+      // Each points to 16 floats, row-major with row vectors, as clip = position * worldToView * viewToClip.
+      // The target camera is the one the picture is turned to, and the rendered camera is the one it was drawn with.
+      const float* targetWorldToView = nullptr;
+      const float* targetViewToClip = nullptr;
+      const float* renderedWorldToView = nullptr;
+      const float* renderedViewToClip = nullptr;
+      // When set, the GPU reads both cameras from this 128-byte buffer as it runs, in place of the matrices above.
+      Rc<DxvkBuffer> matrixBuffer;
+    };
+
+    // Creates the feature for an output of this size, and returns whether that worked.
+    bool initialize(Rc<DxvkContext> renderContext, uint32_t width, uint32_t height);
+
+    bool isInitialized() const {
+      return m_feature != nullptr;
+    }
+
+    bool evaluate(Rc<DxvkContext> renderContext, const Inputs& inputs);
+
+    void releaseNGXFeature() override;
+
+    // Returns the NVSDK_NGX_Result of the last create or evaluate.
+    uint32_t getLastResult() const {
+      return m_lastResult;
+    }
+
+  public:
+    // note: ctor is public due to make_unique/unique_ptr, but not intended as public --- use NGXContext::createLatewarpContext instead
+    explicit NGXLatewarpContext(DxvkDevice* device);
+    ~NGXLatewarpContext() override;
+
+    NGXLatewarpContext(const NGXLatewarpContext&) = delete;
+    NGXLatewarpContext(NGXLatewarpContext&&) noexcept = delete;
+    NGXLatewarpContext& operator=(const NGXLatewarpContext&) = delete;
+    NGXLatewarpContext& operator=(NGXLatewarpContext&&) noexcept = delete;
+
+  private:
+    NVSDK_NGX_Handle* m_feature = nullptr;
+    uint32_t m_lastResult = 0;
+    uint32_t m_frameId = 0;
+    // NGX copies the cameras from these during the evaluate call.
+    float m_matrices[4][16] = {};
   };
 #endif // NVSDK_NGX_DEFS_H
 }

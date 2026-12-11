@@ -1166,6 +1166,8 @@ namespace dxvk {
       bool ngxPrePostProcess = false;
       bool ngxDlfgHudless = false;
       bool ngxDlfgHudlessPreview = false;
+      // Frame Warp runs at the end of each frame, and takes a HUD-less copy as frame generation does.
+      bool ngxFrameWarp = false;
       bool ngxNeuralRendering = false;
       bool ngxObjectVelocities = false;
       bool ngxFullResolutionReflections = false;

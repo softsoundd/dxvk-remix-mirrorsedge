@@ -65,6 +65,7 @@ namespace {
   using PFN_remixinternal_GetShaderCompilationCount  = uint32_t(*)();
   using PFN_writeMarkdownDocumentation               = bool(*)(const char*);
   using PFN_remixinternal_GetDlssNeuralRenderingStatus = int(*)();
+  using PFN_remixinternal_SetFrameWarpMouseReads     = void(REMIXAPI_CALL*)(int64_t, int64_t);
 
   struct ShimExports {
     PFN_D3DPERF_BeginEvent                       D3DPERF_BeginEvent = nullptr;
@@ -89,6 +90,7 @@ namespace {
     PFN_remixinternal_GetShaderCompilationCount  remixinternal_GetShaderCompilationCount = nullptr;
     PFN_writeMarkdownDocumentation               writeMarkdownDocumentation = nullptr;
     PFN_remixinternal_GetDlssNeuralRenderingStatus remixinternal_GetDlssNeuralRenderingStatus = nullptr;
+    PFN_remixinternal_SetFrameWarpMouseReads     remixinternal_SetFrameWarpMouseReads = nullptr;
   };
 
   std::once_flag g_shimInitFlag;
@@ -166,6 +168,7 @@ namespace {
     LOAD_SHIM_EXPORT(remixinternal_GetShaderCompilationCount);
     LOAD_SHIM_EXPORT(writeMarkdownDocumentation);
     LOAD_SHIM_EXPORT(remixinternal_GetDlssNeuralRenderingStatus);
+    LOAD_SHIM_EXPORT(remixinternal_SetFrameWarpMouseReads);
 #undef LOAD_SHIM_EXPORT
   }
 
@@ -284,6 +287,12 @@ extern "C" {
 
   REMIXAPI int remixinternal_GetDlssNeuralRenderingStatus() {
     return shim().remixinternal_GetDlssNeuralRenderingStatus ? shim().remixinternal_GetDlssNeuralRenderingStatus() : -1;
+  }
+
+  REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReads(int64_t latestTicks, int64_t previousTicks) {
+    if (shim().remixinternal_SetFrameWarpMouseReads) {
+      shim().remixinternal_SetFrameWarpMouseReads(latestTicks, previousTicks);
+    }
   }
 
 }
