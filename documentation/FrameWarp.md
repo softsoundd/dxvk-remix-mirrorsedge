@@ -43,7 +43,7 @@ For the first seconds of turning, the status reads "learning how the mouse turns
 
 Mirror's Edge turns the camera sideways 0.4 times as far once it is pitched more than 63° up or down. Remix measures the mouse separately past that pitch, so the warp carries on across it. The first time you turn while looking that far up or down, the sideways warp pauses for about a quarter of a second while Remix takes the second measure. With the Uniform Sensitivity patch of [Mirror's Edge Tweaks](https://github.com/softsoundd/MirrorsEdgeTweaks), the two measures come out equal.
 
-A turn reveals a strip at the edge of the screen that the frame never drew. NVIDIA's runtime fills it from the frame as it was drawn, which shows as a dithered seam on the side you turn toward. The strip is wider for faster turns and lower frame rates. Input Delay narrows it, for less of a latency gain.
+A turn reveals a strip at the edge of the screen that the frame never drew. NVIDIA's runtime fills it from the frame as it was drawn, which shows as a dithered seam on the side you turn toward. The strip is wider for faster turns and lower frame rates. Input Delay narrows it, for less of a latency gain. To see how much of each frame is filled this way, turn on "Show Unrendered Areas in White" under Frame Warp Diagnostics, which paints the filled pixels white.
 
 The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on.
 
@@ -80,6 +80,7 @@ These are diagnostics, under Frame Warp Diagnostics.
 - `rtx.frameWarp.followMouse`, on by default, turns the frame by the mouse. When off, only the debug turns apply.
 - `rtx.frameWarp.resampleMouse`, on by default, places the mouse between its reports when the warp reads it. When off, the warp takes whole reports, and a steady turn steps unevenly by up to a report's worth.
 - `rtx.frameWarp.debugYawDegrees` and `rtx.frameWarp.debugPitchDegrees`, 0 by default, add a fixed turn to every warp. They check the warp's direction, and that the HUD and the first person meshes stay where they were drawn.
+- `rtx.frameWarp.debugShowUnrendered`, "Show Unrendered Areas in White", off by default, shows each warped frame without the runtime's inpainting. The areas the game never drew are painted white, and so is the runtime's dither beside them. See [The unrendered areas](#the-unrendered-areas).
 - `rtx.frameWarp.zUp`, on by default, makes Z the world's up axis, as in UE3 games. When off, Y is up.
 - `rtx.frameWarp.steepPitchDegrees`, 63 by default, is the pitch, up or down, past which Remix keeps a second measure of how far a mouse count turns the camera sideways. Mirror's Edge needs 63. A game with no such change measures the same on both sides, and 0 keeps a single measure.
 - `rtx.frameWarp.logFrames`, off by default, writes `frame_warp.csv` to the log folder. See [The frame log](#the-frame-log).
@@ -154,6 +155,24 @@ The CS thread records the warp before the GPU has drawn the frame, so the mouse 
 4. When the GPU has not reached the warp 50 ms after the gate thread started waiting for it, the watchdog writes the camera as it stands and opens the gate, so a stalled frame cannot hold the GPU. When Remix shuts down, the thread opens every gate still pending.
 
 In Mirror's Edge at 62 fps, this took 1.5 ms off the mean latency, compared with reading the mouse when the frame is recorded. It left the GPU idle for about 0.1 ms a frame.
+
+### The unrendered areas
+
+A turn brings into view what the game never drew. That is whatever lay outside the drawn frame, and whatever the first person meshes hid while "Keep First Person Meshes Still" holds them in place. The runtime fills each such pixel with the drawn frame's own pixel at that place, a step NVIDIA calls inpainting. It also dithers that fill into the picture beside those areas, which softens the seam. At 3840x2160, a pixel right beside an area is filled about five times in six, and that share falls to none about 50 pixels away.
+
+The runtime moves the drawn frame's pixels whole, without blending them. Along an edge the picture moves away from, it can also leave pixels of the screen's outermost column or row without a source, sometimes hundreds in a row. It fills those and dithers beside them in the same way.
+
+Version 310.7.0.0 of the runtime has no parameter that turns the fill off, and it draws its dither afresh on every run: two runs with the same inputs fill different pixels beside the same areas. With `rtx.frameWarp.debugShowUnrendered` on, Remix therefore has the runtime mark its own fill, and paints that white:
+
+1. After the frame, the runtime warps a second picture, the marker, by the same turn and with the same depth, UI alpha and first person mask. The marker stands in for both the HUD-less color and the back buffer. `frame_warp_marker.comp.slang` draws it once for each back buffer size, with every pixel colored by its own place: the low 12 bits of its x and of its y, spread over three 8-bit channels. A pixel of the warped marker therefore tells which pixel the runtime put there. The second run repeats the frame's `Latewarp.FrameID`.
+2. `frame_warp_unrendered.comp.slang` then runs on the warped frame. It reads the turn the warp ran with, M, from the matrix buffer the gate thread wrote. Without the late camera, `RtxFrameWarp::apply` writes the same matrices into a buffer of its own when it records the warp. M takes a pixel to the place it came from in the drawn frame. The turn keeps the camera's position, so that place is the same at any depth, and the pass needs no depth.
+3. A pixel that came from outside the drawn frame is painted white. So is a pixel that came from a place the first person mask covers.
+4. Elsewhere, a marker pixel that kept its own place is one the runtime filled, and the frame's pixel there is painted white. This is the white dither, which is the runtime's own draw of it for the marker.
+5. The frame's own dither falls on other pixels. Such a pixel equals the drawn frame's pixel at its place, and the pass replaces it with the HUD-less color of the pixel that the marker shows the runtime warps there.
+6. A pixel the turn moved by less than 2 pixels is left as it is, because the runtime could have taken it from its own place without filling it. The runtime's source for a pixel lies within 2 pixels of where M puts it: 1.65 pixels at most on a turn of 40°, and half a pixel on turns under a degree. A marker pixel from further off is ignored.
+7. The UI and the first person meshes are left as they are.
+
+The runtime's second run and the pass take GPU time only while the option is on.
 
 ### PC latency
 

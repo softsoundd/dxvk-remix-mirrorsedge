@@ -33,3 +33,36 @@ struct FrameWarpUiAlphaArgs {
   float threshold;
   uint pad;
 };
+
+#define FRAME_WARP_MARKER_OUTPUT 0
+
+struct FrameWarpMarkerArgs {
+  uvec2 resolution;
+  uvec2 pad;
+};
+
+#define FRAME_WARP_UNRENDERED_MATRICES      0
+#define FRAME_WARP_UNRENDERED_HUDLESS       1
+#define FRAME_WARP_UNRENDERED_WARPED_MARKER 2
+#define FRAME_WARP_UNRENDERED_NO_WARP_MASK  3
+#define FRAME_WARP_UNRENDERED_UI_ALPHA      4
+#define FRAME_WARP_UNRENDERED_OUTPUT        5
+
+// Holds the turn of a warped frame, as the buffer the warp reads it from does.
+// The first takes the clip space of the camera the frame is turned to into that of the camera it was drawn with.
+// The second is its inverse.
+struct FrameWarpMatrices {
+  mat4 targetToRendered;
+  mat4 renderedToTarget;
+};
+
+struct FrameWarpUnrenderedArgs {
+  uvec2 resolution;
+  // Holds the size of the no-warp mask's picture in pixels, which is zero when the warp has no mask.
+  uvec2 maskResolution;
+  // Two colors no further apart than this in any channel count as the same.
+  float sameColor;
+  // The runtime takes a warped pixel from no further than this many pixels from where the turn puts its source, along either axis.
+  uint maxSourceMissPixels;
+  uvec2 pad;
+};

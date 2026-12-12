@@ -169,6 +169,10 @@ namespace dxvk {
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugPitchDegrees, 0.0f,
                     "Turns every warp up by this many degrees, on top of the mouse, as a diagnostic.",
                     args.minValue = -45.0f, args.maxValue = 45.0f);
+    RTX_OPTION("rtx.frameWarp", bool, debugShowUnrendered, false,
+               "Shows each warped frame without the runtime's inpainting, as a diagnostic.\n"
+               "The areas a turn brings into view that the game never drew are painted white: what lay outside the drawn frame, and what the first person meshes hid.\n"
+               "The runtime dithers its fill a little way into the picture beside those areas, and those pixels are white too.");
     RTX_OPTION_FLAG_ENV("rtx.frameWarp", bool, logFrames, false, RtxOptionFlags::NoSave, "RTX_FRAME_WARP_LOG_FRAMES",
                         "Writes every mouse report, and each frame's mouse reads, camera and turn, to frame_warp.csv in the log folder, with times in QueryPerformanceCounter ticks.\n"
                         "This is a development aid for judging how evenly the warp follows the mouse. documentation/FrameWarp.md describes the rows.");
@@ -204,6 +208,12 @@ namespace dxvk {
     // Returns false when NGX refuses it.
     bool ensureFeature(RtxContext* ctx, const VkExtent2D& extent);
     void dispatchUiAlpha(RtxContext* ctx);
+    // Makes the marker pictures for rtx.frameWarp.debugShowUnrendered, once for each back buffer size.
+    void ensureUnrenderedResources(RtxContext* ctx);
+    // Paints white the areas of the warped frame that the game never drew, and the pixels the runtime filled in the warped marker.
+    // matrices holds the frame's turn as the warp's matrix buffer does, and the mask is the warp's own, which may be null.
+    void dispatchUnrendered(RtxContext* ctx, const Rc<DxvkBuffer>& matrices,
+                            const Rc<DxvkImageView>& noWarpMask, const VkExtent2D& noWarpMaskExtent);
     // Feeds the model the turn between the previous frame and this one, against the counts the game read in between.
     void updateMouseModel(const frameWarp::CameraAngles& angles, const MouseReads& mouseReads, bool cameraCut);
     // Returns the frame's read and the measures the model trusts for a frame drawn at the given pitch, in radians.
@@ -235,6 +245,13 @@ namespace dxvk {
     Resources::Resource m_uiColorAlpha;
     // Uses the back buffer's format when that format can be written as a storage image, and RGBA16F otherwise.
     Resources::Resource m_output;
+    // These hold a picture whose every pixel is colored by its own place, and that picture as the runtime warped it by a frame's turn.
+    // A warped pixel that kept its place is one the runtime filled, and any other tells which pixel the runtime warps there.
+    Resources::Resource m_marker;
+    Resources::Resource m_warpedMarker;
+    // Holds the turn of a frame warped without the gate, for the pass that shows the unrendered areas.
+    // A gated frame's turn is in the gate's matrix buffer.
+    Rc<DxvkBuffer> m_recordedMatrices;
     VkFormat m_backbufferFormat = VK_FORMAT_UNDEFINED;
     VkExtent3D m_backbufferExtent = { 0, 0, 0 };
 

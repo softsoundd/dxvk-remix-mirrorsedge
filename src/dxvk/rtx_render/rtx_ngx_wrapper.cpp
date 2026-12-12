@@ -1547,7 +1547,7 @@ namespace dxvk
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.EvalFlags", 0);
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.UsePremultiplyUIAlpha", 0);
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.IsRenderedFrame", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.FrameID", ++m_frameId);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.FrameID", inputs.repeatsFrame ? m_frameId : ++m_frameId);
     NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
     NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
 

@@ -1,0 +1,44 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// Codes a pixel's place in a picture as a color, for Frame Warp's marker picture.
+// Each coordinate keeps its low 12 bits, so every pixel of a picture up to 4096 pixels wide and high has a color of its own.
+// In a larger picture, a color still places its pixel among those less than 2048 pixels from a place already known.
+// Red and green hold the low 8 bits of x and y, and blue holds the 4 bits above them of each, so an 8-bit format holds the code.
+
+static const int kMarkerRange = 4096;
+
+float3 markerColor(uint2 pixelCoordinate) {
+  const uint2 code = pixelCoordinate & uint(kMarkerRange - 1);
+  return float3(float(code.x & 255u), float(code.y & 255u), float((code.x >> 8u) | ((code.y >> 8u) << 4u))) / 255.0f;
+}
+
+// Returns how far the pixel a marker color stands for lies from the given pixel, taking it for the nearest one with that color.
+int2 markerOffset(float3 color, uint2 pixelCoordinate) {
+  const uint3 bytes = uint3(saturate(color) * 255.0f + 0.5f);
+  const int2 code = int2(bytes.x | ((bytes.z & 15u) << 8u), bytes.y | ((bytes.z >> 4u) << 8u));
+  const int2 own = int2(pixelCoordinate & uint(kMarkerRange - 1));
+
+  // The nearer of the two ways round the range is taken.
+  return ((code - own + kMarkerRange / 2) & (kMarkerRange - 1)) - kMarkerRange / 2;
+}

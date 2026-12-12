@@ -426,6 +426,8 @@ namespace dxvk {
       const float* renderedViewToClip = nullptr;
       // When set, the GPU reads both cameras from this 128-byte buffer as it runs, in place of the matrices above.
       Rc<DxvkBuffer> matrixBuffer;
+      // Set to warp other pictures by the frame that was evaluated last, which keeps that frame's ID.
+      bool repeatsFrame = false;
     };
 
     // Creates the feature for an output of this size, and returns whether that worked.
