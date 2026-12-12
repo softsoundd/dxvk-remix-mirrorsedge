@@ -201,6 +201,7 @@ dxvk_src = files([
   'rtx_render/rtx_env.h',
   'rtx_render/rtx_frame_warp.cpp',
   'rtx_render/rtx_frame_warp.h',
+  'rtx_render/rtx_frame_warp_helpers.h',
   'rtx_render/rtx_fsr.cpp',
   'rtx_render/rtx_fsr.h',
   'rtx_render/rtx_fsr_api.cpp',

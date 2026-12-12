@@ -36,6 +36,7 @@
 #include "rtx_camera.h"
 #include "rtx_context.h"
 #include "rtx_dlfg.h"
+#include "rtx_frame_warp_helpers.h"
 #include "rtx_fsr_framegen.h"
 #include "rtx_imgui.h"
 #include "rtx_ngx_passthrough.h"
@@ -179,8 +180,7 @@ namespace dxvk {
 
     PREWARM_SHADER_PIPELINE(FrameWarpUiAlphaShader);
 
-    constexpr double kPi = 3.14159265358979323846;
-    constexpr double kRadiansPerDegree = kPi / 180.0;
+    using frameWarp::kRadiansPerDegree;
 
     // This is half of an 8-bit step, so any change the UI made to the back buffer counts as UI.
     constexpr float kUiThreshold = 0.5f / 255.0f;
@@ -188,34 +188,12 @@ namespace dxvk {
     // A smaller turn leaves the frame as it was drawn, and the warp is skipped.
     constexpr double kMinTurnRadians = 1e-5;
 
-    // The warp's pitch stops short of straight up and down.
-    constexpr double kMaxPitchRadians = 89.0 * kRadiansPerDegree;
-
-    // A larger turn between two frames is a cut, which the mouse model leaves out.
-    constexpr double kMaxFrameTurnRadians = 30.0 * kRadiansPerDegree;
-
     // A larger warp means the model has gone wrong, and the frame is shown as drawn.
     constexpr double kMaxWarpRadians = 20.0 * kRadiansPerDegree;
 
-    // These tune the mouse model. See documentation/FrameWarp.md, "Following the mouse".
-    // A frame tests the measure once the mouse moved this many counts.
-    constexpr double kMinTrustCounts = 2.0;
-    // A frame adds to the measure once the mouse moved this many counts and the camera this far.
-    constexpr double kMinMeasureCounts = 6.0;
-    constexpr double kMinMeasureRadians = 1e-4;
-    // A prediction holds when it misses by no more than this share of the turn, plus the floor.
-    // The floor covers the game's own camera motion, as the head bob of a run.
-    constexpr double kMissShare = 0.25;
-    constexpr double kMissFloorRadians = 0.004;
-    // A prediction that holds adds one to the axis's trust, up to the maximum, and a miss takes away the cut.
-    // The axis is warped while its trust is at least kTrustOn.
-    constexpr int kTrustMax = 24;
-    constexpr int kTrustOn = 8;
-    constexpr int kTrustCut = 6;
-    // The measure needs this many frames in its window, most of them agreeing.
-    constexpr uint32_t kMinWindowFrames = 8;
-    // A read model is compared with the other once it has missed or met this many predictions.
-    constexpr uint32_t kMinErrorFrames = 30;
+    // A frame drawn from an older read is shown as drawn.
+    // A game that stopped reading the mouse is not turning the camera with it, as when its window loses focus.
+    constexpr double kMaxReadAgeMs = 200.0;
 
     // The mouse model is logged about every ten seconds at 62 frames a second.
     constexpr uint32_t kLogIntervalFrames = 620;
@@ -247,10 +225,6 @@ namespace dxvk {
       ctx->blitImage(dst, kIdentityMapping, src, kIdentityMapping, region, VK_FILTER_NEAREST);
     }
 
-    double wrappedAngle(double angle) {
-      return std::remainder(angle, 2.0 * kPi);
-    }
-
     double ticksPerMs() {
       static const double kTicksPerMs = [] {
         LARGE_INTEGER frequency;
@@ -276,82 +250,9 @@ namespace dxvk {
       return average > 0.0f ? average + (age - average) * kAgeSmoothing : age;
     }
 
-    // Rotates v about the unit axis by angle, in radians, counter-clockwise as seen with the axis pointing at the viewer.
-    Vector3d rotated(const Vector3d& v, const Vector3d& axis, double angle) {
-      const double c = std::cos(angle);
-      const double s = std::sin(angle);
-      return v * c + cross(axis, v) * s + axis * (dot(axis, v) * (1.0 - c));
-    }
-
-    // Holds the world's up axis and the horizontal axis a heading of zero points along.
-    // Turning about the up axis takes the first horizontal axis toward the second.
-    struct WorldAxes {
-      Vector3d up;
-      Vector3d first;
-      Vector3d second;
-    };
-
-    WorldAxes worldAxes(bool zUp) {
-      WorldAxes axes;
-      axes.up = zUp ? Vector3d(0.0, 0.0, 1.0) : Vector3d(0.0, 1.0, 0.0);
-      axes.first = zUp ? Vector3d(1.0, 0.0, 0.0) : Vector3d(0.0, 0.0, 1.0);
-      axes.second = cross(axes.up, axes.first);
-      return axes;
-    }
-
-    // The camera looks along +Z in a left-handed view space, and along -Z in a right-handed one.
-    Vector3d cameraForward(const Matrix4d& viewToWorld, bool isLHS) {
-      const Vector3d viewZ = viewToWorld[2].xyz();
-      return normalize(isLHS ? viewZ : -viewZ);
-    }
-
-    // Returns the camera's heading about the world's up axis and its pitch toward it, in radians.
-    void headingAndPitch(const RtCamera& camera, const WorldAxes& axes, double& heading, double& pitch) {
-      const Vector3d forward = cameraForward(camera.getViewToWorld(), camera.isLHS());
-      heading = std::atan2(dot(forward, axes.second), dot(forward, axes.first));
-      pitch = std::asin(std::clamp(dot(forward, axes.up), -1.0, 1.0));
-    }
-
-    // Returns the world to view matrix of the camera turned by heading about the world's up axis,
-    // then by pitch toward that axis, both in radians.
-    // The turn pivots on the camera's position and keeps its roll.
-    Matrix4d turnedWorldToView(const Matrix4d& worldToView, const Matrix4d& viewToWorld, bool isLHS,
-                               const Vector3d& worldUp, double heading, double pitch) {
-      const Vector3d position = viewToWorld[3].xyz();
-      const Vector3d forward = cameraForward(viewToWorld, isLHS);
-
-      const double currentPitch = std::asin(std::clamp(dot(forward, worldUp), -1.0, 1.0));
-      const double pitchLimit = std::max(kMaxPitchRadians, std::abs(currentPitch));
-      const double clampedPitch = std::clamp(currentPitch + pitch, -pitchLimit, pitchLimit) - currentPitch;
-
-      // The rotation's columns are where it takes the world's axes.
-      std::array<Vector3d, 3> columns = { Vector3d(1.0, 0.0, 0.0), Vector3d(0.0, 1.0, 0.0), Vector3d(0.0, 0.0, 1.0) };
-      for (Vector3d& column : columns) {
-        column = rotated(column, worldUp, heading);
-      }
-
-      // Turning about the axis across the forward direction and the world's up raises the pitch.
-      const Vector3d pitchAxis = cross(rotated(forward, worldUp, heading), worldUp);
-      if (dot(pitchAxis, pitchAxis) > 1e-12) {
-        const Vector3d unitPitchAxis = normalize(pitchAxis);
-        for (Vector3d& column : columns) {
-          column = rotated(column, unitPitchAxis, clampedPitch);
-        }
-      }
-
-      // Turning the camera is turning the world the other way about the camera's position.
-      Matrix4d inverseTurn;
-      for (uint32_t i = 0; i < 3; i++) {
-        for (uint32_t j = 0; j < 3; j++) {
-          inverseTurn[j][i] = columns[i][j];
-        }
-      }
-      inverseTurn[3] = Vector4d(position.x - dot(columns[0], position),
-                                position.y - dot(columns[1], position),
-                                position.z - dot(columns[2], position),
-                                1.0);
-
-      return worldToView * inverseTurn;
+    // Returns the pitch past which the yaw has its own measure, in radians.
+    double steepPitchRadians() {
+      return double(RtxFrameWarp::steepPitchDegrees()) * kRadiansPerDegree;
     }
 
     // Stores a matrix as NGX takes it, row-major with row vectors, which is the column-major storage of these column-vector matrices.
@@ -364,6 +265,7 @@ namespace dxvk {
     // Writes how far the mouse turned the camera after the frame's read, in radians.
     // Returns the time the turn is current to, which is now less any input delay, but no earlier than the frame's read.
     // Returns zero when the history holds no turn for the frame.
+    // Returns zero when the frame's read is too old to follow.
     int64_t turnFromMouse(const RtxFrameWarp::TurnModel& model, const RtxFrameWarpMouse* pMouse, double& heading, double& pitch) {
       heading = 0.0;
       pitch = 0.0;
@@ -375,6 +277,10 @@ namespace dxvk {
       }
 
       const int64_t now = qpcNow();
+      if (ticksToMs(now - model.readTicks) > kMaxReadAgeMs) {
+        return 0;
+      }
+
       int64_t aimX = 0;
       int64_t aimY = 0;
       int64_t aimTicks = now;
@@ -558,7 +464,8 @@ namespace dxvk {
       // The camera the frame shows is built here.
       RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::CameraConstructed);
 
-      const Matrix4d targetWorldToView = turnedWorldToView(job.worldToView, job.viewToWorld, job.isLHS, job.worldUp, heading, pitch);
+      const Matrix4d targetWorldToView =
+        frameWarp::turnedWorldToView(job.worldToView, job.viewToWorld, job.isLHS, job.worldUp, heading, pitch);
       const Matrix4d targetToRendered = job.viewToClip * job.worldToView * inverse(targetWorldToView) * inverse(job.viewToClip);
 
       float matrices[32];
@@ -607,7 +514,8 @@ namespace dxvk {
   };
 
   RtxFrameWarp::RtxFrameWarp(DxvkDevice* device)
-    : CommonDeviceObject(device) {
+    : CommonDeviceObject(device)
+    , m_mouseModel(std::make_unique<frameWarp::MouseModel>()) {
     for (std::atomic<uint64_t>& reflexFrameId : m_lateWarpedFrames) {
       reflexFrameId = UINT64_MAX;
     }
@@ -757,71 +665,15 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, 1);
   }
 
-  void RtxFrameWarp::measureAxis(AxisModel& axis, double counts, double angle) const {
-    // The camera also turns with no mouse movement, as the head bob of a run, which tests nothing.
-    if (std::abs(counts) < kMinTrustCounts) {
-      return;
-    }
+  void RtxFrameWarp::updateMouseModel(const frameWarp::CameraAngles& angles, const MouseReads& mouseReads, bool cameraCut) {
+    const MouseReads previousReads = m_previousReads;
+    m_previousReads = mouseReads;
 
-    if (axis.known) {
-      const double predicted = axis.perCount * counts;
-      const double miss = std::abs(angle - predicted);
-      const bool foretold = miss <= kMissShare * std::abs(predicted) + kMissFloorRadians;
-      axis.trust = foretold ? std::min(kTrustMax, axis.trust + 1) : std::max(0, axis.trust - kTrustCut);
-    }
-
-    // A mouse that moves while the camera stays put is not turning it, as in a menu, and tells nothing about the ratio.
-    if (std::abs(counts) < kMinMeasureCounts || std::abs(angle) < kMinMeasureRadians) {
-      return;
-    }
-
-    axis.window[axis.windowNext] = angle / counts;
-    axis.windowNext = (axis.windowNext + 1) % axis.window.size();
-    axis.windowCount = std::min<uint32_t>(axis.windowCount + 1, uint32_t(axis.window.size()));
-
-    if (axis.windowCount < kMinWindowFrames) {
-      return;
-    }
-
-    auto sorted = axis.window;
-    std::sort(sorted.begin(), sorted.begin() + axis.windowCount);
-    const double median = sorted[axis.windowCount / 2];
-
-    uint32_t agreeing = 0;
-    for (uint32_t i = 0; i < axis.windowCount; i++) {
-      agreeing += std::abs(sorted[i] - median) <= 0.15 * std::abs(median) ? 1 : 0;
-    }
-
-    // Most of the window agreeing on a ratio makes it the measure.
-    if (std::abs(median) > 1e-7 && agreeing * 10 >= axis.windowCount * 6) {
-      axis.perCount = median;
-      axis.known = true;
-    }
-  }
-
-  void RtxFrameWarp::updateMouseModel(const RtCamera& camera, const MouseReads& mouseReads, bool cameraCut) {
-    const WorldAxes axes = worldAxes(zUp());
-    FrameRecord current;
-    current.valid = true;
-    current.reads = mouseReads;
-    headingAndPitch(camera, axes, current.heading, current.pitch);
-
-    const FrameRecord previous = m_previousFrame;
-    m_previousFrame = current;
-
-    if (!previous.valid || cameraCut) {
-      return;
-    }
-
-    const double headingTurn = wrappedAngle(current.heading - previous.heading);
-    const double pitchTurn = current.pitch - previous.pitch;
-    if (std::abs(headingTurn) > kMaxFrameTurnRadians || std::abs(pitchTurn) > kMaxFrameTurnRadians) {
-      return;
-    }
-
-    for (uint32_t choice = 0; choice < m_readModels.size(); choice++) {
-      const int64_t from = choice == 0 ? previous.reads.latest : previous.reads.previous;
-      const int64_t to = choice == 0 ? current.reads.latest : current.reads.previous;
+    // Each read model takes the counts between the reads that it says the two frames were drawn from.
+    frameWarp::ReadCounts counts;
+    for (uint32_t read = 0; read < counts.size(); read++) {
+      const int64_t from = read == frameWarp::kLatestRead ? previousReads.latest : previousReads.previous;
+      const int64_t to = read == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
 
       int64_t fromX = 0;
       int64_t fromY = 0;
@@ -831,46 +683,35 @@ namespace dxvk {
         continue;
       }
 
-      const double countsX = double(toX - fromX);
-      const double countsY = double(toY - fromY);
-      ReadModel& model = m_readModels[choice];
-
-      if (model.axes[0].known && std::abs(countsX) >= kMinMeasureCounts) {
-        const double miss = std::abs(headingTurn - model.axes[0].perCount * countsX);
-        model.error = model.errorFrames == 0 ? miss : model.error + (miss - model.error) * 0.05;
-        model.errorFrames++;
-      }
-
-      measureAxis(model.axes[0], countsX, headingTurn);
-      measureAxis(model.axes[1], countsY, pitchTurn);
+      counts[read].valid = true;
+      counts[read].x = double(toX - fromX);
+      counts[read].y = double(toY - fromY);
     }
 
-    // The other read model takes over only when it clearly predicts better.
-    const uint32_t other = 1 - m_readChoice;
-    const ReadModel& chosen = m_readModels[m_readChoice];
-    const ReadModel& alternative = m_readModels[other];
-    if (alternative.errorFrames >= kMinErrorFrames &&
-        (chosen.errorFrames < kMinErrorFrames || alternative.error < 0.7 * chosen.error)) {
-      m_readChoice = other;
-    }
+    m_mouseModel->update(angles, counts, cameraCut, steepPitchRadians());
   }
 
-  RtxFrameWarp::TurnModel RtxFrameWarp::currentTurnModel(const MouseReads& mouseReads) {
-    const ReadModel& model = m_readModels[m_readChoice];
-    m_statReadChoice = m_readChoice;
-    for (uint32_t axis = 0; axis < 2; axis++) {
-      m_statDegreesPerCount[axis] = model.axes[axis].known ? float(model.axes[axis].perCount / kRadiansPerDegree) : 0.0f;
-      m_statTrust[axis] = model.axes[axis].trust;
-    }
+  RtxFrameWarp::TurnModel RtxFrameWarp::currentTurnModel(double pitch, const MouseReads& mouseReads) {
+    const uint32_t readChoice = m_mouseModel->readChoice();
+    const frameWarp::ReadModel& model = m_mouseModel->readModel(readChoice);
+    m_statReadChoice = readChoice;
+    m_statReadVotes = m_mouseModel->readVotes();
+
+    const auto storeAxis = [this](uint32_t stat, const frameWarp::AxisModel& axis) {
+      m_statDegreesPerCount[stat] = axis.known ? float(axis.perCount / kRadiansPerDegree) : 0.0f;
+      m_statTrust[stat] = axis.trust;
+    };
+    storeAxis(kStatLevelYaw, model.yaw[frameWarp::kLevelYaw]);
+    storeAxis(kStatSteepYaw, model.yaw[frameWarp::kSteepYaw]);
+    storeAxis(kStatPitch, model.pitch);
+
+    const frameWarp::TurnPerCount perCount = m_mouseModel->turnPerCount(pitch, steepPitchRadians());
 
     TurnModel turn;
-    turn.readTicks = m_readChoice == 0 ? mouseReads.latest : mouseReads.previous;
+    turn.readTicks = readChoice == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
     turn.delayTicks = int64_t(double(inputDelayMs()) * ticksPerMs());
-
-    const AxisModel& yaw = model.axes[0];
-    const AxisModel& tilt = model.axes[1];
-    turn.headingPerCount = yaw.known && yaw.trust >= kTrustOn ? yaw.perCount : 0.0;
-    turn.pitchPerCount = tilt.known && tilt.trust >= kTrustOn ? tilt.perCount : 0.0;
+    turn.headingPerCount = perCount.heading;
+    turn.pitchPerCount = perCount.pitch;
     return turn;
   }
 
@@ -902,6 +743,7 @@ namespace dxvk {
 
     const double debugHeading = double(debugYawDegrees()) * kRadiansPerDegree;
     const double debugPitch = double(debugPitchDegrees()) * kRadiansPerDegree;
+    const frameWarp::WorldAxes axes = frameWarp::worldAxes(zUp());
 
     TurnModel turn;
     if (followMouse()) {
@@ -910,17 +752,25 @@ namespace dxvk {
         m_pMouse = &mouseHistory();
       }
 
-      updateMouseModel(camera, mouseReads, scene.cameraCut);
-      turn = currentTurnModel(mouseReads);
+      const frameWarp::CameraAngles angles = frameWarp::cameraAngles(camera.getViewToWorld(), camera.isLHS(), axes);
+      updateMouseModel(angles, mouseReads, scene.cameraCut);
+      turn = currentTurnModel(angles.pitch, mouseReads);
 
       if (frameId - m_lastLogFrameId >= kLogIntervalFrames) {
         m_lastLogFrameId = frameId;
+        const int readVotes = m_statReadVotes.load();
         Logger::info(str::format("[Frame Warp] ", m_warpCount.load(), " frames warped. Reads: ", mouseReads.latest != 0 ? "reported" : "missing",
-                                 ", frames drawn from the ", m_readChoice == 0 ? "latest" : "previous", " read. Yaw ",
-                                 m_statDegreesPerCount[0].load(), " degrees a count, trust ", m_statTrust[0].load(),
-                                 ". Pitch ", m_statDegreesPerCount[1].load(), " degrees a count, trust ", m_statTrust[1].load(),
-                                 ". Read model misses ", m_readModels[0].error / kRadiansPerDegree, " and ",
-                                 m_readModels[1].error / kRadiansPerDegree, " degrees. Camera age ", m_statFrameAgeMs.load(),
+                                 ", frames drawn from the ", m_statReadChoice.load() == frameWarp::kLatestRead ? "latest" : "previous",
+                                 " read, with the previous read ", std::abs(readVotes), " votes ", readVotes > 0 ? "ahead" : "behind",
+                                 ". Yaw ", m_statDegreesPerCount[kStatLevelYaw].load(), " degrees a count, trust ", m_statTrust[kStatLevelYaw].load(), ".",
+                                 steepPitchDegrees() > 0.0f
+                                   ? str::format(" Steep yaw ", m_statDegreesPerCount[kStatSteepYaw].load(), " degrees a count, trust ",
+                                                 m_statTrust[kStatSteepYaw].load(), ".")
+                                   : "",
+                                 " Pitch ", m_statDegreesPerCount[kStatPitch].load(), " degrees a count, trust ", m_statTrust[kStatPitch].load(),
+                                 ". Read model misses ", m_mouseModel->readModel(frameWarp::kLatestRead).error / kRadiansPerDegree, " and ",
+                                 m_mouseModel->readModel(frameWarp::kPreviousRead).error / kRadiansPerDegree,
+                                 " degrees. Camera age ", m_statFrameAgeMs.load(),
                                  " ms without Frame Warp",
                                  m_statWarpAgeMeasured.load() ? str::format(" and ", m_statWarpAgeMs.load(), " ms with it.") : ".",
                                  m_gate != nullptr ? str::format(" Gate watchdog fired ", m_gate->watchdogCount(), " times.") : ""));
@@ -934,7 +784,13 @@ namespace dxvk {
     const bool turnsWithMouse = turn.headingPerCount != 0.0 || turn.pitchPerCount != 0.0;
     const bool turnsForDebug = std::abs(debugHeading) >= kMinTurnRadians || std::abs(debugPitch) >= kMinTurnRadians;
     if (!turnsWithMouse && !turnsForDebug) {
-      m_status = followMouse() ? "Active, learning how the mouse turns the camera" : "Active, with no turn to make";
+      if (!followMouse()) {
+        m_status = "Active, with no turn to make";
+      } else if (m_mouseModel->hasMeasure()) {
+        m_status = "Active, waiting for the camera to follow the mouse";
+      } else {
+        m_status = "Active, learning how the mouse turns the camera";
+      }
       return;
     }
 
@@ -980,7 +836,6 @@ namespace dxvk {
       dispatchUiAlpha(ctx);
     }
 
-    const WorldAxes axes = worldAxes(zUp());
     const Matrix4d& renderedWorldToView = camera.getWorldToView();
     const Matrix4d& viewToClip = camera.getViewToProjection();
 
@@ -988,7 +843,7 @@ namespace dxvk {
     float renderedWorldToViewData[16];
     float viewToClipData[16];
     toNgxMatrix(targetWorldToViewData,
-                turnedWorldToView(renderedWorldToView, camera.getViewToWorld(), camera.isLHS(), axes.up, heading, pitch));
+                frameWarp::turnedWorldToView(renderedWorldToView, camera.getViewToWorld(), camera.isLHS(), axes.up, heading, pitch));
     toNgxMatrix(renderedWorldToViewData, renderedWorldToView);
     toNgxMatrix(viewToClipData, viewToClip);
 
@@ -1163,13 +1018,23 @@ namespace dxvk {
       RemixGui::SliderFloat("Debug Yaw (Degrees)", &debugYawDegreesObject(), -45.0f, 45.0f, "%.2f");
       RemixGui::SliderFloat("Debug Pitch (Degrees)", &debugPitchDegreesObject(), -45.0f, 45.0f, "%.2f");
       RemixGui::Checkbox("World Up Is Z", &zUpObject());
+      RemixGui::SliderFloat("Steep Pitch (Degrees)", &steepPitchDegreesObject(), 0.0f, 89.0f, "%.1f");
       ImGui::Text("Frames warped: %llu", static_cast<unsigned long long>(m_warpCount.load()));
       ImGui::Text("Last NGX result: 0x%08X", m_lastResult.load());
       const uint64_t mouseReports = s_mouseHistoryWanted.load() ? mouseHistory().sampleCount() : 0;
       ImGui::Text("Mouse reports received: %llu", static_cast<unsigned long long>(mouseReports));
-      ImGui::Text("Frames drawn from the %s read", m_statReadChoice.load() == 0 ? "latest" : "previous");
-      ImGui::Text("Yaw: %.5f degrees a count, trust %d of %d", m_statDegreesPerCount[0].load(), m_statTrust[0].load(), kTrustMax);
-      ImGui::Text("Pitch: %.5f degrees a count, trust %d of %d", m_statDegreesPerCount[1].load(), m_statTrust[1].load(), kTrustMax);
+      const int readVotes = m_statReadVotes.load();
+      ImGui::Text("Frames drawn from the %s read, with the previous read %d votes %s",
+                  m_statReadChoice.load() == frameWarp::kLatestRead ? "latest" : "previous",
+                  std::abs(readVotes), readVotes > 0 ? "ahead" : "behind");
+      ImGui::Text("Yaw: %.5f degrees a count, trust %d of %d",
+                  m_statDegreesPerCount[kStatLevelYaw].load(), m_statTrust[kStatLevelYaw].load(), frameWarp::kTrustMax);
+      if (steepPitchDegrees() > 0.0f) {
+        ImGui::Text("Yaw past %.1f degrees of pitch: %.5f degrees a count, trust %d of %d", steepPitchDegrees(),
+                    m_statDegreesPerCount[kStatSteepYaw].load(), m_statTrust[kStatSteepYaw].load(), frameWarp::kTrustMax);
+      }
+      ImGui::Text("Pitch: %.5f degrees a count, trust %d of %d",
+                  m_statDegreesPerCount[kStatPitch].load(), m_statTrust[kStatPitch].load(), frameWarp::kTrustMax);
       ImGui::Text("Last turn: %.3f degrees", m_statTurnDegrees.load());
       if (m_gate != nullptr) {
         ImGui::Text("Gate watchdog fired: %llu times", static_cast<unsigned long long>(m_gate->watchdogCount()));

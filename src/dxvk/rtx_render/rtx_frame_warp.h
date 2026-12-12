@@ -41,10 +41,14 @@ namespace dxvk {
 
   class DxvkBarrierSet;
   class NGXLatewarpContext;
-  class RtCamera;
   class RtxContext;
   class RtxFrameWarpGate;
   class RtxFrameWarpMouse;
+
+  namespace frameWarp {
+    class MouseModel;
+    struct CameraAngles;
+  }
 
   /**
    * \brief NVIDIA Reflex Frame Warp
@@ -120,6 +124,10 @@ namespace dxvk {
     RTX_OPTION("rtx.frameWarp", bool, zUp, true,
                "Makes Z the up axis of the game's world, as in UE3 games, so the warp turns the camera about it as the game does.\n"
                "When disabled, Y is up.");
+    RTX_OPTION_ARGS("rtx.frameWarp", float, steepPitchDegrees, 63.0f,
+                    "Keeps a second measure of how far a mouse count turns the camera sideways, for frames pitched more than this many degrees up or down.\n"
+                    "Mirror's Edge turns the camera 0.4 times as far past 63 degrees. A game with no such change measures the same on both sides, and 0 keeps a single measure.",
+                    args.minValue = 0.0f, args.maxValue = 89.0f);
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugYawDegrees, 0.0f,
                     "Turns every warp by this many degrees about the world's up axis, on top of the mouse, as a diagnostic.\n"
                     "It checks the warp's direction, and that the UI and the first person meshes stay where they were drawn.",
@@ -138,38 +146,6 @@ namespace dxvk {
     };
 
   private:
-    // Measures how far one mouse count turns the camera about one axis, from the frames the game drew.
-    // See documentation/FrameWarp.md, "Following the mouse".
-    struct AxisModel {
-      // Holds the radians one count turns the camera, once enough frames agree on it.
-      double perCount = 0.0;
-      bool known = false;
-      // Holds the angle per count of each of the last frames the mouse moved in.
-      std::array<double, 15> window = {};
-      uint32_t windowCount = 0;
-      uint32_t windowNext = 0;
-      // Rises with each frame the measure foretold and falls with each it missed.
-      // The axis is warped while it is high.
-      int trust = 0;
-    };
-
-    // Measures the mouse against one choice of the read each frame was drawn from.
-    // The first takes the latest read before the frame's present, and the second the read before that.
-    struct ReadModel {
-      std::array<AxisModel, 2> axes;
-      // Holds the average miss of the heading predictions, in radians, over frames the mouse turned.
-      double error = 0.0;
-      uint32_t errorFrames = 0;
-    };
-
-    // Holds what the model compares the next frame against.
-    struct FrameRecord {
-      bool valid = false;
-      double heading = 0.0;
-      double pitch = 0.0;
-      MouseReads reads;
-    };
-
     // Holds how old the camera is when the warp reads the mouse, in milliseconds, averaged over about half a second.
     // Without the warp, the frame shows the camera from the game's own read, and with it the camera from the warp's read.
     // See documentation/FrameWarp.md, "What to expect".
@@ -190,19 +166,18 @@ namespace dxvk {
     bool ensureFeature(RtxContext* ctx, const VkExtent2D& extent);
     void dispatchUiAlpha(RtxContext* ctx);
     // Feeds the model the turn between the previous frame and this one, against the counts the game read in between.
-    void updateMouseModel(const RtCamera& camera, const MouseReads& mouseReads, bool cameraCut);
-    // Returns the frame's read and the measures the model trusts.
-    TurnModel currentTurnModel(const MouseReads& mouseReads);
-    void measureAxis(AxisModel& axis, double counts, double angle) const;
+    void updateMouseModel(const frameWarp::CameraAngles& angles, const MouseReads& mouseReads, bool cameraCut);
+    // Returns the frame's read and the measures the model trusts for a frame drawn at the given pitch, in radians.
+    TurnModel currentTurnModel(double pitch, const MouseReads& mouseReads);
     CameraAges getCameraAges() const;
 
     // Points to the process's mouse history once Frame Warp follows the mouse.
     RtxFrameWarpMouse* m_pMouse = nullptr;
     std::unique_ptr<RtxFrameWarpGate> m_gate;
-    std::array<ReadModel, 2> m_readModels;
-    // Indexes the read model that predicts the frames best.
-    uint32_t m_readChoice = 0;
-    FrameRecord m_previousFrame;
+    // Learns how the mouse turns the camera. See documentation/FrameWarp.md, "Following the mouse".
+    std::unique_ptr<frameWarp::MouseModel> m_mouseModel;
+    // Holds the reads of the frame the model saw last, which the next frame's counts are taken from.
+    MouseReads m_previousReads;
     uint32_t m_lastLogFrameId = 0;
     // Holds the read the camera ages were last taken for, without the gate.
     int64_t m_ageReadTicks = 0;
@@ -233,10 +208,20 @@ namespace dxvk {
     std::atomic<uint64_t> m_warpCount = { 0 };
     std::atomic<uint32_t> m_lastResult = { 0 };
 
-    // These describe the read model in use, in degrees a count and trust out of its maximum.
-    std::atomic<float> m_statDegreesPerCount[2] = { 0.0f, 0.0f };
-    std::atomic<int> m_statTrust[2] = { 0, 0 };
+    // These index the measures of the read model in use, one for the yaw on each side of the steep pitch and one for the pitch.
+    static constexpr uint32_t kStatLevelYaw = 0;
+    static constexpr uint32_t kStatSteepYaw = 1;
+    static constexpr uint32_t kStatPitch = 2;
+    static constexpr uint32_t kStatCount = 3;
+
+    // These hold those measures in degrees a count, and each one's trust out of its maximum.
+    std::atomic<float> m_statDegreesPerCount[kStatCount] = { 0.0f, 0.0f, 0.0f };
+    std::atomic<int> m_statTrust[kStatCount] = { 0, 0, 0 };
+
+    // These hold the read the frames are taken to be drawn from, and how many votes the previous read leads the latest by.
+    // The votes are negative while the latest read leads.
     std::atomic<uint32_t> m_statReadChoice = { 0 };
+    std::atomic<int> m_statReadVotes = { 0 };
 
     // These hold the camera ages, as CameraAges describes them, and the turn the warp makes, in degrees.
     std::atomic<float> m_statFrameAgeMs = { 0.0f };
