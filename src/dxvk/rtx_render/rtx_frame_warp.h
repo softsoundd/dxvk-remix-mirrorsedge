@@ -84,9 +84,22 @@ namespace dxvk {
     void captureHudless(RtxContext* ctx, const Rc<DxvkImage>& backbufferImage);
 
     // Warps the finished back buffer in place, as the frame's last work ahead of its present.
-    void apply(RtxContext* ctx, DxvkBarrierSet& barriers, const Rc<DxvkImage>& backbufferImage, const MouseReads& mouseReads);
+    void apply(RtxContext* ctx, DxvkBarrierSet& barriers, const Rc<DxvkImage>& backbufferImage, const MouseReads& mouseReads,
+               uint64_t reflexFrameId);
 
+    // Returns whether the warp turned the frame, whose present is then also marked as the late warp's for PC latency tools.
+    // The submission thread calls this, which can be after the next frame's warp was recorded.
+    bool isLateWarped(uint64_t reflexFrameId) const;
+
+    // Shows the Frame Warp toggle in the user menu.
+    void showImguiUserSettings();
+
+    // Shows the Frame Warp section of the developer menu, which has the user menu's toggle too.
     void showImguiSettings();
+
+    // Shows how much sooner camera turns reach the screen, from the camera's age with and without the warp,
+    // in the Frame Warp settings and the Reflex latency stats.
+    void showLatencySaving() const;
 
     RTX_OPTION("rtx.frameWarp", bool, enable, false,
                "Turns each frame to the newest mouse position right before it is presented, with NVIDIA Reflex Frame Warp.\n"
@@ -157,6 +170,18 @@ namespace dxvk {
       MouseReads reads;
     };
 
+    // Holds how old the camera is when the warp reads the mouse, in milliseconds, averaged over about half a second.
+    // Without the warp, the frame shows the camera from the game's own read, and with it the camera from the warp's read.
+    // See documentation/FrameWarp.md, "What to expect".
+    struct CameraAges {
+      float withoutWarpMs = 0.0f;
+      float withWarpMs = 0.0f;
+      // Set once the warp has turned frames by the mouse.
+      bool measured = false;
+      // Set while the mouse is read as the GPU reaches the warp, which is when the age with the warp is measured.
+      bool measuredWithWarp = false;
+    };
+
     // Matches the warp's images to the back buffer.
     // Returns false when the back buffer cannot be warped.
     bool ensureResources(RtxContext* ctx, const Rc<DxvkImage>& backbufferImage);
@@ -169,6 +194,7 @@ namespace dxvk {
     // Returns the frame's read and the measures the model trusts.
     TurnModel currentTurnModel(const MouseReads& mouseReads);
     void measureAxis(AxisModel& axis, double counts, double angle) const;
+    CameraAges getCameraAges() const;
 
     // Points to the process's mouse history once Frame Warp follows the mouse.
     RtxFrameWarpMouse* m_pMouse = nullptr;
@@ -178,6 +204,8 @@ namespace dxvk {
     uint32_t m_readChoice = 0;
     FrameRecord m_previousFrame;
     uint32_t m_lastLogFrameId = 0;
+    // Holds the read the camera ages were last taken for, without the gate.
+    int64_t m_ageReadTicks = 0;
 
     std::unique_ptr<NGXLatewarpContext> m_feature;
     VkExtent2D m_featureExtent = { 0, 0 };
@@ -197,6 +225,9 @@ namespace dxvk {
     // Holds the frame the HUD-less copy was taken on, which the warp checks against its own.
     uint32_t m_hudlessFrameId = kInvalidFrameIndex;
 
+    // Holds the Reflex frame IDs of the frames warped last, each in the slot its ID picks.
+    std::array<std::atomic<uint64_t>, 8> m_lateWarpedFrames;
+
     // These are written on the CS thread and read by the menus.
     std::atomic<const char*> m_status = { "Waiting for a frame" };
     std::atomic<uint64_t> m_warpCount = { 0 };
@@ -207,8 +238,10 @@ namespace dxvk {
     std::atomic<int> m_statTrust[2] = { 0, 0 };
     std::atomic<uint32_t> m_statReadChoice = { 0 };
 
-    // These hold how old the frame's camera is when the warp reads the mouse, in milliseconds, and the turn it makes, in degrees.
+    // These hold the camera ages, as CameraAges describes them, and the turn the warp makes, in degrees.
     std::atomic<float> m_statFrameAgeMs = { 0.0f };
+    std::atomic<float> m_statWarpAgeMs = { 0.0f };
+    std::atomic<bool> m_statWarpAgeMeasured = { false };
     std::atomic<float> m_statTurnDegrees = { 0.0f };
   };
 

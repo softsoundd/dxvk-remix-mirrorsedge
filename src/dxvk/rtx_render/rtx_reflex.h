@@ -143,6 +143,19 @@ namespace dxvk {
     void beginOutOfBandPresent(std::uint64_t frameId) const;
     void endOutOfBandPresent(std::uint64_t frameId) const;
 
+    // These are NVIDIA's PCL Stats markers for a late warp, which the PCL Stats header in external/reflex predates.
+    // They mark a frame that Frame Warp turned. See documentation/FrameWarp.md, "PC latency".
+    enum class LateWarpMarker : std::uint32_t {
+      PresentStart = 15,
+      PresentEnd = 16,
+      CameraConstructed = 17,
+      SubmitStart = 18,
+      SubmitEnd = 19,
+    };
+
+    // Sends the marker to PCL Stats only, because the driver's Vulkan Reflex markers have no late warp. Any thread may call this.
+    static void setLateWarpMarker(std::uint64_t frameId, LateWarpMarker marker);
+
     void updateMode();
 
     /**

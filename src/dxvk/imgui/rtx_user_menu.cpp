@@ -469,7 +469,7 @@ namespace dxvk {
       }
 
       // The DLSS presets do not set Frame Warp, so it stays editable while one is selected.
-      common->metaFrameWarp().showImguiSettings();
+      common->metaFrameWarp().showImguiUserSettings();
     }
 
     ImGui::Dummy(ImVec2(0.0f, 5.0f));

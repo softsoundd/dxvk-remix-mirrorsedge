@@ -25,13 +25,13 @@ Get-AuthenticodeSignature nvngx_latewarp.dll
 
 ### Turning it on
 
-In the Remix menu, Frame Warp is on the General tab, under Latency Reduction Settings, as "NVIDIA Reflex Frame Warp". The developer menu has the same settings on the Rendering tab, under General. In `rtx.conf`, set:
+In the Remix menu, Frame Warp is on the General tab, under Latency Reduction Settings, as "NVIDIA Reflex Frame Warp". The developer menu has the same checkbox on the Rendering tab, under General, with Frame Warp's status and its other settings below it. In `rtx.conf`, set:
 
 ```
 rtx.frameWarp.enable = True
 ```
 
-The status line under the checkbox says what Frame Warp is doing. When the checkbox is greyed out, the text below it gives the reason, such as the runtime not being found or NGX not supporting the feature.
+In the developer menu, the status line under the checkbox says what Frame Warp is doing, and the line below it says how much sooner camera turns reach the screen, as [What to expect](#what-to-expect) describes. When the checkbox is greyed out, the developer menu gives the reason below it, such as the runtime not being found or NGX not supporting the feature.
 
 Keep Reflex on. Frame Warp only makes up for the delay of camera turns, and Reflex still shortens the delay of everything else. Reflex also keeps each frame younger when it is shown, so the warps are smaller.
 
@@ -56,9 +56,15 @@ These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the g
 
 At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more.
 
+Below the Frame Warp status in the developer menu, and in the Reflex Latency Stats window that it opens with Toggle Reflex Stats Window, Remix says how much sooner camera turns reach the screen, about 6 to 7 ms in Mirror's Edge at 62 fps. That is the difference between the camera's age with and without Frame Warp, which the line's tooltip shows. Both ages are taken where Frame Warp reads the mouse, as the GPU reaches the warp, and averaged over about half a second. Without Frame Warp, the camera is as old as the game's own mouse read, about 6 to 7 ms. With it, the camera is current to within a few hundredths of a millisecond, plus any Input Delay. The time from that point to the screen is the same either way, apart from about half a millisecond of GPU work for the warp itself, so the difference comes close to the drop in latency measured above.
+
+The line stops updating while the game reads no mouse, such as while a Remix menu takes the game's input, or on a loading screen. To watch it while you play, open the Reflex Latency Stats window and press Alt + Backspace, which passes input to the game while the menu is open.
+
+The PC latency in the NVIDIA app's statistics overlay (Alt + R) does not fall with Frame Warp on, and neither do the durations in Remix's Reflex Latency Stats. They time the game's frame, from its simulation to its present, which Frame Warp does not shorten. Remix also sends NVIDIA's markers for Frame Warp, described in [PC latency](#pc-latency), but NVIDIA's tools do not count Remix's frames as warped. In Mirror's Edge at 62 fps, FrameView 2.0 recorded an average PC latency of 30.3 ms with Frame Warp off and 30.8 ms with it on, a difference about the size of the warp's own GPU work.
+
 ### Options
 
-These are in the menu with Frame Warp. [RtxOptions.md](../RtxOptions.md) lists every option with its default.
+These are in the developer menu, under Frame Warp's checkbox. The user menu has only the checkbox. [RtxOptions.md](../RtxOptions.md) lists every option with its default.
 
 - `rtx.frameWarp.enable`, off by default, turns Frame Warp on.
 - `rtx.frameWarp.maskFirstPerson`, "Keep First Person Meshes Still", on by default, keeps the first person arms and legs where they were drawn.
@@ -71,7 +77,7 @@ These are diagnostics, under Frame Warp Diagnostics.
 - `rtx.frameWarp.debugYawDegrees` and `rtx.frameWarp.debugPitchDegrees`, 0 by default, add a fixed turn to every warp. They check the warp's direction, and that the HUD and the first person meshes stay where they were drawn.
 - `rtx.frameWarp.zUp`, on by default, makes Z the world's up axis, as in UE3 games. When off, Y is up.
 
-The diagnostics also show how many mouse reports have arrived, each axis's measured degrees per count and its trust, the last turn, and how old the camera is at the warp with and without Frame Warp.
+The diagnostics also show how many mouse reports have arrived, each axis's measured degrees per count and its trust, and the last turn.
 
 ### Limitations
 
@@ -121,3 +127,15 @@ The CS thread records the warp before the GPU has drawn the frame, so the mouse 
 4. When the GPU has not reached the warp 50 ms after the gate thread started waiting for it, the watchdog writes the camera as it stands and opens the gate, so a stalled frame cannot hold the GPU. When Remix shuts down, the thread opens every gate still pending.
 
 In Mirror's Edge at 62 fps, this took 1.5 ms off the mean latency, compared with reading the mouse when the frame is recorded. It left the GPU idle for about 0.1 ms a frame.
+
+### PC latency
+
+PC latency tools time a frame from its simulation to its display through PCL Stats markers, which Remix sends with each frame's Reflex frame ID. A frame that Frame Warp turned shows a camera built later than its simulation, so Remix also sends NVIDIA's markers for a late warp, with the same frame ID:
+
+1. Camera constructed, when the gate thread reads the mouse and builds the camera the frame shows.
+2. Late warp submit start and end, around opening the gate, which releases the warp to the GPU.
+3. Late warp present start and end, around the frame's present.
+
+Without the late camera, the camera constructed and late warp submit markers come from the CS thread, around recording the warp. The markers go to PCL Stats only, through `RtxReflex::setLateWarpMarker`, because the driver's Vulkan Reflex markers have no late warp. Their values come from NVIDIA's newer PCL Stats header, which the one in `external/reflex` predates.
+
+The PresentMon in FrameView SDK 2.0, which the NVIDIA app's overlay uses, reads only the late warp present markers. It ties them to a DXGI present made on the thread that sent them, and measures that frame from the simulation start of the frame they name, which then replaces the frame's PC latency. Remix presents through Vulkan, so its frames are not counted. Layering on DXGI does not change that. With the Vulkan/OpenGL present method set to Prefer layered on DXGI Swapchain for `NvRemixBridge.exe`, and its flags set to Treat DXVK as Native in NVIDIA Profile Inspector, PresentMon still saw Remix's presents as Other, and latency rose by 1.5 to 3 ms. Naming a newer frame would not help at a 62 fps cap either, because the next frame's simulation starts about 10 ms after Frame Warp reads the mouse.

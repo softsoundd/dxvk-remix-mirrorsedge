@@ -8527,8 +8527,8 @@ namespace dxvk {
     // The warp follows the fallback injection in endFrame, and the present's blit follows the warp.
     // The bridge reports the frame's mouse reads ahead of this present, and later presents replace them.
     if (callInjectRtx && m_frameOptions.ngxFrameWarp && targetImage != nullptr) {
-      m_parent->EmitCs([targetImage, cMouseReads = RtxFrameWarp::getReportedMouseReads()](DxvkContext* ctx) {
-        static_cast<RtxContext*>(ctx)->applyFrameWarp(targetImage, cMouseReads);
+      m_parent->EmitCs([targetImage, cMouseReads = RtxFrameWarp::getReportedMouseReads(), currentReflexFrameId](DxvkContext* ctx) {
+        static_cast<RtxContext*>(ctx)->applyFrameWarp(targetImage, cMouseReads, currentReflexFrameId);
       });
     }
 

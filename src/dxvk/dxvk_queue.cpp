@@ -244,13 +244,19 @@ namespace dxvk {
         else if (entry.present.presenter != nullptr) {
           m_lastPresenter = entry.present.presenter;
 
-          // NV-DXVK start: Reflex present start
+          // NV-DXVK start: Reflex and Frame Warp present start
           const auto insertReflexPresentMarkers = entry.present.insertReflexPresentMarkers;
           const auto cachedReflexFrameId = entry.present.cachedReflexFrameId;
+          // A frame that Frame Warp turned has no separate late warp present, so its own present is marked as the late warp's.
+          const bool lateWarped = m_device->getCommon()->metaFrameWarp().isLateWarped(cachedReflexFrameId);
 
           // Note: Only insert Reflex Present markers around the Presenter's present call if requested.
           if (insertReflexPresentMarkers) {
             reflex.beginPresentation(cachedReflexFrameId);
+          }
+
+          if (lateWarped) {
+            RtxReflex::setLateWarpMarker(cachedReflexFrameId, RtxReflex::LateWarpMarker::PresentStart);
           }
           // NV-DXVK end
 
@@ -275,10 +281,14 @@ namespace dxvk {
           entry.present.presenter->synchronize();
 #endif
 
-          // NV-DXVK start: Reflex present end
+          // NV-DXVK start: Reflex and Frame Warp present end
           // Note: Only insert Reflex Present markers around the Presenter's present call if requested.
           if (insertReflexPresentMarkers) {
             reflex.endPresentation(cachedReflexFrameId);
+          }
+
+          if (lateWarped) {
+            RtxReflex::setLateWarpMarker(cachedReflexFrameId, RtxReflex::LateWarpMarker::PresentEnd);
           }
           // NV-DXVK end
 

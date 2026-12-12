@@ -1955,6 +1955,15 @@ namespace dxvk {
     ImGui::TextDisabled("(?)");
     RemixGui::SetTooltipToLastWidgetOnHover("This measures the time from the start of the simulation to the end of the GPU rendering as a total game to render latency.");
 
+    // Frame Warp turns the finished frame's camera without moving any of the markers these durations come from.
+    RtxFrameWarp& frameWarp = m_device->getCommon()->metaFrameWarp();
+    if (frameWarp.isActive()) {
+      ImGui::TextSeparator("Frame Warp");
+      frameWarp.showLatencySaving();
+      ImGui::TextWrapped("These Reflex durations and NVIDIA's statistics overlay time the game's frame, which Frame Warp does not shorten. "
+                         "Frame Warp turns the finished frame to the newest mouse position instead.");
+    }
+
     RemixGui::Separator();
 
     // Draw Region Duration Plot

@@ -479,12 +479,12 @@ namespace dxvk {
     }
   }
 
-  void RtxContext::applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads) {
+  void RtxContext::applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads, uint64_t reflexFrameId) {
     // The warp can submit the command list partway through, so its GPU zones are opened inside it, on either side.
     ScopedCpuProfileZone();
     spillRenderPass(false);
     m_execBarriers.recordCommands(m_cmd);
-    m_common->metaFrameWarp().apply(this, m_execBarriers, backbufferImage, mouseReads);
+    m_common->metaFrameWarp().apply(this, m_execBarriers, backbufferImage, mouseReads, reflexFrameId);
   }
 
   void RtxContext::applyNgxPassthroughNeuralRendering(const Rc<DxvkImage>& backbufferImage) {

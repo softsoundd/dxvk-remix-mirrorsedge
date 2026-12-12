@@ -107,8 +107,8 @@ namespace dxvk {
     void captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage, bool forFrameGeneration, bool forFrameWarp);
 
     // Warps the finished backbuffer with NVIDIA Frame Warp, as the frame's last work ahead of its present.
-    // Emitted by the D3D9 layer, with the game's mouse reads the bridge reported for this frame.
-    void applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads);
+    // Emitted by the D3D9 layer, with the game's mouse reads the bridge reported for this frame and the frame's Reflex frame ID.
+    void applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads, uint64_t reflexFrameId);
 
     // Runs DLSS-NR on the pre-UI backbuffer of a pre-post frame. Emitted by the D3D9 layer.
     void applyNgxPassthroughNeuralRendering(const Rc<DxvkImage>& backbufferImage);

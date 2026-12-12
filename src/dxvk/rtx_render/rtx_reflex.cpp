@@ -648,6 +648,10 @@ namespace dxvk {
     m_currentReflexMode = newMode;
   }
 
+  void RtxReflex::setLateWarpMarker(std::uint64_t frameId, LateWarpMarker marker) {
+    PCLSTATS_MARKER(static_cast<std::uint32_t>(marker), frameId);
+  }
+
   void RtxReflex::setMarker(std::uint64_t frameId, std::uint32_t marker) const {
     // Set PCL markers
 
