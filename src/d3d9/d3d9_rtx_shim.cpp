@@ -66,6 +66,9 @@ namespace {
   using PFN_writeMarkdownDocumentation               = bool(*)(const char*);
   using PFN_remixinternal_GetDlssNeuralRenderingStatus = int(*)();
   using PFN_remixinternal_SetFrameWarpMouseReads     = void(REMIXAPI_CALL*)(int64_t, int64_t);
+  // The shim only passes these on, so the counts and the track's reader stay opaque to it.
+  using PFN_remixinternal_SetFrameWarpMouseReadCounts = void(REMIXAPI_CALL*)(const void*, const void*);
+  using PFN_remixinternal_SetFrameWarpMouseTrack     = void(REMIXAPI_CALL*)(void*);
 
   struct ShimExports {
     PFN_D3DPERF_BeginEvent                       D3DPERF_BeginEvent = nullptr;
@@ -91,6 +94,8 @@ namespace {
     PFN_writeMarkdownDocumentation               writeMarkdownDocumentation = nullptr;
     PFN_remixinternal_GetDlssNeuralRenderingStatus remixinternal_GetDlssNeuralRenderingStatus = nullptr;
     PFN_remixinternal_SetFrameWarpMouseReads     remixinternal_SetFrameWarpMouseReads = nullptr;
+    PFN_remixinternal_SetFrameWarpMouseReadCounts remixinternal_SetFrameWarpMouseReadCounts = nullptr;
+    PFN_remixinternal_SetFrameWarpMouseTrack     remixinternal_SetFrameWarpMouseTrack = nullptr;
   };
 
   std::once_flag g_shimInitFlag;
@@ -169,6 +174,8 @@ namespace {
     LOAD_SHIM_EXPORT(writeMarkdownDocumentation);
     LOAD_SHIM_EXPORT(remixinternal_GetDlssNeuralRenderingStatus);
     LOAD_SHIM_EXPORT(remixinternal_SetFrameWarpMouseReads);
+    LOAD_SHIM_EXPORT(remixinternal_SetFrameWarpMouseReadCounts);
+    LOAD_SHIM_EXPORT(remixinternal_SetFrameWarpMouseTrack);
 #undef LOAD_SHIM_EXPORT
   }
 
@@ -292,6 +299,18 @@ extern "C" {
   REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReads(int64_t latestTicks, int64_t previousTicks) {
     if (shim().remixinternal_SetFrameWarpMouseReads) {
       shim().remixinternal_SetFrameWarpMouseReads(latestTicks, previousTicks);
+    }
+  }
+
+  REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReadCounts(const void* pLatest, const void* pPrevious) {
+    if (shim().remixinternal_SetFrameWarpMouseReadCounts) {
+      shim().remixinternal_SetFrameWarpMouseReadCounts(pLatest, pPrevious);
+    }
+  }
+
+  REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseTrack(void* pfnRead) {
+    if (shim().remixinternal_SetFrameWarpMouseTrack) {
+      shim().remixinternal_SetFrameWarpMouseTrack(pfnRead);
     }
   }
 

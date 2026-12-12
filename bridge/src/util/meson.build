@@ -51,6 +51,7 @@ util_header = files([
 	'util_detourtools.h',
     'util_devicecommand.h',
 	'util_filesys.h',
+	'util_frame_warp_mouse.h',
 	'util_gdi.h',
 	'util_guid.h',
 	'util_hack_d3d_debug.h',

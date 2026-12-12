@@ -764,6 +764,10 @@ namespace {
     expectDocumented(kMaxPitchRadians == 89.0 * kDegrees, "the pitch's stop");
     expectDocumented(kVoteMinRadians == 0.012 && kReadVotesMax == 16, "the least turn that votes and the lead the previous read needs");
     expectDocumented(kMaxFrameTurnRadians == 30.0 * kDegrees, "the largest turn between two frames");
+    expectDocumented(kSpeedWindowMs == 4.0 && kSpeedWindowCounts == 24.0 && kSpeedWindowMaxMs == 48.0,
+                     "the reports that tell the hand's speed");
+    expectDocumented(kMinRestMs == 4.0 && kRestGaps == 4.0 && kMaxLineOffsetCounts == 1.0 && kStopIntervals == 2.0,
+                     "the gap of a resting hand, the line's hold on the newest report and the intervals a stopping hand takes");
   }
 
   // The rest of the tests run the model against a simulation of Mirror's Edge.
@@ -1389,6 +1393,341 @@ namespace {
     }
   }
 
+  // The tests of the mouse's history time its reports in microseconds.
+  constexpr double kHistoryTicksPerSecond = 1e6;
+
+  void testMouseHistoryCounts() {
+    std::cout << "  testMouseHistoryCounts" << std::endl;
+
+    MouseHistory history(kHistoryTicksPerSecond);
+    int64_t x = 7;
+    int64_t y = 7;
+    expect(history.countsAt(1000, x, y) && x == 0 && y == 0, "a mouse that never reported has counts");
+    expect(history.count() == 0, "a new history holds a report");
+
+    history.add(100, 5, -2);
+    history.add(200, 9, -2);
+    history.add(300, 12, 1);
+    expect(history.count() == 3, "the count of the reports added");
+
+    // A read takes every report that came at or before it.
+    const struct {
+      int64_t ticks;
+      int64_t x;
+      int64_t y;
+    } reads[] = { { 99, 0, 0 }, { 100, 5, -2 }, { 199, 5, -2 }, { 200, 9, -2 }, { 250, 9, -2 }, { 300, 12, 1 }, { 100000, 12, 1 } };
+    for (const auto& read : reads) {
+      expect(history.countsAt(read.ticks, x, y) && x == read.x && y == read.y, "the counts at " + std::to_string(read.ticks) + " ticks");
+    }
+
+    // A report timed before the one ahead of it is taken to have come with it.
+    history.add(250, 13, 1);
+    expect(history.countsAt(299, x, y) && x == 9, "a report timed out of order was placed before the one ahead of it");
+    expect(history.countsAt(300, x, y) && x == 13, "a report timed out of order was not placed with the one ahead of it");
+
+    std::vector<MouseHistory::Report> reports;
+    expect(history.copySince(1, reports) == 4 && reports.size() == 3 && reports[0].x == 9 && reports[2].x == 13, "the reports since the first");
+
+    // The history keeps its newest reports, and no longer answers for a time before them.
+    for (uint64_t i = 0; i < MouseHistory::kCapacity; i++) {
+      history.add(1000 + int64_t(i), 100 + int64_t(i), 0);
+    }
+    const int64_t last = int64_t(MouseHistory::kCapacity) - 1;
+    double placedX = 0.0;
+    double placedY = 0.0;
+    expect(history.count() == MouseHistory::kCapacity + 4, "the count of reports ever added");
+    expect(!history.countsAt(300, x, y) && !history.positionAt(300, placedX, placedY), "a time the history no longer reaches back to");
+    expect(history.countsAt(1000, x, y) && x == 100, "the oldest report the history holds");
+    expect(history.countsAt(1000 + last, x, y) && x == 100 + last, "the newest report after the history filled");
+    reports.clear();
+    expect(history.copySince(0, reports) == history.count() && reports.size() == MouseHistory::kCapacity && reports.front().ticks == 1000,
+           "the reports the history still holds");
+
+    history.clear();
+    expect(history.count() == 0 && history.countsAt(5000, x, y) && x == 0, "a cleared history holds a report");
+  }
+
+  // Stands in for a mouse and the hand that moves it.
+  // At each poll the mouse reports the whole counts the hand has passed, and nothing when there are none. Its Y counts mirror its X counts.
+  struct TestMouse {
+    explicit TestMouse(double pollsPerSecond)
+      : pollTicks(kHistoryTicksPerSecond / pollsPerSecond) { }
+
+    MouseHistory history { kHistoryTicksPerSecond };
+    double pollTicks;
+    // These hold the time of the last poll, in ticks, the hand's position then, in counts, and the counts reported so far.
+    double time = 0.0;
+    double hand = 0.0;
+    int64_t reported = 0;
+
+    // Moves the hand at a speed, in counts a second, for a number of polls.
+    void move(double countsPerSecond, uint32_t polls) {
+      for (uint32_t poll = 0; poll < polls; poll++) {
+        time += pollTicks;
+        hand += countsPerSecond * pollTicks / kHistoryTicksPerSecond;
+        const int64_t whole = int64_t(std::floor(hand + 1e-9));
+        if (whole != reported) {
+          reported = whole;
+          history.add(std::llround(time), reported, -reported);
+        }
+      }
+    }
+
+    void rest(uint32_t polls) {
+      time += pollTicks * double(polls);
+    }
+
+    // Returns where the history places the mouse a number of ticks after the last poll.
+    double placedAfter(double ticks) const {
+      double x = 0.0;
+      double y = 0.0;
+      expect(history.positionAt(std::llround(time + ticks), x, y), "the history does not reach the time asked for");
+      expectNear(y, -x, 1e-9, "the Y counts placed against the X counts");
+      return x;
+    }
+  };
+
+  // Between two reports the hand is still moving, so the mouse is placed past its newest report by the hand's speed.
+  void testMousePosition() {
+    std::cout << "  testMousePosition" << std::endl;
+
+    // Two counts a millisecond, from a mouse that reports every millisecond.
+    TestMouse steady(1000.0);
+    steady.move(2000.0, 40);
+    expect(steady.reported == 80, "the test mouse did not report the hand's counts");
+    expectNear(steady.placedAfter(0.0), 80.0, 1e-6, "the mouse at its newest report");
+    expectNear(steady.placedAfter(250.0), 80.5, 1e-6, "the mouse a quarter of the way to its next report");
+    expectNear(steady.placedAfter(1000.0), 82.0, 1e-6, "the mouse when its next report is due");
+
+    // A report that is due and does not come means the hand is stopping, and the mouse settles on its newest report.
+    expectNear(steady.placedAfter(2000.0), 81.0, 1e-6, "the mouse one interval after a report was due");
+    expectNear(steady.placedAfter(3000.0), 80.0, 1e-6, "the mouse two intervals after a report was due");
+    expectNear(steady.placedAfter(500000.0), 80.0, 1e-6, "the mouse long after its newest report");
+
+    // Reports after the time asked for are not looked at, so a hand that sped up later does not move where the mouse was.
+    double x = 0.0;
+    double y = 0.0;
+    TestMouse changing(1000.0);
+    changing.move(2000.0, 20);
+    changing.move(6000.0, 20);
+    expect(changing.history.positionAt(20500, x, y), "the history does not reach back 20 ms");
+    expectNear(x, 41.0, 1e-6, "the mouse half way between two older reports");
+    expect(changing.history.positionAt(500, x, y) && x == 0.0, "the mouse before its first report");
+
+    // A report alone after a rest says nothing of the hand's speed.
+    TestMouse alone(1000.0);
+    alone.move(2000.0, 1);
+    expectNear(alone.placedAfter(400.0), 2.0, 0.0, "the mouse after its first report");
+    alone.rest(100);
+    alone.move(2000.0, 1);
+    expectNear(alone.placedAfter(400.0), 4.0, 0.0, "the mouse after a report that follows a rest");
+
+    // A slow hand sends a count now and then, and the mouse is placed between them all the same.
+    TestMouse slow(1000.0);
+    slow.move(50.0, 195);
+    expect(slow.reported == 9, "the slow test mouse did not report the hand's counts");
+    slow.move(50.0, 5);
+    expectNear(slow.placedAfter(10000.0), 10.5, 1e-6, "the mouse half way to a slow hand's next count");
+    expectNear(slow.placedAfter(20000.0), 11.0, 1e-6, "the mouse when a slow hand's next count is due");
+
+    // The reports that tell the hand's speed do not reach back across a rest.
+    TestMouse paused(1000.0);
+    paused.move(2000.0, 30);
+    paused.rest(20);
+    paused.move(3000.0, 3);
+    expectNear(paused.placedAfter(500.0), double(paused.reported) + 1.5, 1e-6, "the mouse after a rest and three reports");
+
+    // A hand between whole counts a report is evened out, where the whole reports step unevenly.
+    TestMouse uneven(1000.0);
+    uneven.move(1900.0, 60);
+    double worstPlaced = 0.0;
+    double worstWhole = 0.0;
+    for (uint32_t poll = 0; poll < 100; poll++) {
+      uneven.move(1900.0, 1);
+      for (const double ticks : { 0.0, 250.0, 500.0, 750.0, 990.0 }) {
+        // The mouse reports the counts the hand has passed, so its reports sit half a count behind the hand on average.
+        const double handNow = uneven.hand + 1900.0 * ticks / kHistoryTicksPerSecond - 0.5;
+        worstPlaced = std::max(worstPlaced, std::abs(uneven.placedAfter(ticks) - handNow));
+        worstWhole = std::max(worstWhole, std::abs(double(uneven.reported) - handNow));
+      }
+    }
+    expectAtMost(worstPlaced, 0.75, "counts between the hand and where the mouse is placed");
+    expectAtLeast(worstWhole, 1.5, "counts between the hand and the mouse's whole reports");
+
+    // A mouse can hand its reports over in pairs, where every other report waits most of an interval and comes right before the next.
+    // The short gap inside a pair is not a rest of the hand, and the next report is not due until the long gap between pairs is over.
+    // The faster hand's pair holds enough counts to tell a speed, and the reports still reach back 4 ms for it.
+    for (const int64_t reportCounts : { 6, 30 }) {
+      MouseHistory pairs(kHistoryTicksPerSecond);
+      for (int64_t poll = 1; poll <= 12; poll++) {
+        pairs.add(poll * 1000 + (poll % 2 == 1 ? 800 : 0), poll * reportCounts, 0);
+      }
+      for (const int64_t sinceNewest : { 900, 1700 }) {
+        // The reports sit half a count behind the hand on average.
+        const double hand = double(reportCounts) * double(12000 + sinceNewest) / 1000.0;
+        expect(pairs.positionAt(12000 + sinceNewest, x, y), "the history does not reach the pairs of reports");
+        expectNear(x, hand - 0.5, 0.35 * double(reportCounts),
+                   "the mouse " + std::to_string(sinceNewest) + " ticks after a pair of reports of " + std::to_string(reportCounts) + " counts");
+      }
+
+      // The next pair is due 1.8 ms after this one. From then the mouse goes back to its newest report over two of the reports' mean
+      // intervals, which is 1 ms here.
+      const double newest = double(12 * reportCounts);
+      double dueX = 0.0;
+      expect(pairs.positionAt(12000 + 1800, dueX, y) && pairs.positionAt(12000 + 2800, x, y), "the history does not reach past the pairs");
+      expectNear(x - newest, 0.5 * (dueX - newest), 1e-6, "the mouse one interval after a pair of reports was due");
+    }
+
+    // A hand that jumps ahead in one report cannot pull the mouse far from that report, which the line only evens out.
+    TestMouse jerked(1000.0);
+    jerked.move(1000.0, 20);
+    jerked.move(56000.0, 1);
+    expect(jerked.reported == 76, "the jerked test mouse did not report the hand's counts");
+    expectAtMost(std::abs(jerked.placedAfter(0.0) - 76.0), kMaxLineOffsetCounts + 1e-9, "counts between the mouse and its newest report");
+  }
+
+  // Holds how unevenly a steady turn steps from frame to frame, as a share of the mean step in percent.
+  struct Evenness {
+    double wholeReports = 0.0;
+    double placed = 0.0;
+  };
+
+  // Turns a hand steadily for ten seconds and turns each frame as the warp would, by the mouse's whole reports and placed between them.
+  // The frames come 62 times a second, and the GPU reaches the warp about 6 ms after the game's read, a little sooner or later each frame.
+  // With batchMs at zero the history holds every report, as it does from the bridge's track, which also gives the counts at the game's read.
+  // Otherwise the history is handed the reports in batches that far apart, as the overlay window is, and the counts at the read are its own.
+  Evenness turnEvenness(double pollsPerSecond, double countsPerSecond, double batchMs, uint64_t seed) {
+    Random random(seed);
+    TestMouse mouse(pollsPerSecond);
+    const uint32_t polls = uint32_t(10.0 * pollsPerSecond);
+    // Each report reaches the game's process a little after its poll.
+    std::vector<MouseHistory::Report> reports;
+    for (uint32_t poll = 0; poll < polls; poll++) {
+      const int64_t before = mouse.reported;
+      mouse.move(countsPerSecond, 1);
+      if (mouse.reported != before) {
+        reports.push_back({ std::llround(mouse.time + random.uniform(20.0, 80.0)), mouse.reported, 0 });
+      }
+    }
+
+    MouseHistory history(kHistoryTicksPerSecond);
+    const bool batched = batchMs > 0.0;
+    const double batchTicks = batchMs * kHistoryTicksPerSecond / 1000.0;
+    double nextBatch = batchTicks;
+    size_t nextReport = 0;
+    size_t nextGameReport = 0;
+    int64_t gameCounts = 0;
+
+    const double frameTicks = kHistoryTicksPerSecond / kFramesPerSecond;
+    const double step = countsPerSecond / kFramesPerSecond;
+    double previousWhole = 0.0;
+    double previousPlaced = 0.0;
+    double sumWhole = 0.0;
+    double sumPlaced = 0.0;
+    uint32_t frames = 0;
+    for (double read = 0.5 * kHistoryTicksPerSecond; read < 9.5 * kHistoryTicksPerSecond; read += frameTicks) {
+      const double warp = read + 5800.0 + 300.0 * random.normal();
+      const double hand = countsPerSecond * warp / kHistoryTicksPerSecond;
+
+      // The game draws the frame with every report that came by its read.
+      while (nextGameReport < reports.size() && double(reports[nextGameReport].ticks) <= read) {
+        gameCounts = reports[nextGameReport].x;
+        nextGameReport++;
+      }
+
+      // The history has what came by the time of the warp, as the runtime's has.
+      // A batch holds the counts of every report since the batch before, and comes when it is handed over.
+      while (!batched && nextReport < reports.size() && double(reports[nextReport].ticks) <= warp) {
+        history.add(reports[nextReport].ticks, reports[nextReport].x, reports[nextReport].y);
+        nextReport++;
+      }
+      for (; batched && nextBatch <= warp; nextBatch += batchTicks) {
+        const size_t firstInBatch = nextReport;
+        while (nextReport < reports.size() && double(reports[nextReport].ticks) <= nextBatch) {
+          nextReport++;
+        }
+        if (nextReport != firstInBatch) {
+          history.add(std::llround(nextBatch), reports[nextReport - 1].x, reports[nextReport - 1].y);
+        }
+      }
+
+      int64_t wholeX = 0;
+      int64_t wholeY = 0;
+      double placedX = 0.0;
+      double placedY = 0.0;
+      history.countsAt(std::llround(warp), wholeX, wholeY);
+      history.positionAt(std::llround(warp), placedX, placedY);
+
+      // The turn starts from the counts at the frame's read, which a history fed in batches can only place.
+      double wholeReadX = double(gameCounts);
+      double placedReadX = double(gameCounts);
+      if (batched) {
+        int64_t readX = 0;
+        int64_t readY = 0;
+        double readPlacedY = 0.0;
+        history.countsAt(std::llround(read), readX, readY);
+        history.positionAt(std::llround(read), placedReadX, readPlacedY);
+        wholeReadX = double(readX);
+      }
+
+      // The frame shows the game's counts and the turn. What is left of that against the hand is the unevenness,
+      // once the frame before is taken away.
+      const double wholeError = double(gameCounts) + double(wholeX) - wholeReadX - hand;
+      const double placedError = double(gameCounts) + placedX - placedReadX - hand;
+      if (frames > 0) {
+        sumWhole += (wholeError - previousWhole) * (wholeError - previousWhole);
+        sumPlaced += (placedError - previousPlaced) * (placedError - previousPlaced);
+      }
+      previousWhole = wholeError;
+      previousPlaced = placedError;
+      frames++;
+    }
+
+    Evenness evenness;
+    evenness.wholeReports = 100.0 * std::sqrt(sumWhole / double(frames - 1)) / step;
+    evenness.placed = 100.0 * std::sqrt(sumPlaced / double(frames - 1)) / step;
+    return evenness;
+  }
+
+  // The warp reads the mouse at a moment that falls anywhere between two reports.
+  // Whole reports then make a steady turn step unevenly, by up to a report's worth, and placing the mouse between them evens it out.
+  void testTurnEvenness() {
+    std::cout << "  testTurnEvenness" << std::endl;
+
+    // The last three are handed to the history in batches 8 ms apart, as Windows 11 hands the mouse to a window in the background.
+    // The read is then placed as well, and the turn steps about as evenly as the game's own frames do.
+    const struct {
+      double pollsPerSecond;
+      double countsPerSecond;
+      double batchMs;
+      double mostPlaced;
+      double leastWhole;
+    } turns[] = {
+      { 1000.0, 400.0, 0.0, 0.6, 6.0 }, { 1000.0, 1900.0, 0.0, 0.8, 2.5 }, { 1000.0, 6000.0, 0.0, 0.4, 2.0 },
+      { 500.0, 400.0, 0.0, 2.0, 7.0 }, { 500.0, 1900.0, 0.0, 1.0, 3.8 }, { 125.0, 1900.0, 0.0, 3.2, 9.0 }, { 8000.0, 1900.0, 0.0, 0.4, 1.0 },
+      { 1000.0, 400.0, 8.0, 10.0, 13.0 }, { 1000.0, 1900.0, 8.0, 5.0, 10.0 }, { 8000.0, 6000.0, 8.0, 1.0, 10.0 },
+    };
+    for (const auto& turn : turns) {
+      double wholeReports = 0.0;
+      double placed = 0.0;
+      for (uint64_t player = 1; player <= 3; player++) {
+        const Evenness evenness = turnEvenness(turn.pollsPerSecond, turn.countsPerSecond, turn.batchMs, player);
+        wholeReports += evenness.wholeReports / 3.0;
+        placed += evenness.placed / 3.0;
+      }
+
+      std::ostringstream name;
+      name << turn.countsPerSecond << " counts a second from a " << turn.pollsPerSecond << " Hz mouse";
+      if (turn.batchMs > 0.0) {
+        name << " in " << turn.batchMs << " ms batches";
+      }
+      std::cout << "    " << name.str() << ": steps uneven by " << std::fixed << std::setprecision(2) << wholeReports
+                << "% with whole reports, " << placed << "% placed between them" << std::endl;
+      expectAtMost(placed, turn.mostPlaced, "unevenness of " + name.str() + ", placed between its reports");
+      expectAtLeast(wholeReports, turn.leastWhole, "unevenness of " + name.str() + ", by its whole reports");
+    }
+  }
+
 }
 
 int main() {
@@ -1406,6 +1745,9 @@ int main() {
     testFramesLeftOut();
     testReadVotes();
     testFramesWithoutVote();
+    testMouseHistoryCounts();
+    testMousePosition();
+    testTurnEvenness();
     testDocumentedNumbers();
     testLevelPlay();
     testCrossingTheSteepPitch();

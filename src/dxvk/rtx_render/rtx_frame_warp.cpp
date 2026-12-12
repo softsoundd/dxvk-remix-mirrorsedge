@@ -26,6 +26,8 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iomanip>
 #include <vector>
 
 #include <nvsdk_ngx.h>
@@ -48,70 +50,119 @@
 #include "rtx/pass/frame_warp/frame_warp.h"
 #include "../util/thread.h"
 #include "../util/util_env.h"
+#include "../util/util_filesys.h"
 
 #include <rtx_shaders/frame_warp_ui_alpha.h>
 
 namespace {
   // The bridge server reports these on its command thread, which is the thread the D3D9 layer reads them on.
-  std::atomic<int64_t> s_reportedLatestRead = { 0 };
-  std::atomic<int64_t> s_reportedPreviousRead = { 0 };
+  dxvk::mutex s_reportedReadsMutex;
+  dxvk::RtxFrameWarp::MouseReads s_reportedReads;
+
+  // Holds the bridge server's way to the mouse track, once it has one.
+  std::atomic<PFN_remixinternal_ReadFrameWarpMouseTrack> s_readMouseTrack = { nullptr };
 }
 
 void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReads(int64_t latestTicks, int64_t previousTicks) {
-  s_reportedLatestRead.store(latestTicks, std::memory_order_relaxed);
-  s_reportedPreviousRead.store(previousTicks, std::memory_order_relaxed);
+  std::lock_guard<dxvk::mutex> lock(s_reportedReadsMutex);
+  s_reportedReads.latest = { latestTicks, 0, 0, false };
+  s_reportedReads.previous = { previousTicks, 0, 0, false };
+}
+
+void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReadCounts(const RemixFrameWarpMouseCounts* pLatest,
+                                                             const RemixFrameWarpMouseCounts* pPrevious) {
+  if (pLatest == nullptr || pPrevious == nullptr) {
+    return;
+  }
+
+  std::lock_guard<dxvk::mutex> lock(s_reportedReadsMutex);
+  s_reportedReads.latest = { pLatest->ticks, pLatest->x, pLatest->y, true };
+  s_reportedReads.previous = { pPrevious->ticks, pPrevious->x, pPrevious->y, true };
+}
+
+void REMIXAPI_CALL remixinternal_SetFrameWarpMouseTrack(PFN_remixinternal_ReadFrameWarpMouseTrack pfnRead) {
+  s_readMouseTrack.store(pfnRead);
 }
 
 namespace dxvk {
 
-  // Keeps the mouse's cumulative counts as its raw input reports arrive.
-  // The game reads the same mouse, so the counts at the time of one of its reads are the counts it had taken by then.
+  // Keeps the mouse's cumulative counts as its reports arrive, for where the mouse was at any moment since.
+  // The bridge's track of the mouse feeds it, which holds every report the game's own process took.
+  // While that track holds none, the overlay window's raw input feeds it. See documentation/FrameWarp.md, "Following the mouse".
   class RtxFrameWarpMouse {
   public:
-    // Returns the cumulative counts of the newest sample at or before the time.
+    using Report = frameWarp::MouseHistory::Report;
+
+    RtxFrameWarpMouse()
+      : m_history(ticksPerSecond()) { }
+
+    // Writes where the mouse was at the time, in cumulative counts.
+    // The mouse is placed between its reports by the hand's speed, or at the newest report by the time when betweenReports is clear.
     // Returns false when the history no longer reaches back that far.
-    bool countsAt(int64_t ticks, int64_t& x, int64_t& y) const {
+    bool positionAt(int64_t ticks, bool betweenReports, double& x, double& y) const {
       std::lock_guard<dxvk::mutex> lock(m_mutex);
-
-      x = 0;
-      y = 0;
-
-      const uint64_t oldest = m_sampleCount > kCapacity ? m_sampleCount - kCapacity : 0;
-      if (m_sampleCount == 0 || ticks < sample(oldest).ticks) {
-        // Before the first sample ever, the mouse had not moved.
-        return oldest == 0;
+      if (betweenReports) {
+        return m_history.positionAt(ticks, x, y);
       }
 
-      // Finds the last sample at or before the time.
-      uint64_t low = oldest;
-      uint64_t high = m_sampleCount - 1;
-      while (low < high) {
-        const uint64_t middle = low + (high - low + 1) / 2;
-        if (sample(middle).ticks <= ticks) {
-          low = middle;
-        } else {
-          high = middle - 1;
+      int64_t wholeX = 0;
+      int64_t wholeY = 0;
+      const bool reached = m_history.countsAt(ticks, wholeX, wholeY);
+      x = double(wholeX);
+      y = double(wholeY);
+      return reached;
+    }
+
+    uint64_t reportCount() const {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+      return m_history.count();
+    }
+
+    // Returns whether the bridge's track feeds the history, whose counts the game's reads are then given in.
+    bool followsTrack() const {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+      return m_followsTrack;
+    }
+
+    // Appends the reports from the given count of them onward, as far back as the history reaches.
+    // Returns the count to continue from.
+    uint64_t copySince(uint64_t first, std::vector<Report>& reports) const {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+      return m_history.copySince(first, reports);
+    }
+
+    // Chooses what feeds the history. The game's reads come counted in the bridge's track once that track holds the mouse's reports,
+    // and the overlay window feeds the history until then. The two count from different starts, so a change empties the history.
+    void setFeed(bool fromTrack) {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+      const bool followsTrack = fromTrack && s_readMouseTrack.load() != nullptr;
+      if (followsTrack != m_followsTrack) {
+        m_history.clear();
+        m_followsTrack = followsTrack;
+        m_trackNext = 0;
+      }
+    }
+
+    // Takes in the reports the bridge's track has gained. The warp calls this right before it reads the mouse.
+    void sync() {
+      std::lock_guard<dxvk::mutex> lock(m_mutex);
+      const PFN_remixinternal_ReadFrameWarpMouseTrack readTrack = s_readMouseTrack.load();
+      if (!m_followsTrack || readTrack == nullptr) {
+        return;
+      }
+
+      std::array<RemixFrameWarpMouseCounts, 256> reports;
+      uint32_t count = 0;
+      do {
+        count = readTrack(&m_trackNext, reports.data(), uint32_t(reports.size()));
+        for (uint32_t i = 0; i < count; i++) {
+          m_history.add(reports[i].ticks, reports[i].x, reports[i].y);
         }
-      }
-
-      x = sample(low).x;
-      y = sample(low).y;
-      return true;
+      } while (count == reports.size());
     }
 
-    void newest(int64_t& x, int64_t& y, int64_t& ticks) const {
-      std::lock_guard<dxvk::mutex> lock(m_mutex);
-      x = m_x;
-      y = m_y;
-      ticks = m_sampleCount > 0 ? sample(m_sampleCount - 1).ticks : 0;
-    }
-
-    uint64_t sampleCount() const {
-      std::lock_guard<dxvk::mutex> lock(m_mutex);
-      return m_sampleCount;
-    }
-
-    // Adds a relative mouse movement. Other reports are ignored.
+    // Adds a relative mouse movement from the overlay window's raw input. Other reports are ignored.
+    // These are left out while the bridge's track feeds the history.
     void record(HRAWINPUT input) {
       RAWINPUT raw;
       UINT size = sizeof(raw);
@@ -126,31 +177,30 @@ namespace dxvk {
       QueryPerformanceCounter(&now);
 
       std::lock_guard<dxvk::mutex> lock(m_mutex);
+      if (m_followsTrack) {
+        return;
+      }
       m_x += raw.data.mouse.lLastX;
       m_y += raw.data.mouse.lLastY;
-      m_samples[m_sampleCount % kCapacity] = { now.QuadPart, m_x, m_y };
-      m_sampleCount++;
+      m_history.add(now.QuadPart, m_x, m_y);
     }
 
   private:
-    struct Sample {
-      int64_t ticks;
-      int64_t x;
-      int64_t y;
-    };
-
-    // Holds about two seconds of an 8 kHz mouse.
-    static constexpr uint64_t kCapacity = 16384;
-
-    const Sample& sample(uint64_t index) const {
-      return m_samples[index % kCapacity];
+    static double ticksPerSecond() {
+      LARGE_INTEGER frequency;
+      QueryPerformanceFrequency(&frequency);
+      return double(frequency.QuadPart);
     }
 
     mutable dxvk::mutex m_mutex;
-    std::vector<Sample> m_samples = std::vector<Sample>(kCapacity);
-    uint64_t m_sampleCount = 0;
+    frameWarp::MouseHistory m_history;
+    // These hold the counts of the overlay window's reports, which arrive as movements.
     int64_t m_x = 0;
     int64_t m_y = 0;
+    // Set while the bridge's track feeds the history.
+    bool m_followsTrack = false;
+    // Holds the number of the track's next report to take in.
+    uint64_t m_trackNext = 0;
   };
 
   namespace {
@@ -262,49 +312,171 @@ namespace dxvk {
       std::memcpy(pOut, &single, sizeof(single));
     }
 
-    // Writes how far the mouse turned the camera after the frame's read, in radians.
-    // Returns the time the turn is current to, which is now less any input delay, but no earlier than the frame's read.
-    // Returns zero when the history holds no turn for the frame.
-    // Returns zero when the frame's read is too old to follow.
-    int64_t turnFromMouse(const RtxFrameWarp::TurnModel& model, const RtxFrameWarpMouse* pMouse, double& heading, double& pitch) {
-      heading = 0.0;
-      pitch = 0.0;
+    // Writes the mouse's cumulative counts the game had taken by one of its reads.
+    // A bridge that keeps a track of the mouse gives them with the read.
+    // Otherwise they are where the history has the mouse at the read's time, placed between its reports like the warp's own read.
+    // The overlay window feeds the history then, and Windows hands it the mouse in batches that the game's process took one by one.
+    // Returns false when there is no read, or when the history does not hold the read's counts.
+    bool countsAtRead(const RtxFrameWarp::MouseRead& read, const RtxFrameWarpMouse& mouse, bool betweenReports, double& x, double& y) {
+      if (read.ticks == 0 || read.counted != mouse.followsTrack()) {
+        return false;
+      }
 
-      int64_t readX = 0;
-      int64_t readY = 0;
-      if (pMouse == nullptr || model.readTicks == 0 || !pMouse->countsAt(model.readTicks, readX, readY)) {
-        return 0;
+      if (!read.counted) {
+        return mouse.positionAt(read.ticks, betweenReports, x, y);
+      }
+
+      x = double(read.x);
+      y = double(read.y);
+      return true;
+    }
+
+    // Holds how far the mouse turned the camera after a frame's read, in radians, and the counts the turn was taken from.
+    struct MouseTurn {
+      // Holds the time the turn is current to as QPC ticks, which is now less any input delay, but no earlier than the frame's read.
+      // Holds zero when the history holds no turn for the frame.
+      // Holds zero when the frame's read is too old to follow.
+      int64_t aimTicks = 0;
+      double heading = 0.0;
+      double pitch = 0.0;
+
+      // These hold the mouse's cumulative counts the game had taken by the frame's read,
+      // and where the mouse was at the time the turn is current to, in the same counts.
+      double readX = 0.0;
+      double readY = 0.0;
+      double aimX = 0.0;
+      double aimY = 0.0;
+    };
+
+    MouseTurn turnFromMouse(const RtxFrameWarp::TurnModel& model, RtxFrameWarpMouse* pMouse) {
+      MouseTurn turn;
+      if (pMouse == nullptr) {
+        return turn;
+      }
+
+      // The bridge's track has the mouse's reports up to this moment.
+      pMouse->sync();
+      if (!countsAtRead(model.read, *pMouse, model.resample, turn.readX, turn.readY)) {
+        return turn;
       }
 
       const int64_t now = qpcNow();
-      if (ticksToMs(now - model.readTicks) > kMaxReadAgeMs) {
-        return 0;
+      if (ticksToMs(now - model.read.ticks) > kMaxReadAgeMs) {
+        return turn;
       }
 
-      int64_t aimX = 0;
-      int64_t aimY = 0;
-      int64_t aimTicks = now;
-      if (model.delayTicks > 0) {
-        // The warp never turns the frame back past the camera it was drawn with.
-        aimTicks = std::max(now - model.delayTicks, model.readTicks);
-        if (!pMouse->countsAt(aimTicks, aimX, aimY)) {
-          return 0;
+      // The warp never turns the frame back past the camera it was drawn with.
+      const int64_t aimTicks = std::max(now - model.delayTicks, model.read.ticks);
+      if (!pMouse->positionAt(aimTicks, model.resample, turn.aimX, turn.aimY)) {
+        return turn;
+      }
+
+      turn.aimTicks = aimTicks;
+      turn.heading = model.headingPerCount * (turn.aimX - turn.readX);
+      turn.pitch = model.pitchPerCount * (turn.aimY - turn.readY);
+
+      if (std::abs(turn.heading) > kMaxWarpRadians || std::abs(turn.pitch) > kMaxWarpRadians) {
+        turn.heading = 0.0;
+        turn.pitch = 0.0;
+      }
+
+      return turn;
+    }
+
+    // Writes the frame log of rtx.frameWarp.logFrames. See documentation/FrameWarp.md, "The frame log".
+    // The CS thread writes the frames and the mouse's reports, and the gate thread writes the turns of gated warps.
+    class FrameLog {
+    public:
+      struct Frame {
+        uint32_t frameId = 0;
+        uint64_t reflexFrameId = 0;
+        RtxFrameWarp::MouseReads reads;
+        bool cameraCut = false;
+        frameWarp::CameraAngles angles;
+        uint32_t readChoice = 0;
+        RtxFrameWarp::TurnModel turn;
+      };
+
+      // Writes the reports the mouse sent since the last frame, then the frame.
+      void writeFrame(const RtxFrameWarpMouse& mouse, const Frame& frame) {
+        std::lock_guard<dxvk::mutex> lock(m_mutex);
+        if (!open()) {
+          return;
         }
-      } else {
-        // The newest counts take in every report so far, so the turn is current even when the mouse has been still.
-        int64_t newestTicks = 0;
-        pMouse->newest(aimX, aimY, newestTicks);
+
+        // A history that changed its feed counts its reports from the start again.
+        if (mouse.reportCount() < m_nextReport) {
+          m_nextReport = 0;
+        }
+
+        m_reports.clear();
+        m_nextReport = mouse.copySince(m_nextReport, m_reports);
+        for (const RtxFrameWarpMouse::Report& report : m_reports) {
+          m_file << "mouse," << report.ticks << ',' << report.x << ',' << report.y << '\n';
+        }
+
+        m_file << "frame," << frame.frameId << ',' << frame.reflexFrameId << ',' << frame.reads.latest.counted << ','
+               << frame.reads.latest.ticks << ',' << frame.reads.latest.x << ',' << frame.reads.latest.y << ','
+               << frame.reads.previous.ticks << ',' << frame.reads.previous.x << ',' << frame.reads.previous.y << ','
+               << frame.cameraCut << ',' << frame.angles.heading << ',' << frame.angles.rightHeading << ',' << frame.angles.pitch << ','
+               << frame.readChoice << ',' << frame.turn.headingPerCount << ',' << frame.turn.pitchPerCount << '\n';
+        m_file.flush();
       }
 
-      heading = model.headingPerCount * double(aimX - readX);
-      pitch = model.pitchPerCount * double(aimY - readY);
+      // Writes the turn a frame was warped by, and the time the turn was taken as QPC ticks.
+      void writeTurn(uint64_t reflexFrameId, int64_t ticks, const MouseTurn& turn, bool gated) {
+        std::lock_guard<dxvk::mutex> lock(m_mutex);
+        if (!m_file.is_open()) {
+          return;
+        }
 
-      if (std::abs(heading) > kMaxWarpRadians || std::abs(pitch) > kMaxWarpRadians) {
-        heading = 0.0;
-        pitch = 0.0;
+        m_file << "turn," << reflexFrameId << ',' << ticks << ',' << turn.aimTicks << ','
+               << turn.readX << ',' << turn.readY << ',' << turn.aimX << ',' << turn.aimY << ','
+               << turn.heading << ',' << turn.pitch << ',' << gated << '\n';
       }
 
-      return aimTicks;
+      // Closes the log, so that the next frame written starts a new one.
+      void close() {
+        std::lock_guard<dxvk::mutex> lock(m_mutex);
+        if (m_file.is_open()) {
+          m_file.close();
+        }
+      }
+
+    private:
+      bool open() {
+        if (m_file.is_open()) {
+          return true;
+        }
+
+        const auto path = util::RtxFileSys::path(util::RtxFileSys::Logs) / "frame_warp.csv";
+        m_file.open(path, std::ios::out | std::ios::trunc);
+        if (!m_file.is_open()) {
+          ONCE(Logger::warn(str::format("Unable to open ", path.string(), " for the Frame Warp frame log.")));
+          return false;
+        }
+
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        m_file << std::setprecision(12);
+        m_file << "# qpc_frequency=" << frequency.QuadPart << "\n";
+        m_file << "# mouse,ticks,x,y\n";
+        m_file << "# frame,frame_id,reflex_frame_id,reads_counted,latest_read,latest_x,latest_y,previous_read,previous_x,previous_y,"
+                  "camera_cut,heading,right_heading,pitch,read_choice,heading_per_count,pitch_per_count\n";
+        m_file << "# turn,reflex_frame_id,ticks,aim,read_x,read_y,aim_x,aim_y,heading,pitch,gated\n";
+        return true;
+      }
+
+      dxvk::mutex m_mutex;
+      std::ofstream m_file;
+      std::vector<RtxFrameWarpMouse::Report> m_reports;
+      uint64_t m_nextReport = 0;
+    };
+
+    // The gate thread can write a turn while the process exits, so the log is never destroyed.
+    FrameLog& frameLog() {
+      static FrameLog* const pLog = new FrameLog();
+      return *pLog;
     }
   }
 
@@ -324,10 +496,12 @@ namespace dxvk {
       bool isLHS = true;
 
       Vector3d worldUp;
-      const RtxFrameWarpMouse* pMouse = nullptr;
+      RtxFrameWarpMouse* pMouse = nullptr;
       RtxFrameWarp::TurnModel turn;
       double debugHeading = 0.0;
       double debugPitch = 0.0;
+      // Set while rtx.frameWarp.logFrames is on, for the turn to go to the frame log.
+      bool logTurn = false;
     };
 
     explicit RtxFrameWarpGate(DxvkDevice* device)
@@ -455,11 +629,9 @@ namespace dxvk {
     }
 
     void open(const Job& job) {
-      double heading = 0.0;
-      double pitch = 0.0;
-      const int64_t currentTicks = turnFromMouse(job.turn, job.pMouse, heading, pitch);
-      heading += job.debugHeading;
-      pitch += job.debugPitch;
+      const MouseTurn mouseTurn = turnFromMouse(job.turn, job.pMouse);
+      const double heading = mouseTurn.heading + job.debugHeading;
+      const double pitch = mouseTurn.pitch + job.debugPitch;
 
       // The camera the frame shows is built here.
       RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::CameraConstructed);
@@ -482,10 +654,14 @@ namespace dxvk {
       m_lastTurnDegrees = float(std::sqrt(heading * heading + pitch * pitch) / kRadiansPerDegree);
 
       // A frame drawn from the same read as the frame before means the game stopped reading the mouse, as on a loading screen.
-      if (currentTicks != 0 && job.turn.readTicks != m_ageReadTicks) {
-        m_ageReadTicks = job.turn.readTicks;
-        m_frameAgeMs = smoothedAge(m_frameAgeMs.load(), float(ticksToMs(now - job.turn.readTicks)));
-        m_warpAgeMs = smoothedAge(m_warpAgeMs.load(), float(ticksToMs(now - currentTicks)));
+      if (mouseTurn.aimTicks != 0 && job.turn.read.ticks != m_ageReadTicks) {
+        m_ageReadTicks = job.turn.read.ticks;
+        m_frameAgeMs = smoothedAge(m_frameAgeMs.load(), float(ticksToMs(now - job.turn.read.ticks)));
+        m_warpAgeMs = smoothedAge(m_warpAgeMs.load(), float(ticksToMs(now - mouseTurn.aimTicks)));
+      }
+
+      if (job.logTurn) {
+        frameLog().writeTurn(job.reflexFrameId, now, mouseTurn, true);
       }
     }
 
@@ -553,10 +729,8 @@ namespace dxvk {
   }
 
   RtxFrameWarp::MouseReads RtxFrameWarp::getReportedMouseReads() {
-    MouseReads reads;
-    reads.latest = s_reportedLatestRead.load(std::memory_order_relaxed);
-    reads.previous = s_reportedPreviousRead.load(std::memory_order_relaxed);
-    return reads;
+    std::lock_guard<dxvk::mutex> lock(s_reportedReadsMutex);
+    return s_reportedReads;
   }
 
   void RtxFrameWarp::recordRawInput(HRAWINPUT input) {
@@ -670,22 +844,23 @@ namespace dxvk {
     m_previousReads = mouseReads;
 
     // Each read model takes the counts between the reads that it says the two frames were drawn from.
+    const bool betweenReports = resampleMouse();
     frameWarp::ReadCounts counts;
     for (uint32_t read = 0; read < counts.size(); read++) {
-      const int64_t from = read == frameWarp::kLatestRead ? previousReads.latest : previousReads.previous;
-      const int64_t to = read == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
+      const MouseRead& from = read == frameWarp::kLatestRead ? previousReads.latest : previousReads.previous;
+      const MouseRead& to = read == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
 
-      int64_t fromX = 0;
-      int64_t fromY = 0;
-      int64_t toX = 0;
-      int64_t toY = 0;
-      if (from == 0 || to == 0 || !m_pMouse->countsAt(from, fromX, fromY) || !m_pMouse->countsAt(to, toX, toY)) {
+      double fromX = 0.0;
+      double fromY = 0.0;
+      double toX = 0.0;
+      double toY = 0.0;
+      if (!countsAtRead(from, *m_pMouse, betweenReports, fromX, fromY) || !countsAtRead(to, *m_pMouse, betweenReports, toX, toY)) {
         continue;
       }
 
       counts[read].valid = true;
-      counts[read].x = double(toX - fromX);
-      counts[read].y = double(toY - fromY);
+      counts[read].x = toX - fromX;
+      counts[read].y = toY - fromY;
     }
 
     m_mouseModel->update(angles, counts, cameraCut, steepPitchRadians());
@@ -708,8 +883,9 @@ namespace dxvk {
     const frameWarp::TurnPerCount perCount = m_mouseModel->turnPerCount(pitch, steepPitchRadians());
 
     TurnModel turn;
-    turn.readTicks = readChoice == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
+    turn.read = readChoice == frameWarp::kLatestRead ? mouseReads.latest : mouseReads.previous;
     turn.delayTicks = int64_t(double(inputDelayMs()) * ticksPerMs());
+    turn.resample = resampleMouse();
     turn.headingPerCount = perCount.heading;
     turn.pitchPerCount = perCount.pitch;
     return turn;
@@ -745,6 +921,13 @@ namespace dxvk {
     const double debugPitch = double(debugPitchDegrees()) * kRadiansPerDegree;
     const frameWarp::WorldAxes axes = frameWarp::worldAxes(zUp());
 
+    // The frame log holds what the warp follows the mouse with, so it is written only while the warp does.
+    const bool logsFrames = logFrames() && followMouse();
+    if (m_logsFrames && !logsFrames) {
+      frameLog().close();
+    }
+    m_logsFrames = logsFrames;
+
     TurnModel turn;
     if (followMouse()) {
       if (m_pMouse == nullptr) {
@@ -752,14 +935,31 @@ namespace dxvk {
         m_pMouse = &mouseHistory();
       }
 
+      // The game's reads come counted in the bridge's track once that track holds the mouse's reports.
+      m_pMouse->setFeed(mouseReads.latest.counted);
+      m_pMouse->sync();
+
       const frameWarp::CameraAngles angles = frameWarp::cameraAngles(camera.getViewToWorld(), camera.isLHS(), axes);
       updateMouseModel(angles, mouseReads, scene.cameraCut);
       turn = currentTurnModel(angles.pitch, mouseReads);
 
+      if (logsFrames) {
+        FrameLog::Frame frame;
+        frame.frameId = frameId;
+        frame.reflexFrameId = reflexFrameId;
+        frame.reads = mouseReads;
+        frame.cameraCut = scene.cameraCut;
+        frame.angles = angles;
+        frame.readChoice = m_statReadChoice.load();
+        frame.turn = turn;
+        frameLog().writeFrame(*m_pMouse, frame);
+      }
+
       if (frameId - m_lastLogFrameId >= kLogIntervalFrames) {
         m_lastLogFrameId = frameId;
         const int readVotes = m_statReadVotes.load();
-        Logger::info(str::format("[Frame Warp] ", m_warpCount.load(), " frames warped. Reads: ", mouseReads.latest != 0 ? "reported" : "missing",
+        Logger::info(str::format("[Frame Warp] ", m_warpCount.load(), " frames warped. Reads: ", mouseReads.latest.ticks != 0 ? "reported" : "missing",
+                                 ", mouse from the ", m_pMouse->followsTrack() ? "bridge's track" : "overlay window",
                                  ", frames drawn from the ", m_statReadChoice.load() == frameWarp::kLatestRead ? "latest" : "previous",
                                  " read, with the previous read ", std::abs(readVotes), " votes ", readVotes > 0 ? "ahead" : "behind",
                                  ". Yaw ", m_statDegreesPerCount[kStatLevelYaw].load(), " degrees a count, trust ", m_statTrust[kStatLevelYaw].load(), ".",
@@ -804,18 +1004,20 @@ namespace dxvk {
     double heading = debugHeading;
     double pitch = debugPitch;
     if (!gated) {
-      double mouseHeading = 0.0;
-      double mousePitch = 0.0;
-      turnFromMouse(turn, m_pMouse, mouseHeading, mousePitch);
-      heading += mouseHeading;
-      pitch += mousePitch;
+      const MouseTurn mouseTurn = turnFromMouse(turn, m_pMouse);
+      heading += mouseTurn.heading;
+      pitch += mouseTurn.pitch;
       m_statTurnDegrees = float(std::sqrt(heading * heading + pitch * pitch) / kRadiansPerDegree);
+
+      if (logsFrames) {
+        frameLog().writeTurn(reflexFrameId, qpcNow(), mouseTurn, false);
+      }
 
       // The GPU reaches the warp at a time this thread does not know, so the age with the warp goes unmeasured.
       // A frame drawn from the same read as the frame before means the game stopped reading the mouse, as on a loading screen.
-      if (turn.readTicks != 0 && turn.readTicks != m_ageReadTicks) {
-        m_ageReadTicks = turn.readTicks;
-        m_statFrameAgeMs = smoothedAge(m_statFrameAgeMs.load(), float(ticksToMs(qpcNow() - turn.readTicks)));
+      if (turn.read.ticks != 0 && turn.read.ticks != m_ageReadTicks) {
+        m_ageReadTicks = turn.read.ticks;
+        m_statFrameAgeMs = smoothedAge(m_statFrameAgeMs.load(), float(ticksToMs(qpcNow() - turn.read.ticks)));
       }
       m_statWarpAgeMeasured = false;
 
@@ -884,6 +1086,7 @@ namespace dxvk {
       job.turn = turn;
       job.debugHeading = debugHeading;
       job.debugPitch = debugPitch;
+      job.logTurn = logsFrames;
       job.reflexFrameId = reflexFrameId;
       inputs.matrixBuffer = job.matrixBuffer;
       m_gate->push(std::move(job));
@@ -1015,14 +1218,18 @@ namespace dxvk {
       ImGui::Indent();
       RemixGui::Checkbox("Follow the Mouse", &followMouseObject());
       RemixGui::Checkbox("Read the Mouse as the GPU Reaches the Warp", &lateCameraObject());
+      RemixGui::Checkbox("Place the Mouse Between Its Reports", &resampleMouseObject());
       RemixGui::SliderFloat("Debug Yaw (Degrees)", &debugYawDegreesObject(), -45.0f, 45.0f, "%.2f");
       RemixGui::SliderFloat("Debug Pitch (Degrees)", &debugPitchDegreesObject(), -45.0f, 45.0f, "%.2f");
       RemixGui::Checkbox("World Up Is Z", &zUpObject());
       RemixGui::SliderFloat("Steep Pitch (Degrees)", &steepPitchDegreesObject(), 0.0f, 89.0f, "%.1f");
+      RemixGui::Checkbox("Log Frames", &logFramesObject());
       ImGui::Text("Frames warped: %llu", static_cast<unsigned long long>(m_warpCount.load()));
       ImGui::Text("Last NGX result: 0x%08X", m_lastResult.load());
-      const uint64_t mouseReports = s_mouseHistoryWanted.load() ? mouseHistory().sampleCount() : 0;
-      ImGui::Text("Mouse reports received: %llu", static_cast<unsigned long long>(mouseReports));
+      const bool hasMouseHistory = s_mouseHistoryWanted.load();
+      const uint64_t mouseReports = hasMouseHistory ? mouseHistory().reportCount() : 0;
+      ImGui::Text("Mouse reports received: %llu, from the %s", static_cast<unsigned long long>(mouseReports),
+                  hasMouseHistory && mouseHistory().followsTrack() ? "bridge's track" : "overlay window");
       const int readVotes = m_statReadVotes.load();
       ImGui::Text("Frames drawn from the %s read, with the previous read %d votes %s",
                   m_statReadChoice.load() == frameWarp::kLatestRead ? "latest" : "previous",

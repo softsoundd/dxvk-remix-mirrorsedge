@@ -24,6 +24,8 @@
 #include <cstdint>
 #include <windows.h>
 
+#include "util_frame_warp_mouse.h"
+
 extern void DInputHookAttach();
 extern void DInputHookDetach();
 extern void DInputSetDefaultWindow(HWND hwnd);
@@ -53,14 +55,9 @@ extern void resetCooperativeLevel();
 extern void onRemixUIActivated();
 extern void onRemixUIDeactivated();
 
-// Holds when the game last read the mouse, and the read before that, as QPC ticks.
+// Returns the game's latest read of the mouse and the read before it.
 // Frame Warp turns the frame by the mouse movement that came after the read the frame was drawn from.
-// Zero stands for no read yet, and for a read the Remix menu emptied.
-struct MouseReadTimes {
-  int64_t latest = 0;
-  int64_t previous = 0;
-};
-
-extern MouseReadTimes getMouseReadTimes();
+// Zero ticks stand for no read yet, and for a read the Remix menu emptied.
+extern bridge_util::FrameWarpMouseReads getMouseReads();
 
 }

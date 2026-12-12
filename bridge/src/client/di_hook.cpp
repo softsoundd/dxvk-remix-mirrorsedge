@@ -31,6 +31,7 @@
 #include "remix_state.h"
 #include "config/global_options.h"
 #include "util_detourtools.h"
+#include "util_sharedmemory.h"
 #include "di_hook.h"
 #include "window.h"
 
@@ -315,31 +316,66 @@ public:
 };
 
 
+// Frame Warp, in the runtime, turns each frame by the mouse movement the game had not read when it drew the frame.
+// This follows the mouse for it in the game's own process. See documentation/FrameWarp.md, "Following the mouse".
 namespace {
-  // The game reads the mouse on its own thread, and Present takes these times on the render thread.
-  std::mutex gMouseReadMutex;
-  DI::MouseReadTimes gMouseReadTimes;
-  int64_t gLastMouseReadCall = 0;
-
-  // Records a read of the mouse for Frame Warp.
-  // A game drains its buffered mouse data with several calls in a row, which count as one read.
-  void noteMouseRead() {
-    static const int64_t kSameReadTicks = [] {
+  int64_t qpcTicksPerSecond() {
+    static const int64_t kTicksPerSecond = [] {
       LARGE_INTEGER frequency;
       QueryPerformanceFrequency(&frequency);
-      return frequency.QuadPart / 1000;
+      return frequency.QuadPart;
     }();
+    return kTicksPerSecond;
+  }
+
+  // DirectInput takes the mouse's reports on a thread of its own, the game reads the mouse on its game thread,
+  // and Present takes the reads on the render thread. This guards the follower and the reads.
+  std::mutex gMouseMutex;
+  bridge_util::FrameWarpMouseReads gMouseReads;
+  int64_t gLastMouseReadCall = 0;
+
+  bridge_util::FrameWarpMouseFollower& mouseFollower() {
+    static bridge_util::FrameWarpMouseFollower follower(qpcTicksPerSecond());
+    return follower;
+  }
+
+  // The hooks can run while the process exits, so the shared memory is never released.
+  bridge_util::FrameWarpMouseTrack& mouseTrack() {
+    static bridge_util::SharedMemory* const pMemory =
+      new bridge_util::SharedMemory(bridge_util::kFrameWarpMouseTrackName, sizeof(bridge_util::FrameWarpMouseTrack));
+    return *static_cast<bridge_util::FrameWarpMouseTrack*>(pMemory->data());
+  }
+
+  // Adds a report DirectInput took to the mouse track.
+  void noteMouseReport(const RAWMOUSE& mouse) {
+    if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0 || (mouse.lLastX == 0 && mouse.lLastY == 0)) {
+      return;
+    }
 
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    const int64_t readTime = RemixState::isUIActive() ? 0 : now.QuadPart;
 
-    std::lock_guard<std::mutex> lock(gMouseReadMutex);
-    if (now.QuadPart - gLastMouseReadCall > kSameReadTicks) {
-      gMouseReadTimes.previous = gMouseReadTimes.latest;
+    std::lock_guard<std::mutex> lock(gMouseMutex);
+    bridge_util::addFrameWarpMouseReport(mouseTrack(), mouseFollower().addReport(now.QuadPart, mouse.lLastX, mouse.lLastY));
+  }
+
+  // Records a read of the mouse by the game, as FrameWarpMouseFollower::addRead describes.
+  // A game drains its buffered mouse data with several calls in a row, which count as one read.
+  void noteMouseRead(int64_t countsX, int64_t countsY, bool countsKnown, bool emptied) {
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+
+    std::lock_guard<std::mutex> lock(gMouseMutex);
+    if (now.QuadPart - gLastMouseReadCall > qpcTicksPerSecond() / 1000) {
+      gMouseReads.previous = gMouseReads.latest;
     }
-    gMouseReadTimes.latest = readTime;
     gLastMouseReadCall = now.QuadPart;
+
+    gMouseReads.latest = mouseFollower().addRead(now.QuadPart, countsX, countsY, countsKnown, emptied);
+    gMouseReads.tracked = mouseFollower().hasReports();
+    if (RemixState::isUIActive()) {
+      gMouseReads.latest.ticks = 0;
+    }
   }
 }
 
@@ -483,7 +519,11 @@ protected:
     }
 
     if (thiz == MouseDevice) {
-      noteMouseRead();
+      // A relative state holds the counts since the state was last read. Both mouse states start with them.
+      const bool countsKnown = MouseAxisMode == DIPROPAXISMODE_REL &&
+                               (size == sizeof(DIMOUSESTATE) || size == sizeof(DIMOUSESTATE2));
+      const DIMOUSESTATE* pState = static_cast<const DIMOUSESTATE*>(data);
+      noteMouseRead(countsKnown ? pState->lX : 0, countsKnown ? pState->lY : 0, countsKnown, true);
     }
 
     switch (size) {
@@ -527,11 +567,29 @@ protected:
                                                        DWORD dwFlags) {
     LogStaticFunctionCall();
 
+    const DWORD requested = pdwInOut != nullptr ? *pdwInOut : 0;
     const HRESULT hr = OrigGetDeviceData(thiz, cbObjectData, rgdod, pdwInOut, dwFlags);
 
     // A peek leaves the data in the buffer, so the game has not consumed it.
-    if (MouseDevice == thiz && SUCCEEDED(hr) && (dwFlags & DIGDD_PEEK) == 0) {
-      noteMouseRead();
+    if (MouseDevice == thiz && SUCCEEDED(hr) && (dwFlags & DIGDD_PEEK) == 0 && pdwInOut != nullptr) {
+      // A read with nowhere to put the data empties the buffer, and does not say what was in it.
+      const bool countsKnown = rgdod != nullptr && MouseAxisMode == DIPROPAXISMODE_REL &&
+                               cbObjectData >= sizeof(DIDEVICEOBJECTDATA_DX3);
+      int64_t countsX = 0;
+      int64_t countsY = 0;
+      if (countsKnown) {
+        for (DWORD n = 0; n < *pdwInOut; n++) {
+          // Every version of the structure starts with the offset and the data.
+          const auto* pEvent = reinterpret_cast<const DIDEVICEOBJECTDATA_DX3*>(
+            reinterpret_cast<const BYTE*>(rgdod) + size_t(n) * cbObjectData);
+          if (pEvent->dwOfs == DIMOFS_X) {
+            countsX += static_cast<LONG>(pEvent->dwData);
+          } else if (pEvent->dwOfs == DIMOFS_Y) {
+            countsY += static_cast<LONG>(pEvent->dwData);
+          }
+        }
+      }
+      noteMouseRead(countsX, countsY, countsKnown, rgdod == nullptr || *pdwInOut < requested);
     }
 
     if (rgdod) {
@@ -1190,6 +1248,11 @@ static UINT WINAPI HookedGetRawInputData(HRAWINPUT hRawInput,
     lastKnownKeyboardState = raw->data.keyboard;
   }
 
+  // DirectInput reads the mouse's raw input here too, on a thread of its own, one report at a time.
+  if (raw->header.dwType == RIM_TYPEMOUSE) {
+    noteMouseReport(raw->data.mouse);
+  }
+
   return res;
 }
 
@@ -1350,9 +1413,9 @@ void resetCooperativeLevel() {
   DirectInput8Hook::resetCooperativeLevel();
 }
 
-MouseReadTimes getMouseReadTimes() {
-  std::lock_guard<std::mutex> lock(gMouseReadMutex);
-  return gMouseReadTimes;
+bridge_util::FrameWarpMouseReads getMouseReads() {
+  std::lock_guard<std::mutex> lock(gMouseMutex);
+  return gMouseReads;
 }
 
 }

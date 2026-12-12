@@ -173,7 +173,7 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
   }
 
   // The runtime's Frame Warp turns this frame by the mouse movement that came after these reads.
-  const DI::MouseReadTimes mouseReads = DI::getMouseReadTimes();
+  const bridge_util::FrameWarpMouseReads mouseReads = DI::getMouseReads();
 
   // Send present first
   {
@@ -184,8 +184,7 @@ HRESULT Direct3DSwapChain9_LSS::Present(CONST RECT* pSourceRect, CONST RECT* pDe
     c.send_data(sizeof(RGNDATA), (void*) pDirtyRegion);
     c.send_data(dwFlags);
     c.send_data(sizeof(presentCallTime.QuadPart), &presentCallTime.QuadPart);
-    c.send_data(sizeof(mouseReads.latest), (void*) &mouseReads.latest);
-    c.send_data(sizeof(mouseReads.previous), (void*) &mouseReads.previous);
+    c.send_data(sizeof(mouseReads), (void*) &mouseReads);
   }
 
   extern HRESULT syncOnPresent();

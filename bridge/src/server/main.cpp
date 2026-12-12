@@ -31,6 +31,7 @@
 #include "util_common.h"
 #include "util_devicecommand.h"
 #include "util_filesys.h"
+#include "util_frame_warp_mouse.h"
 #include "util_guid.h"
 #include "util_hack_d3d_debug.h"
 #include "util_messagechannel.h"
@@ -140,15 +141,47 @@ struct SentryShutdownOnExit {
   }
 };
 
-// Hands the runtime's Frame Warp the game's mouse reads for the frame being presented.
-// A runtime without the export ignores them.
-static void setFrameWarpMouseReads(LONGLONG latestTicks, LONGLONG previousTicks) {
-  typedef void (__stdcall * SetFrameWarpMouseReadsFn)(int64_t, int64_t);
-  static const auto fn = ghModule != nullptr
-    ? reinterpret_cast<SetFrameWarpMouseReadsFn>(GetProcAddress(ghModule, "remixinternal_SetFrameWarpMouseReads"))
+// Returns the track of the mouse's reports that the client keeps in memory shared with this process.
+// The runtime reads it from its own threads, so it is never released.
+static const FrameWarpMouseTrack& frameWarpMouseTrack() {
+  static SharedMemory* const pMemory = new SharedMemory(kFrameWarpMouseTrackName, sizeof(FrameWarpMouseTrack));
+  return *static_cast<const FrameWarpMouseTrack*>(pMemory->data());
+}
+
+// The runtime calls this for the mouse's reports from *pNext onward, as readFrameWarpMouseTrack describes.
+static uint32_t __stdcall readFrameWarpMouseTrackForRuntime(uint64_t* pNext, FrameWarpMouseCounts* pReports, uint32_t capacity) {
+  return readFrameWarpMouseTrack(frameWarpMouseTrack(), pNext, pReports, capacity);
+}
+
+// Hands the runtime's Frame Warp the game's mouse reads for the frame being presented, and the way to the mouse track.
+// The runtime takes the times of the reads alone when it is older than the track, or when the track holds no reports.
+// A runtime without the exports ignores them.
+static void setFrameWarpMouseReads(const FrameWarpMouseReads& reads) {
+  typedef uint32_t (__stdcall * ReadMouseTrackFn)(uint64_t*, FrameWarpMouseCounts*, uint32_t);
+  typedef void (__stdcall * SetMouseTrackFn)(ReadMouseTrackFn);
+  typedef void (__stdcall * SetMouseReadCountsFn)(const FrameWarpMouseCounts*, const FrameWarpMouseCounts*);
+  typedef void (__stdcall * SetMouseReadsFn)(int64_t, int64_t);
+
+  static const auto setReadCounts = ghModule != nullptr
+    ? reinterpret_cast<SetMouseReadCountsFn>(GetProcAddress(ghModule, "remixinternal_SetFrameWarpMouseReadCounts"))
     : nullptr;
-  if (fn != nullptr) {
-    fn(latestTicks, previousTicks);
+  static const auto setReads = ghModule != nullptr
+    ? reinterpret_cast<SetMouseReadsFn>(GetProcAddress(ghModule, "remixinternal_SetFrameWarpMouseReads"))
+    : nullptr;
+  static const bool trackSet = [] {
+    const auto setTrack = ghModule != nullptr
+      ? reinterpret_cast<SetMouseTrackFn>(GetProcAddress(ghModule, "remixinternal_SetFrameWarpMouseTrack"))
+      : nullptr;
+    if (setTrack != nullptr) {
+      setTrack(&readFrameWarpMouseTrackForRuntime);
+    }
+    return setTrack != nullptr;
+  }();
+
+  if (trackSet && setReadCounts != nullptr && reads.tracked) {
+    setReadCounts(&reads.latest, &reads.previous);
+  } else if (setReads != nullptr) {
+    setReads(reads.latest.ticks, reads.previous.ticks);
   }
 }
 
@@ -1834,8 +1867,7 @@ void ProcessDeviceCommandQueue() {
         PULL_OBJ(RGNDATA, pDirtyRegion);
         PULL(uint32_t, dwFlags);
         PULL_OBJ(LONGLONG, pPresentCallTime);
-        PULL_OBJ(LONGLONG, pMouseReadTime);
-        PULL_OBJ(LONGLONG, pPreviousMouseReadTime);
+        PULL_OBJ(FrameWarpMouseReads, pMouseReads);
         // The time is copied before the semaphore release,
         // because the client's next frame can then reuse this part of the data queue.
         const LONGLONG presentCallTicks = *pPresentCallTime;
@@ -1843,7 +1875,7 @@ void ProcessDeviceCommandQueue() {
         HWND hwnd = TRUNCATE_HANDLE(HWND, hDestWindowOverride);
 
         // The runtime reads these while it presents this frame.
-        setFrameWarpMouseReads(*pMouseReadTime, *pPreviousMouseReadTime);
+        setFrameWarpMouseReads(*pMouseReads);
 
         const auto hresult = pSwapChain->Present(pSourceRect, pDestRect, hwnd, pDirtyRegion, dwFlags);
         LARGE_INTEGER presentReturnTime;

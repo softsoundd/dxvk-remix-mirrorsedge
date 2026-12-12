@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "../../util/util_matrix.h"
 #include "../../util/util_vector.h"
@@ -462,6 +463,212 @@ namespace dxvk {
       int m_readVotes = 0;
       CameraAngles m_previousFrame;
       bool m_hasPreviousFrame = false;
+    };
+
+    // These tune where the mouse is taken to be between its reports. See documentation/FrameWarp.md, "Following the mouse".
+    // The hand's speed is the slope of a line through the newest reports, which reach back at least this long.
+    constexpr double kSpeedWindowMs = 4.0;
+    // A slow hand sends few counts, so the reports reach back until they hold this many, for up to this long.
+    constexpr double kSpeedWindowCounts = 24.0;
+    constexpr double kSpeedWindowMaxMs = 48.0;
+    // The reports do not reach back across a rest of the hand, which is a gap longer than this,
+    // and this many times as long as the gaps after it. A shorter gap is the mouse handing its reports over unevenly.
+    constexpr double kMinRestMs = 4.0;
+    constexpr double kRestGaps = 4.0;
+    // The line passes within this many counts of the newest report, whose counts it only evens out.
+    constexpr double kMaxLineOffsetCounts = 1.0;
+    // A report that is due and has not come means the hand is stopping.
+    // The mouse is taken back to its newest report over this many report intervals.
+    constexpr double kStopIntervals = 2.0;
+
+    // Holds the mouse's cumulative counts as each of its reports arrived, and places the mouse between the reports.
+    // It is not synchronized.
+    class MouseHistory {
+    public:
+      // Holds the cumulative counts after one report, and when the report arrived in ticks.
+      struct Report {
+        int64_t ticks = 0;
+        int64_t x = 0;
+        int64_t y = 0;
+      };
+
+      // Holds about two seconds of an 8 kHz mouse.
+      static constexpr uint64_t kCapacity = 16384;
+
+      // ticksPerSecond is the rate of the clock that times the reports.
+      explicit MouseHistory(double ticksPerSecond)
+        : m_ticksPerMs(ticksPerSecond / 1000.0)
+        , m_reports(kCapacity) { }
+
+      // Adds a report, with the mouse's cumulative counts after it.
+      void add(int64_t ticks, int64_t x, int64_t y) {
+        // The lookups need the times in order, and a clock read on another thread can be a little behind.
+        const int64_t newestTicks = m_count > 0 ? report(m_count - 1).ticks : ticks;
+        m_reports[m_count % kCapacity] = { std::max(ticks, newestTicks), x, y };
+        m_count++;
+      }
+
+      void clear() {
+        m_count = 0;
+      }
+
+      // Returns how many reports were ever added.
+      uint64_t count() const {
+        return m_count;
+      }
+
+      // Appends the reports from the given count of them onward, as far back as the history reaches.
+      // Returns the count to continue from.
+      uint64_t copySince(uint64_t first, std::vector<Report>& reports) const {
+        for (uint64_t index = std::max(first, oldest()); index < m_count; index++) {
+          reports.push_back(report(index));
+        }
+        return m_count;
+      }
+
+      // Writes the cumulative counts of the newest report at or before the time, which a read of the mouse then had taken.
+      // Returns false when the history no longer reaches back that far.
+      bool countsAt(int64_t ticks, int64_t& x, int64_t& y) const {
+        x = 0;
+        y = 0;
+
+        uint64_t index = 0;
+        if (!find(ticks, index)) {
+          // Before the first report ever, the mouse had not moved.
+          return oldest() == 0;
+        }
+
+        x = report(index).x;
+        y = report(index).y;
+        return true;
+      }
+
+      // Writes where the mouse was at the time, in counts.
+      // Between two reports the hand is still moving, so the mouse is placed past the newest report at or before the time
+      // by the hand's speed, for as long as the next report is not due. Reports after the time are not looked at.
+      // Returns false when the history no longer reaches back that far.
+      bool positionAt(int64_t ticks, double& x, double& y) const {
+        x = 0.0;
+        y = 0.0;
+
+        uint64_t newestIndex = 0;
+        if (!find(ticks, newestIndex)) {
+          return oldest() == 0;
+        }
+
+        const Report& newestReport = report(newestIndex);
+        x = double(newestReport.x);
+        y = double(newestReport.y);
+
+        // The reports that tell the hand's speed reach back until they span long enough and hold enough counts.
+        uint64_t firstIndex = newestIndex;
+        double counts = 0.0;
+        double longestGap = 0.0;
+        while (firstIndex > oldest()) {
+          const Report& to = report(firstIndex);
+          const Report& from = report(firstIndex - 1);
+          const double span = double(newestReport.ticks - to.ticks);
+          const double gap = double(to.ticks - from.ticks);
+          if (span >= kSpeedWindowMs * m_ticksPerMs && counts >= kSpeedWindowCounts) {
+            break;
+          }
+          if (double(newestReport.ticks - from.ticks) > kSpeedWindowMaxMs * m_ticksPerMs) {
+            break;
+          }
+          const uint64_t gapsAfter = newestIndex - firstIndex;
+          if (gapsAfter > 0 && gap > kMinRestMs * m_ticksPerMs && gap > kRestGaps * span / double(gapsAfter)) {
+            break;
+          }
+
+          counts += double(std::abs(to.x - from.x) + std::abs(to.y - from.y));
+          longestGap = std::max(longestGap, gap);
+          firstIndex--;
+        }
+
+        // A report alone after a rest says nothing of the hand's speed.
+        if (firstIndex == newestIndex) {
+          return true;
+        }
+
+        // A least squares line through the reports evens out the whole counts each report is rounded to.
+        // The times and counts are taken from the newest report, where the line's offset then is.
+        const double points = double(newestIndex - firstIndex + 1);
+        double sumT = 0.0;
+        double sumTT = 0.0;
+        double sumX = 0.0;
+        double sumY = 0.0;
+        double sumTX = 0.0;
+        double sumTY = 0.0;
+        for (uint64_t index = firstIndex; index <= newestIndex; index++) {
+          const Report& point = report(index);
+          const double t = double(point.ticks - newestReport.ticks);
+          const double pointX = double(point.x - newestReport.x);
+          const double pointY = double(point.y - newestReport.y);
+          sumT += t;
+          sumTT += t * t;
+          sumX += pointX;
+          sumY += pointY;
+          sumTX += t * pointX;
+          sumTY += t * pointY;
+        }
+
+        const double spread = points * sumTT - sumT * sumT;
+        const double span = double(newestReport.ticks - report(firstIndex).ticks);
+        if (spread <= 0.0 || span <= 0.0) {
+          return true;
+        }
+
+        const double speedX = (points * sumTX - sumT * sumX) / spread;
+        const double speedY = (points * sumTY - sumT * sumY) / spread;
+        const double offsetX = std::clamp((sumX - speedX * sumT) / points, -kMaxLineOffsetCounts, kMaxLineOffsetCounts);
+        const double offsetY = std::clamp((sumY - speedY * sumT) / points, -kMaxLineOffsetCounts, kMaxLineOffsetCounts);
+
+        // A mouse can hand its reports over in pairs or bursts, so the next one is due by the longest gap between these reports.
+        // Past that, the hand is stopping, and the mouse goes back to its newest report over kStopIntervals of their mean gap.
+        const double interval = span / (points - 1.0);
+        const double elapsed = double(ticks - newestReport.ticks);
+        const double overdue = std::max(0.0, elapsed - longestGap);
+        const double moving = std::max(0.0, 1.0 - overdue / (kStopIntervals * interval));
+
+        x += moving * (offsetX + speedX * std::min(elapsed, longestGap));
+        y += moving * (offsetY + speedY * std::min(elapsed, longestGap));
+        return true;
+      }
+
+    private:
+      uint64_t oldest() const {
+        return m_count > kCapacity ? m_count - kCapacity : 0;
+      }
+
+      const Report& report(uint64_t index) const {
+        return m_reports[index % kCapacity];
+      }
+
+      // Finds the newest report at or before the time.
+      // Returns false when there is none, or when the history no longer reaches back to the time.
+      bool find(int64_t ticks, uint64_t& index) const {
+        if (m_count == 0 || ticks < report(oldest()).ticks) {
+          return false;
+        }
+
+        uint64_t low = oldest();
+        uint64_t high = m_count - 1;
+        while (low < high) {
+          const uint64_t middle = low + (high - low + 1) / 2;
+          if (report(middle).ticks <= ticks) {
+            low = middle;
+          } else {
+            high = middle - 1;
+          }
+        }
+
+        index = low;
+        return true;
+      }
+
+      double m_ticksPerMs;
+      std::vector<Report> m_reports;
+      uint64_t m_count = 0;
     };
 
   }

@@ -33,9 +33,29 @@
 #include "rtx_option.h"
 #include "rtx_resources.h"
 
-// The bridge server calls this before each present, with the times the game read the mouse as QPC ticks.
-// Zero stands for no read, and for a read the Remix menu emptied.
+// Holds the mouse's cumulative counts at one moment, and that moment as QPC ticks.
+// For a report of the mouse, the counts are those after it.
+// For one of the game's reads, the counts are those of the reports the game had taken by then.
+struct RemixFrameWarpMouseCounts {
+  int64_t ticks;
+  int64_t x;
+  int64_t y;
+};
+
+// Copies the mouse's reports from *pNext onward into pReports, oldest first, as many as fit, and moves *pNext past them.
+// Returns how many it copied, which is fewer than the capacity once there are no more.
+typedef uint32_t (REMIXAPI_CALL* PFN_remixinternal_ReadFrameWarpMouseTrack)(uint64_t* pNext, RemixFrameWarpMouseCounts* pReports, uint32_t capacity);
+
+// The bridge server calls one of these two before each present, with the game's latest read of the mouse and the read before it.
+// Zero ticks stand for no read, and for a read the Remix menu emptied.
+// A server that keeps a track of the mouse gives the reads' counts in that track. An older one gives their times alone.
+extern "C" REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReadCounts(const RemixFrameWarpMouseCounts* pLatest,
+                                                                                const RemixFrameWarpMouseCounts* pPrevious);
 extern "C" REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseReads(int64_t latestTicks, int64_t previousTicks);
+
+// The bridge server calls this once, with the way to read the track of the mouse it shares with the game's process.
+// See documentation/FrameWarp.md, "Following the mouse".
+extern "C" REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseTrack(PFN_remixinternal_ReadFrameWarpMouseTrack pfnRead);
 
 namespace dxvk {
 
@@ -59,11 +79,21 @@ namespace dxvk {
    */
   class RtxFrameWarp : public CommonDeviceObject {
   public:
-    // Holds when the game read the mouse for a frame, and the read before that, as QPC ticks.
-    // Zero stands for no read, and for a read the Remix menu emptied.
+    // Holds one of the game's reads of the mouse.
+    struct MouseRead {
+      // Holds when the game read the mouse as QPC ticks. Zero stands for no read, and for a read the Remix menu emptied.
+      int64_t ticks = 0;
+      // These hold the mouse's cumulative counts the game had taken by the read, in the count of the bridge's mouse track.
+      int64_t x = 0;
+      int64_t y = 0;
+      // Cleared when the bridge gave the read's time alone. The counts are then where the mouse's history has the mouse at that time.
+      bool counted = false;
+    };
+
+    // Holds the game's latest read of the mouse when it presented a frame, and the read before that.
     struct MouseReads {
-      int64_t latest = 0;
-      int64_t previous = 0;
+      MouseRead latest;
+      MouseRead previous;
     };
 
     explicit RtxFrameWarp(DxvkDevice* device);
@@ -81,6 +111,7 @@ namespace dxvk {
 
     // Adds a raw input report to the mouse history, once Frame Warp follows the mouse.
     // The UI's overlay window passes on each report it receives, because a process can register only one window for the mouse's raw input.
+    // The reports are left out while the bridge's track of the mouse feeds the history.
     static void recordRawInput(HRAWINPUT input);
 
     // Copies the back buffer before the game draws its UI.
@@ -128,6 +159,9 @@ namespace dxvk {
                     "Keeps a second measure of how far a mouse count turns the camera sideways, for frames pitched more than this many degrees up or down.\n"
                     "Mirror's Edge turns the camera 0.4 times as far past 63 degrees. A game with no such change measures the same on both sides, and 0 keeps a single measure.",
                     args.minValue = 0.0f, args.maxValue = 89.0f);
+    RTX_OPTION("rtx.frameWarp", bool, resampleMouse, true,
+               "Places the mouse between its reports by the hand's speed when the warp reads it, so each frame's turn is as long as the time it covers.\n"
+               "When disabled, the warp takes the mouse's whole reports, and a steady turn steps unevenly by up to a report's worth.");
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugYawDegrees, 0.0f,
                     "Turns every warp by this many degrees about the world's up axis, on top of the mouse, as a diagnostic.\n"
                     "It checks the warp's direction, and that the UI and the first person meshes stay where they were drawn.",
@@ -135,12 +169,17 @@ namespace dxvk {
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugPitchDegrees, 0.0f,
                     "Turns every warp up by this many degrees, on top of the mouse, as a diagnostic.",
                     args.minValue = -45.0f, args.maxValue = 45.0f);
+    RTX_OPTION_FLAG_ENV("rtx.frameWarp", bool, logFrames, false, RtxOptionFlags::NoSave, "RTX_FRAME_WARP_LOG_FRAMES",
+                        "Writes every mouse report, and each frame's mouse reads, camera and turn, to frame_warp.csv in the log folder, with times in QueryPerformanceCounter ticks.\n"
+                        "This is a development aid for judging how evenly the warp follows the mouse. documentation/FrameWarp.md describes the rows.");
 
     // Holds what turns a frame by the mouse: the read it was drawn from, the input delay and the trusted measures.
     // A measure is zero on an axis the model does not trust.
     struct TurnModel {
-      int64_t readTicks = 0;
+      MouseRead read;
       int64_t delayTicks = 0;
+      // Set when the mouse is placed between its reports, as rtx.frameWarp.resampleMouse describes.
+      bool resample = true;
       double headingPerCount = 0.0;
       double pitchPerCount = 0.0;
     };
@@ -179,6 +218,8 @@ namespace dxvk {
     // Holds the reads of the frame the model saw last, which the next frame's counts are taken from.
     MouseReads m_previousReads;
     uint32_t m_lastLogFrameId = 0;
+    // Set while the frame log is being written, so it is closed once when it stops.
+    bool m_logsFrames = false;
     // Holds the read the camera ages were last taken for, without the gate.
     int64_t m_ageReadTicks = 0;
 

@@ -529,7 +529,8 @@ void GameOverlay::windowThreadMain() {
         break;
       }
 
-      // This window holds the process's raw input registration for the mouse, so Frame Warp follows the mouse through it.
+      // This window holds the process's raw input registration for the mouse,
+      // so Frame Warp follows the mouse through it while the bridge's track of the mouse holds no reports.
       // Each report is timed here, ahead of the overlay's own work on the message.
       if (msg.message == WM_INPUT) {
         RtxFrameWarp::recordRawInput(reinterpret_cast<HRAWINPUT>(msg.lParam));

@@ -12,12 +12,21 @@ test('command_history', cmd_history_exe)
 tests += cmd_history_exe
 endif
 
-# Remix API Serializing Test
 if (cpu_family == 'x86_64')
     name_suff = 'x64'
 else
     name_suff = 'x86'
 endif
+
+# Frame Warp Mouse Track Test
+frame_warp_mouse_exe = executable(
+    'test_frame_warp_mouse_' + name_suff,  files('test_frame_warp_mouse.cpp'),
+    include_directories : util_include_path,
+    win_subsystem : 'console')
+test('frame_warp_mouse_' + name_suff, frame_warp_mouse_exe)
+tests += frame_warp_mouse_exe
+
+# Remix API Serializing Test
 write_name = 'test_remix_api_write'
 write_exe = write_name + '_'  + name_suff
 tests += executable(
