@@ -103,6 +103,9 @@ namespace dxvk {
     void render(const Rc<DxvkContext>&  ctx,  VkExtent2D surfaceSize);
     
     static bool checkHotkeyState(const VirtualKeys& virtKeys, const bool allowContinuousPress = false);
+    // Shows a message in the HUD for a few seconds. A message with the same text replaces the earlier one.
+    // Safe to call from any thread.
+    static void showToast(const std::string& text, const std::string& subText);
 
     void switchMenu(UIType type, bool force = false);
     

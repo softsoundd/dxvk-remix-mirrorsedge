@@ -1199,23 +1199,28 @@ namespace dxvk {
     return screenPercentageForUpscaler(displayWidth, displayHeight);
   }
 
+  // Returns the selected DLSS mode, with Auto resolved from the display height.
+  static DLSSProfile resolveDlssProfile(uint32_t displayHeight) {
+    const DLSSProfile profile = RtxOptions::qualityDLSS();
+    if (profile != DLSSProfile::Auto) {
+      return profile;
+    }
+
+    if (displayHeight == 0 || displayHeight <= 1080) {
+      return DLSSProfile::MaxQuality;
+    } else if (displayHeight < 2160) {
+      return DLSSProfile::Balanced;
+    } else if (displayHeight < 4320) {
+      return DLSSProfile::MaxPerf;
+    } else {
+      return DLSSProfile::UltraPerf;
+    }
+  }
+
   float RtxNgxPassthrough::screenPercentageForUpscaler(uint32_t displayWidth, uint32_t displayHeight) {
     switch (RtxOptions::upscalerType()) {
-    case UpscalerType::DLSS: {
-      DLSSProfile profile = RtxOptions::qualityDLSS();
-      if (profile == DLSSProfile::Auto) {
-        if (displayHeight == 0 || displayHeight <= 1080) {
-          profile = DLSSProfile::MaxQuality;
-        } else if (displayHeight < 2160) {
-          profile = DLSSProfile::Balanced;
-        } else if (displayHeight < 4320) {
-          profile = DLSSProfile::MaxPerf;
-        } else {
-          profile = DLSSProfile::UltraPerf;
-        }
-      }
-
-      switch (profile) {
+    case UpscalerType::DLSS:
+      switch (resolveDlssProfile(displayHeight)) {
       case DLSSProfile::UltraPerf:      return 100.0f / 3.0f;
       case DLSSProfile::MaxPerf:        return 50.0f;
       case DLSSProfile::Balanced:       return 58.0f;
@@ -1223,7 +1228,6 @@ namespace dxvk {
       case DLSSProfile::FullResolution: return 100.0f;
       default:                          return 100.0f;
       }
-    }
     case UpscalerType::NIS:
       switch (RtxOptions::nisPreset()) {
       case NisPreset::Performance: return 50.0f;
@@ -1982,6 +1986,7 @@ namespace dxvk {
     if (!feature.context) {
       m_statusReason = "Context creation failed";
       ONCE(Logger::err("[RTX NGX Passthrough] DLSS context creation failed; presenting the game's unmodified output."));
+      m_device->getCommon()->metaDLSS().handleFeatureFailure("DLSS", resolveDlssProfile(m_displayExtent.height));
       return false;
     }
 
@@ -2025,25 +2030,34 @@ namespace dxvk {
       // The depth keeps the game's convention.
       // Linear HDR uses NGX auto-exposure.
       // A linearized late grade and display-encoded LDR leave auto-exposure off.
-      feature.context->initialize(ctx, inputSize, outputSize,
-                                  contentHDR,
-                                  depthInverted,
-                                  /* autoExposure = */ useAutoExposure,
-                                  /* sharpening = */ false,
-                                  renderPreset,
-                                  perfQuality);
+      feature.created = feature.context->initialize(ctx, inputSize, outputSize,
+                                                    contentHDR,
+                                                    depthInverted,
+                                                    /* autoExposure = */ useAutoExposure,
+                                                    /* sharpening = */ false,
+                                                    renderPreset,
+                                                    perfQuality);
 
-      m_dlssInitCount++;
-      m_activeRenderPreset = static_cast<int>(renderPreset);
+      if (feature.created) {
+        m_dlssInitCount++;
+        m_activeRenderPreset = static_cast<int>(renderPreset);
 
-      Logger::info(str::format("[RTX NGX Passthrough] DLSS initialized: ", inputSize[0], "x", inputSize[1],
-                               " -> ", outputSize[0], "x", outputSize[1],
-                               (perfQuality == NVSDK_NGX_PerfQuality_Value_DLAA ? " (DLAA)" : " (Super Resolution)"),
-                               ", render preset ", renderPresetToString(renderPreset),
-                               (linearizeLateInput ? ", linearized grade"
-                                                   : contentHDR ? ", linear HDR input"
-                                                                 : ", LDR input"),
-                               (depthInverted ? ", inverted depth" : "")));
+        Logger::info(str::format("[RTX NGX Passthrough] DLSS initialized: ", inputSize[0], "x", inputSize[1],
+                                 " -> ", outputSize[0], "x", outputSize[1],
+                                 (perfQuality == NVSDK_NGX_PerfQuality_Value_DLAA ? " (DLAA)" : " (Super Resolution)"),
+                                 ", render preset ", renderPresetToString(renderPreset),
+                                 (linearizeLateInput ? ", linearized grade"
+                                                     : contentHDR ? ", linear HDR input"
+                                                                   : ", LDR input"),
+                                 (depthInverted ? ", inverted depth" : "")));
+      } else {
+        m_device->getCommon()->metaDLSS().handleFeatureFailure("DLSS", resolveDlssProfile(m_displayExtent.height));
+      }
+    }
+
+    if (!feature.created) {
+      m_statusReason = "Feature creation failed";
+      return false;
     }
 
     if (m_dlssLastContentHDR != int(contentHDR)) {
@@ -2137,6 +2151,7 @@ namespace dxvk {
     if (!success) {
       m_statusReason = "Evaluation failed";
       ONCE(Logger::err("[RTX NGX Passthrough] DLSS evaluation failed; presenting the game's unmodified output."));
+      m_device->getCommon()->metaDLSS().handleFeatureFailure("DLSS", resolveDlssProfile(m_displayExtent.height));
       return false;
     }
 

@@ -33,6 +33,20 @@
 
 
 namespace dxvk {
+  const char* dlssProfileToString(DLSSProfile dlssProfile) {
+    switch (dlssProfile) {
+    case DLSSProfile::UltraPerf: return "Ultra Performance";
+    case DLSSProfile::MaxPerf: return "Performance";
+    case DLSSProfile::Balanced: return "Balanced";
+    case DLSSProfile::MaxQuality: return "Quality";
+    case DLSSProfile::Auto: return "Auto";
+    case DLSSProfile::FullResolution: return "Full Resolution";
+    default:
+      assert(false);
+    case DLSSProfile::Invalid: return "Invalid";
+    }
+  }
+
   DxvkDLSS::DxvkDLSS(DxvkDevice* device) : CommonDeviceObject(device) {
     // Feature contexts are created on first use, after asynchronous NGX initialization.
   }
@@ -44,6 +58,28 @@ namespace dxvk {
       m_dlssContext->releaseNGXFeature();
     }
     m_dlssContext = nullptr;
+  }
+
+  void DxvkDLSS::handleFeatureFailure(const char* pFeatureName, DLSSProfile currentProfile) const {
+    // Ultra Performance needs the least memory, so it is tried before giving up on the upscaler.
+    std::string action;
+
+    // The DLSS preset reapplies its upscaler and mode every frame, so either change switches it to Custom.
+    if (RtxOptions::dlssPreset() == DlssPreset::On) {
+      RtxOptions::dlssPreset.setDeferred(DlssPreset::Custom);
+    }
+
+    if (currentProfile != DLSSProfile::UltraPerf) {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in ", dlssProfileToString(currentProfile), " mode. Retrying in Ultra Performance mode."));
+      RtxOptions::qualityDLSS.setDeferred(DLSSProfile::UltraPerf);
+      action = str::format("Remix lowered the DLSS mode from ", dlssProfileToString(currentProfile), " to Ultra Performance.");
+    } else {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in Ultra Performance mode. Switching to TAA-U."));
+      RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
+      action = "Remix switched the upscaler to TAA-U.";
+    }
+
+    showNGXFeatureFailure(m_device, str::format(pFeatureName, " failed to start"), action);
   }
 
   template<>

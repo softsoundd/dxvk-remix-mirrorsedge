@@ -41,6 +41,9 @@ namespace dxvk {
     Invalid
   };
 
+  // Returns the mode's name as the Remix menu shows it.
+  const char* dlssProfileToString(DLSSProfile dlssProfile);
+
   class DxvkDLSS : public CommonDeviceObject, public RtxPass {
   public:
     // Note: Values must match NVSDK_NGX_DLSS_Hint_Render_Preset in nvsdk_ngx_defs.h.
@@ -81,6 +84,11 @@ namespace dxvk {
     void setSetting(const uint32_t displaySize[2], const DLSSProfile profile, uint32_t outRenderSize[2]);
 
     void onDestroy();
+
+    // Lowers the DLSS mode to Ultra Performance from the next frame, and tells the user which feature failed.
+    // Switches the upscaler to TAA-U instead when the feature failed at Ultra Performance.
+    // currentProfile is the mode the feature failed in, with Auto already resolved.
+    void handleFeatureFailure(const char* pFeatureName, DLSSProfile currentProfile) const;
 
     RTX_OPTION_ARGS("rtx.dlss", DLSSPreset, preset, DLSSPreset::Default,
                     "Render preset for DLSS Super Resolution. Default = 0 (DLSS picks the best preset), J = 10, K = 11, L = 12, M = 13.",
