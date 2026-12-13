@@ -817,7 +817,11 @@ namespace dxvk {
       Failed,
     };
     NgxSettingsProbeState m_ngxSettingsProbeState = NgxSettingsProbeState::Idle;
-    uint32_t m_ngxSettingsProbeStartFrame = 0;
+
+    // These count the probe's scene frames that missed the driven viewport, and hold the last one counted.
+    uint32_t m_ngxSettingsProbeSceneFrames = 0;
+    uint32_t m_ngxSettingsProbeLastSceneFrame = UINT32_MAX;
+
     float m_ngxSettingsProbeValue = 0.0f;
     std::vector<uintptr_t> m_ngxRejectedSettingsCandidates;
 
@@ -935,7 +939,7 @@ namespace dxvk {
     void locateNgxPassthroughGameSettings();
     void restoreNgxGameSettingsRedirects();
     bool writeNgxScreenPercentageShadow(float screenPercentage);
-    void mirrorNgxLiveScreenPercentage();
+    bool mirrorNgxLiveScreenPercentage();
     void updateNgxSettingsProbe();
 
     // True while the runtime, rather than the engine, owns the final reduced-subrect upscale.

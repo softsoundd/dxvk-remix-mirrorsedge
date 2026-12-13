@@ -2878,7 +2878,7 @@ namespace dxvk {
     // driving this value and watching the game's own scene viewport respond. Above the 50%
     // floor the camera gate falls back to while ScreenPercentage is still unknown.
     constexpr float kNgxScreenPercentageProbeValue = 75.0f;
-    constexpr uint32_t kNgxScreenPercentageProbeFrames = 240;
+    constexpr uint32_t kNgxScreenPercentageProbeSceneFrames = 240;
     constexpr int32_t kNgxScreenPercentageProbeTolerance = 16;
 
     // How long an engine-owned upscale may stay missing before the runtime takes over.
@@ -3099,7 +3099,18 @@ namespace dxvk {
              memoryInfo.Protect == protection;
     }
 
-    // Restore the exact pre-write Protect (WRITECOPY pages cannot always regain it).
+    // Copy-on-write pages, such as Mirror's Edge Tweaks' code caves, stay private read-write after their first write.
+    DWORD ngxRestorableProtection(DWORD protection) {
+      switch (protection) {
+      case PAGE_EXECUTE_WRITECOPY:
+        return PAGE_EXECUTE_READWRITE;
+      case PAGE_WRITECOPY:
+        return PAGE_READWRITE;
+      default:
+        return protection;
+      }
+    }
+
     bool ngxWriteCodeOperand(HANDLE process, NgxOperandRedirect& redirect) {
       if (!redirect.originalProtectionKnown) {
         MEMORY_BASIC_INFORMATION memoryInfo = {};
@@ -3130,11 +3141,12 @@ namespace dxvk {
         ::FlushInstructionCache(
           process, reinterpret_cast<LPCVOID>(redirect.address),
           sizeof(redirect.redirected));
+      const DWORD targetProtection = ngxRestorableProtection(redirect.originalProtection);
       const bool restoredProtection =
         ngxRestoreCodeProtection(
-          process, redirect.address, redirect.originalProtection) &&
+          process, redirect.address, targetProtection) &&
         ngxCodeProtectionMatches(
-          process, redirect.address, redirect.originalProtection);
+          process, redirect.address, targetProtection);
       return wrote && flushed && restoredProtection;
     }
 
@@ -3156,11 +3168,12 @@ namespace dxvk {
         ::FlushInstructionCache(
           process, reinterpret_cast<LPCVOID>(redirect.address),
           sizeof(uint32_t));
+      const DWORD targetProtection = ngxRestorableProtection(redirect.originalProtection);
       const bool protectionRestored =
         ngxRestoreCodeProtection(
-          process, redirect.address, redirect.originalProtection) &&
+          process, redirect.address, targetProtection) &&
         ngxCodeProtectionMatches(
-          process, redirect.address, redirect.originalProtection);
+          process, redirect.address, targetProtection);
       uint32_t verified = 0;
       return wrote && flushed && protectionRestored &&
              ngxReadProcessExact(process, redirect.address, verified) &&
@@ -3279,10 +3292,8 @@ namespace dxvk {
       size_t appliedByCategory[size_t(NgxOperandCategory::Count)] = {};
     };
 
-    // Per-site tolerance: a site that cannot be written, or that cannot regain its original page
-    // protection afterwards (WRITECOPY pages do not always come back), is rolled back and left
-    // stock instead of failing the whole set. Whether the sites that did land are sufficient is
-    // settled by the behavioural probe rather than guessed at here.
+    // A site that cannot be written or have its protection restored is rolled back instead of failing the whole set.
+    // The behavioural probe settles whether the sites that did land are sufficient.
     NgxOperandApplyResult ngxApplyOperandRedirects(
         HANDLE process,
         std::vector<NgxOperandRedirect>& redirects,
@@ -4467,7 +4478,7 @@ namespace dxvk {
     return m_ngxGameSettingsRedirectsValid && m_ngxRuntimeOwnedUpscale;
   }
 
-  void D3D9Rtx::mirrorNgxLiveScreenPercentage() {
+  bool D3D9Rtx::mirrorNgxLiveScreenPercentage() {
     float liveScreenPercentage = 0.0f;
     int32_t liveUpscale = 0;
     bool rollbackVerified = true;
@@ -4504,6 +4515,7 @@ namespace dxvk {
       (mirrored && std::isfinite(liveScreenPercentage) && liveScreenPercentage > 0.0f)
         ? liveScreenPercentage
         : 0.0f;
+    return mirrored;
   }
 
   bool D3D9Rtx::writeNgxScreenPercentageShadow(float screenPercentage) {
@@ -4557,13 +4569,21 @@ namespace dxvk {
       }
     }
 
-    if (m_ue3FrameCounter - m_ngxSettingsProbeStartFrame < kNgxScreenPercentageProbeFrames)
+    // Only frames that draw the scene can disprove a candidate, so movies such as the startup movie do not count.
+    // applyNgxPassthroughScreenPercentage calls this more than once a frame, so each frame counts once.
+    if (!m_ngxSceneViewportValid || m_ngxSettingsProbeLastSceneFrame == m_ue3FrameCounter) {
       return;
+    }
+
+    m_ngxSettingsProbeLastSceneFrame = m_ue3FrameCounter;
+    if (++m_ngxSettingsProbeSceneFrames < kNgxScreenPercentageProbeSceneFrames) {
+      return;
+    }
 
     Logger::warn(str::format(
       "[RTX NGX Passthrough] The candidate ScreenPercentage at 0x", std::hex,
-      m_ngxScreenPercentageRemoteAddr, std::dec, " did not move the game's scene viewport within ",
-      kNgxScreenPercentageProbeFrames, " frames; rejecting it."));
+      m_ngxScreenPercentageRemoteAddr, std::dec, " did not move the game's scene viewport over ",
+      kNgxScreenPercentageProbeSceneFrames, " frames that drew the scene; rejecting it."));
 
     m_ngxSettingsProbeState = NgxSettingsProbeState::Failed;
     m_ngxRejectedSettingsCandidates.push_back(m_ngxScreenPercentageRemoteAddr);
@@ -4608,8 +4628,7 @@ namespace dxvk {
 
     // A retained partial transaction is mirrored but never driven.
     if (!m_ngxGameSettingsRedirectsValid || !driving) {
-      // A probe interrupted by driving being switched off would otherwise run out its frame
-      // budget while nothing is being driven, and reject a candidate it never tested.
+      // Switching driving off abandons a probe, so the request when driving resumes decides whether another starts.
       if (m_ngxSettingsProbeState == NgxSettingsProbeState::Pending)
         m_ngxSettingsProbeState = NgxSettingsProbeState::Idle;
 
@@ -4648,7 +4667,8 @@ namespace dxvk {
       }
 
       m_ngxSettingsProbeState = NgxSettingsProbeState::Pending;
-      m_ngxSettingsProbeStartFrame = m_ue3FrameCounter;
+      m_ngxSettingsProbeSceneFrames = 0;
+      m_ngxSettingsProbeLastSceneFrame = UINT32_MAX;
       // Probing at the target itself avoids a blip whenever the selected preset is reduced.
       m_ngxSettingsProbeValue = screenPercentage < 90.0f
         ? screenPercentage
@@ -4659,6 +4679,18 @@ namespace dxvk {
     }
 
     if (m_ngxSettingsProbeState == NgxSettingsProbeState::Pending) {
+      // A request back at the game's own value leaves the probe nothing to verify.
+      float liveScreenPercentage = 0.0f;
+      const bool requestMatchesLive =
+        ngxReadProcessExact(m_ngxGameProcess, m_ngxScreenPercentageRemoteAddr, liveScreenPercentage) &&
+        std::fabs(screenPercentage - liveScreenPercentage) < 0.5f;
+      if (requestMatchesLive && mirrorNgxLiveScreenPercentage()) {
+        m_ngxSettingsProbeState = NgxSettingsProbeState::Idle;
+        Logger::info("[RTX NGX Passthrough] Stopped verifying the game-settings redirects. "
+                     "The selected mode matches the game's own ScreenPercentage.");
+        return;
+      }
+
       updateNgxSettingsProbe();
       if (m_ngxSettingsProbeState == NgxSettingsProbeState::Pending) {
         if (writeNgxScreenPercentageShadow(m_ngxSettingsProbeValue))
