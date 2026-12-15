@@ -165,9 +165,6 @@
 #define GBUFFER_BINDING_SPARSE_LAYER_TRANSMITTANCE_OUTPUT                       164
 #define GBUFFER_BINDING_SPARSE_PSR_TRANSMITTANCE_OUTPUT                         165
 
-// Kept clear of the slots above, which grow one at a time.
-#define GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT                            190
-
 #define GBUFFER_MIN_BINDING                         GBUFFER_BINDING_LINEAR_WRAP_SAMPLER
 
 #if GBUFFER_MIN_BINDING <= COMMON_MAX_BINDING

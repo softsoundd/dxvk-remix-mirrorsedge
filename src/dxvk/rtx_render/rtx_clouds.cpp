@@ -691,7 +691,6 @@ namespace dxvk {
       m_glossyHistory[i] = Resources::createImageResource(ctx, i == 0 ? "Cloud Glossy Layer 0" : "Cloud Glossy Layer 1", size, VK_FORMAT_R32G32B32A32_UINT);
     }
     m_glossyRay = Resources::createImageResource(ctx, "Cloud Glossy Sky Rays", size, VK_FORMAT_R32G32_UINT);
-    m_missForeground = Resources::createImageResource(ctx, "Cloud Sky Miss Foreground", size, VK_FORMAT_R16G16B16A16_SFLOAT);
     m_screenExtent = size;
     m_screenHistoryValid = false;
     m_glossyHistoryValid = false;
@@ -730,7 +729,7 @@ namespace dxvk {
            &m_diffusionFluence[0], &m_diffusionFluence[1], &m_skyApInScatter, &m_skyApTransmittance, &m_skySh, &m_skyShParts,
            &m_phaseLut, &m_phaseCdf, &m_shadowMap, &m_dome[0], &m_dome[1], &m_layer[0], &m_layer[1], &m_layerAge[0],
            &m_layerAge[1], &m_compositeLayer, &m_reflection[0], &m_reflection[1], &m_glossyRay,
-           &m_glossyHistory[0], &m_glossyHistory[1], &m_missForeground }) {
+           &m_glossyHistory[0], &m_glossyHistory[1] }) {
       resource->reset();
     }
     m_detailNoiseMipViews.clear();
@@ -1010,17 +1009,6 @@ namespace dxvk {
     ensureDome(ctx, tier.domeWidth);
     // This runs before the arguments are built, because a resize clears their history flags.
     ensureScreenResources(ctx, renderExtent);
-
-    // The G-buffer writes the miss foreground only where something lies in front of the sky.
-    {
-      VkClearColorValue noForeground = {};
-      noForeground.float32[3] = 1.0f;
-      VkImageSubresourceRange subRange = {};
-      subRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-      subRange.levelCount = 1;
-      subRange.layerCount = 1;
-      ctx->clearColorImage(m_missForeground.image, noForeground, subRange);
-    }
 
     CloudArgs args = buildArgs(atmosphere, camera, renderExtent, debugView);
 

@@ -246,8 +246,8 @@ namespace dxvk {
                "Physical Atmosphere only. Scales sun×ground-albedo upward lobe injected into froxel SH (cheap bounce approx, not GI).",
                args.minValue = 0.0f, args.maxValue = 2.0f);
     RTX_OPTION_ARGS("rtx.volumetrics", float, fogSkyAttenuationPower, 0.65f,
-               "Physical Atmosphere only. Softens volume transmittance on primary-miss SharedRadiance under optically thick fog.\n"
-               "Effective power lerps from 1 (full Beer) toward this value as optical depth grows. 1 = never soften.",
+               "Physical Atmosphere only. Softens how much thick fog dims the sky, so the sky still shows through it.\n"
+               "The fog's transmittance is raised to a power that moves from 1 toward this value as the fog's optical depth grows. 1 never softens it.",
                args.minValue = 0.05f, args.maxValue = 2.0f);
     RTX_OPTION_ARGS("rtx.volumetrics", float, fogSunFireflyScale, 4.0f,
                "Physical Atmosphere only. Multiplies froxel firefly luminance threshold for distant lights so sun shafts are less clipped.",

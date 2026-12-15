@@ -188,7 +188,6 @@ namespace dxvk {
         RW_TEXTURE2D(GBUFFER_BINDING_PRIMARY_SPECULAR_ALBEDO_DLSSRR_OUTPUT)
         RW_TEXTURE2D(GBUFFER_BINDING_PRIMARY_WORLD_POSITION_COMPACTED_OUTPUT)
         RW_TEXTURE2D(GBUFFER_BINDING_PRIMARY_WORLD_SHADING_NORMAL_DENSE_OUTPUT)
-        RW_TEXTURE2D(GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT)
         RW_TEXTURE2D(GBUFFER_BINDING_SPARSE_DISOCCLUSION_OUTPUT)
         RW_TEXTURE2D(GBUFFER_BINDING_SPARSE_GUIDE_LINEAR_VIEW_Z_OUTPUT)
         RW_TEXTURE2D(GBUFFER_BINDING_SPARSE_LAYER_TRANSMITTANCE_OUTPUT)
@@ -895,9 +894,6 @@ namespace dxvk {
         ? rtOutput.m_primaryWorldShadingNormalDense.view
         : nullptr, nullptr);
     ctx->bindResourceView(GBUFFER_BINDING_DLSS_NR_CONTROL_MASK_OUTPUT, rtOutput.m_controlMask.view, nullptr);
-
-    // Null while the clouds are off, where the shader skips it (cloudArgs.enabled).
-    ctx->bindResourceView(GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT, ctx->getClouds().getMissForegroundView(), nullptr);
 
     // Sparse rendering's disocclusion test reads the farthest depth each pixel saw in recent frames, and the full pass writes this frame's guide linear view Z.
     // These exist only in Importance mode.

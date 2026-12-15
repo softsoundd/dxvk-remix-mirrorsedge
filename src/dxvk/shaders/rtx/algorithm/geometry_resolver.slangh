@@ -2596,9 +2596,7 @@ void geometryResolverVertex(
   // Output a miss
   if (!rayInteractionHasHit(rayInteraction))
   {
-    // Physical Atmosphere only. Skybox rasterization and dome lights are composited from the
-    // full resolution sky matte in applySkyContribution() instead, so adding them here as well
-    // would double count the sky on primary misses.
+    // Composite adds the sky in applySkyContribution(), so only the radiance caches take it here.
     bool isSkyRadianceValid = false;
     vec3 skyRadiance = vec3(0.0f);
 #ifdef ATMOSPHERE_AVAILABLE
@@ -2609,18 +2607,6 @@ void geometryResolverVertex(
       // The camera ray never runs NEE, so the sun disc has to come from the environment here.
       skyRadiance += evalSunDisk(ray.direction, AtmosphereTransmittanceLut, cb.atmosphereArgs, cb.isZUp != 0);
       isSkyRadianceValid = true;
-
-      // The cloud layer composites between the sky and whatever this ray passed through before reaching it.
-      // Pixels with nothing in front keep the value RtxClouds clears them to.
-      // The lean pass binds the full resolution image, so only the full pass writes it.
-      if (!GBUFFER_FEATURE_LEAN && cb.cloudArgs.enabled &&
-          (any(geometryResolverState.radiance != 0.0f) || any(vec3(geometryResolverState.attenuation) != 1.0f)))
-      {
-        CloudMissForeground[geometryResolverState.pixelCoordinate] = vec4(
-          geometryResolverState.radiance, calcBt709Luminance(vec3(geometryResolverState.attenuation)));
-      }
-
-      geometryResolverState.radiance += skyRadiance * vec3(geometryResolverState.attenuation);
     }
 #endif
 

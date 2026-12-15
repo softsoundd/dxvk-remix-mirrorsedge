@@ -717,6 +717,15 @@ void applyVolumetricLighting(
   radianceOutput += remodulatedTotalSecondaryRadiance * volumeAttenuation;
 }
 
+// Returns what a cloud layer along a direction adds to the sky behind it, which is the sky-view LUT's alone.
+// The layer adds its own light and the sun's through it, and covers part of the sky.
+vec3 evalCloudOverSky(vec4 cloudLayer, vec3 worldDirection, vec3 sky)
+{
+  const float transmittance = saturate(cloudLayer.a);
+  const vec3 sun = evalSunDisk(worldDirection, AtmosphereTransmittanceLut, cb.atmosphereArgs, cb.atmosphereArgs.isZUp != 0);
+  return max(cloudLayer.rgb, vec3(0.0f)) + sun * transmittance - sky * (1.0f - transmittance);
+}
+
 // Returns the sky radiance it added.
 vec3 applySkyContribution(
   uint2 pixelCoordinate,
@@ -724,16 +733,23 @@ vec3 applySkyContribution(
   bool primaryMiss,
   float radianceScale,
   vec3 volumeAttenuation,
-  inout vec3 radianceOutput)
+  inout vec3 radianceOutput,
+  // Holds the cloud layer in front of the sky, as premultiplied radiance and transmittance. Only the atmosphere sky uses it.
+  vec4 cloudLayer = vec4(0.0f, 0.0f, 0.0f, 1.0f))
 {
-  // A zero scale marks an inactive sparse miss, whose sky comes from ray reconstruction.
-  if (!primaryMiss || radianceScale == 0.f)
+  // The atmosphere sky is resolved at every pixel, so it takes no sparse scale.
+  // The camera ray never runs NEE, so the sun disc has to come from the environment here.
+  if (primaryMiss && cb.volumeArgs.physicalAtmosphereEnabled)
   {
-    return vec3(0.0f);
+    const vec3 direction = primaryRayDirections.worldDirection;
+    const vec3 sky = sampleSkyViewLutRadiance(AtmosphereSkyViewLut, direction, cb.atmosphereArgs, cb.atmosphereArgs.isZUp != 0);
+    const vec3 skyContribution = (sky + evalCloudOverSky(cloudLayer, direction, sky)) * volumeAttenuation;
+    radianceOutput += skyContribution;
+    return skyContribution;
   }
 
-  // Physical Atmosphere sky is already in SharedRadiance — skip SkyMatte/SkyLight.
-  if (cb.volumeArgs.physicalAtmosphereEnabled)
+  // A zero scale marks an inactive sparse miss, whose sky comes from ray reconstruction.
+  if (!primaryMiss || radianceScale == 0.f)
   {
     return vec3(0.0f);
   }
@@ -920,15 +936,28 @@ float calculateVolumetricRadianceScale(uint2 pixelCoordinate, bool pixelIsActive
   return calculateRadianceScaleFromSamplingRate(SparseRenderingPixelSamplingRate[pixelCoordinate], cb.sparseRenderingArgs);
 }
 
-// What a cloud layer along a direction makes of the sky a PSR miss took there, the sky-view LUT's alone
-// (geometry_resolver.slangh): its own light and the sun's through it, less the sky it covers.
+// Returns what a cloud layer adds to the sky a PSR miss took. That sky is the sky-view LUT's alone (geometry_resolver.slangh).
 vec3 evalCloudOverMissSky(vec4 cloudLayer, vec3 worldDirection)
 {
-  const bool isZUp = cb.atmosphereArgs.isZUp != 0;
-  const float transmittance = saturate(cloudLayer.a);
-  const vec3 sky = sampleSkyViewLutRadiance(AtmosphereSkyViewLut, worldDirection, cb.atmosphereArgs, isZUp);
-  const vec3 sun = evalSunDisk(worldDirection, AtmosphereTransmittanceLut, cb.atmosphereArgs, isZUp);
-  return max(cloudLayer.rgb, vec3(0.0f)) + sun * transmittance - sky * (1.0f - transmittance);
+  const vec3 sky = sampleSkyViewLutRadiance(AtmosphereSkyViewLut, worldDirection, cb.atmosphereArgs, cb.atmosphereArgs.isZUp != 0);
+  return evalCloudOverSky(cloudLayer, worldDirection, sky);
+}
+
+// Returns how much the froxel volumetrics attenuate the sky, given their transmittance along the ray.
+// Under Physical Atmosphere, the attenuation softens as the optical depth grows (fogSkyAttenuationPower).
+vec3 calculateSkyVolumeAttenuation(vec3 volumeAttenuation)
+{
+  if (!cb.volumeArgs.physicalAtmosphereEnabled)
+  {
+    return volumeAttenuation;
+  }
+
+  const float3 T = max(volumeAttenuation, vec3(1e-6f));
+  const float avgT = (T.x + T.y + T.z) * (1.0f / 3.0f);
+  const float opticalDepth = -log(avgT);
+  const float softAmount = saturate(opticalDepth / 2.0f);
+  const float skyPower = lerp(1.0f, max(cb.volumeArgs.fogSkyAttenuationPower, 1e-3f), softAmount);
+  return pow(T, skyPower);
 }
 
 vec4 compositeResult(
@@ -1036,12 +1065,10 @@ vec4 compositeResult(
   vec3 radianceOutput;
   vec3 sharedFinalOutput;
 
-  // Primary misses only carry sky in SharedRadiance when the atmosphere supplied it; skybox and
-  // dome light misses are composited later from the sky matte and must stay pre-attenuated.
   const bool primarySkyMiss = primaryMiss
     && cb.volumeArgs.physicalAtmosphereEnabled;
 
-  // The GBuffer resolves that sky at every pixel, active or not, so what composites over it stays at full scale too.
+  // The atmosphere sky is resolved at every pixel, active or not, so what composites over it stays at full scale too.
   const float radianceScale = primarySkyMiss ? 1.0f : calculateRadianceScale(pixelCoordinate, pixelIsActive, primaryMiss);
   const float volumetricRadianceScale = calculateVolumetricRadianceScale(pixelCoordinate, pixelIsActive, primaryMiss);
 
@@ -1079,25 +1106,15 @@ vec4 compositeResult(
     sampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
   }
 
-  // SharedRadiance on a primary HIT is pre-attenuated. On a MISS it holds sky without
-  // froxel volumetrics yet — apply volumeAttenuation so sky and geometry share fog.
-  // Soften under Physical Atmosphere as OD grows (fogSkyAttenuationPower).
-  // PSR forces primaryMiss=false even for reflection sky; treat that like a miss here.
+  // SharedRadiance is pre-attenuated, except for the sky a PSR mirror reflects, which still needs the froxel volumetrics.
+  // That sky and the sky added at a primary miss below take the sky's attenuation.
+  // PSR sets primaryMiss to false even when its reflection reaches the sky, so that case is detected here.
   const bool psrReflectionSkyMiss = geometryFlags.performPSRR
     && !geometryFlags.secondarySurfaceMask
     && psrReflectionSegmentSigned < 0.0f;
-  const bool attenuateSharedAsSky = primarySkyMiss || psrReflectionSkyMiss;
-  vec3 skyVolumeAttenuation = volumeAttenuation;
-  if (attenuateSharedAsSky && cb.volumeArgs.physicalAtmosphereEnabled)
-  {
-    const float3 T = max(volumeAttenuation, vec3(1e-6f));
-    const float avgT = (T.x + T.y + T.z) * (1.0f / 3.0f);
-    const float opticalDepth = -log(avgT);
-    const float softAmount = saturate(opticalDepth / 2.0f);
-    const float skyPower = lerp(1.0f, max(cb.volumeArgs.fogSkyAttenuationPower, 1e-3f), softAmount);
-    skyVolumeAttenuation = pow(T, skyPower);
-  }
-  radianceOutput += attenuateSharedAsSky ? (sharedRadiance * skyVolumeAttenuation) : sharedRadiance;
+  const bool skyBehindVolume = primarySkyMiss || psrReflectionSkyMiss;
+  const vec3 skyVolumeAttenuation = skyBehindVolume ? calculateSkyVolumeAttenuation(volumeAttenuation) : volumeAttenuation;
+  radianceOutput += psrReflectionSkyMiss ? (sharedRadiance * skyVolumeAttenuation) : sharedRadiance;
 
   // Applied before the sky so it only affects geometry; the sky already carries its full column.
   // Only PSR content is entirely reflected, so only it gets the reflected segment; a reflection the
@@ -1110,14 +1127,14 @@ vec4 compositeResult(
     psrMirrorPosition, psrReflectionDirection, psrReflectedGeometry ? psrReflectionSegmentSigned : 0.0f, primaryAttenuation,
     radianceOutput, aerialPerspectiveTransmittance);
 
-  // The cloud layer lies behind the froxel fog and in front of whatever the pixel shows, the screen pass having
-  // stopped each ray there, so the fog's in-scatter F stays on top: F + T_cloud (radiance - F) + T_fog C.
-  // A sky miss's radiance E gathered before the sky (world space UI, particles) stays on top as well,
-  // with the layer behind its transmittance A: F + T_fog E + T_cloud (radiance - F - T_fog E) + T_fog A C.
-  // A PSR chain whose miss the screen pass marched instead (a mirror's or glass's first reflection, the sky straight
-  // through glass) has its sky replaced in place: by the clouds and the sun through them, at the chain's
-  // attenuation the PSR resolver stored and through the fog and air its sky was seen through.
+  // The cloud layer lies behind the froxel fog and in front of whatever the pixel shows, since the screen pass stopped each ray there.
+  // The fog's in-scatter F therefore stays on top: F + T_cloud (radiance - F) + T_fog C.
+  // At a primary sky miss, the layer covers only the sky, so applySkyContribution() lays it over the sky.
+  // The screen pass marches some PSR chains' misses instead: a mirror's or glass's first reflection, and the sky straight through glass.
+  // Composite replaces their sky in place with the clouds and the sun through them.
+  // The replacement takes the chain's attenuation, which the PSR resolver stored, and the fog and air its sky was seen through.
   float cloudLayerTransmittance = 1.0f;
+  vec4 skyCloudLayer = vec4(0.0f, 0.0f, 0.0f, 1.0f);
   if (cb.cloudArgs.enabled && cb.volumeArgs.physicalAtmosphereEnabled)
   {
     const bool cloudsMarchedPerPixel = (cb.cloudArgs.flags & CLOUD_FLAG_PSR_REFLECTIONS) != 0;
@@ -1125,7 +1142,7 @@ vec4 compositeResult(
       && primaryLinearViewZ == cb.primaryDirectMissLinearViewZ;
     const vec4 cloudLayer = CloudLayer[pixelCoordinate];
     const vec3 fogInScatter = volumetricPreintegratedRadiance * volumetricRadianceScale;
-    const vec3 fogTransmittance = attenuateSharedAsSky ? skyVolumeAttenuation : volumeAttenuation;
+    const vec3 fogTransmittance = skyBehindVolume ? skyVolumeAttenuation : volumeAttenuation;
 
     if (cloudsMarchedPerPixel && psrReflectionSkyMiss)
     {
@@ -1151,31 +1168,24 @@ vec4 compositeResult(
     else
     {
       cloudLayerTransmittance = saturate(cloudLayer.a);
-      // Sparse misses carry their sky at the sampling rate's scale, and the clouds over it follow.
-      const float cloudRadianceScale = primaryMiss ? radianceScale : 1.0f;
-      vec3 behindLayer = radianceOutput - fogInScatter;
-      vec3 foregroundRadiance = vec3(0.0f);
-      float foregroundTransmittance = 1.0f;
-      if (primarySkyMiss)
+      // The sky added below lies behind the layer too, both at a miss and where a distant surface fades into it.
+      skyCloudLayer = cloudLayer;
+      if (!primarySkyMiss)
       {
-        const vec4 missForeground = CloudMissForeground[pixelCoordinate];
-        foregroundRadiance = fogTransmittance * missForeground.rgb;
-        foregroundTransmittance = missForeground.a;
-        behindLayer = max(behindLayer - foregroundRadiance, vec3(0.0f));
+        radianceOutput = fogInScatter + (radianceOutput - fogInScatter) * cloudLayerTransmittance
+          + fogTransmittance * max(cloudLayer.rgb, vec3(0.0f));
       }
-      radianceOutput = fogInScatter + foregroundRadiance + behindLayer * cloudLayerTransmittance
-        + fogTransmittance * max(cloudLayer.rgb, vec3(0.0f)) * cloudRadianceScale * foregroundTransmittance;
     }
   }
 
   // Add sky radiance
   // Foreground particles transmit only part of the sky behind them.
-  const vec3 skyAttenuation = primaryMiss ? volumeAttenuation * unpackAttenuation(PrimarySkyAttenuation[pixelCoordinate]) : volumeAttenuation;
-  // Under sparse miss composition, the sky and the fog at a miss are sampled.
+  const vec3 skyAttenuation = primaryMiss ? skyVolumeAttenuation * unpackAttenuation(PrimarySkyAttenuation[pixelCoordinate]) : volumeAttenuation;
+  // Under sparse miss composition, the sky and the fog at a miss are sampled. The atmosphere sky is resolved at every pixel, so it is not.
   const bool isSparseMiss = primaryMiss && cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition;
   const vec3 skyContribution =
-    applySkyContribution(pixelCoordinate, primaryRayDirections, primaryMiss, radianceScale, skyAttenuation, radianceOutput);
-  if (isSparseMiss)
+    applySkyContribution(pixelCoordinate, primaryRayDirections, primaryMiss, radianceScale, skyAttenuation, radianceOutput, skyCloudLayer);
+  if (isSparseMiss && !primarySkyMiss)
   {
     sampledRadiance += skyContribution;
   }
@@ -1195,10 +1205,10 @@ vec4 compositeResult(
       vec3 skyRadiance = foregroundRadiance + volumetricPreintegratedRadiance * volumetricRadianceScale;
       // The sky is attenuated as infinitely distant, as at primary misses.
       const VolumeDefinitionCamera volumeCamera = cb.volumeArgs.cameras[froxelVolumeMain];
-      const vec3 skyVolumeAttenuation = volumeAttenuation * calcVolumetricAttenuation(
-        cb.volumeArgs, volumeCamera, true, 0.0f, worldToTranslatedWorld(volumeCamera, worldPosition), primaryRayDirections.worldDirection);
+      const vec3 skyVolumeAttenuation = calculateSkyVolumeAttenuation(volumeAttenuation * calcVolumetricAttenuation(
+        cb.volumeArgs, volumeCamera, true, 0.0f, worldToTranslatedWorld(volumeCamera, worldPosition), primaryRayDirections.worldDirection));
       const vec3 fadedSkyContribution =
-        applySkyContribution(pixelCoordinate, primaryRayDirections, true, radianceScale, skyVolumeAttenuation * foregroundTransmission, skyRadiance);
+        applySkyContribution(pixelCoordinate, primaryRayDirections, true, radianceScale, skyVolumeAttenuation * foregroundTransmission, skyRadiance, skyCloudLayer);
       radianceOutput = lerp(radianceOutput, skyRadiance, fade);
 
       // The sampled part fades toward the sky's own sampled part, as the misses above count it.
@@ -1207,7 +1217,7 @@ vec4 compositeResult(
       {
         skySampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
       }
-      if (cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition)
+      if (cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition && !cb.volumeArgs.physicalAtmosphereEnabled)
       {
         skySampledRadiance += fadedSkyContribution;
       }

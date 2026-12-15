@@ -264,10 +264,6 @@ RWTexture2D<float4> PrimaryWorldPositionWorldTriangleNormalCompacted;
 layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_WORLD_SHADING_NORMAL_DENSE_OUTPUT)
 RWTexture2D<uint> PrimaryWorldShadingNormalDense;
 
-// Holds what primary rays passed through before reaching the sky. See RtxClouds::m_missForeground.
-layout(rgba16f, binding = GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT)
-RWTexture2D<float4> CloudMissForeground;
-
 // The lean pass binds its quarter resolution mask here, and the full pass the full resolution one. See writesDisocclusion.
 layout(r8, binding = GBUFFER_BINDING_SPARSE_DISOCCLUSION_OUTPUT)
 RWTexture2D<float> SparseDisocclusion;
