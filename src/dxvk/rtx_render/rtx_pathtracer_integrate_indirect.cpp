@@ -252,8 +252,10 @@ namespace dxvk {
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_FLAGS_INPUT)
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_MEDIUM_MATERIAL_INDEX_INPUT)
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_TEXTURE_COORD_INPUT)
+        TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT)
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_SURFACE_INDEX_INPUT)
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_SUBSURFACE_DATA_INPUT)
+        TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SHARED_INTEGRATION_SURFACE_PDF_INPUT)
 
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_PRIMARY_CONE_RADIUS_INPUT)
         TEXTURE2D(INTEGRATE_INDIRECT_BINDING_SECONDARY_CONE_RADIUS_INPUT)
@@ -302,6 +304,10 @@ namespace dxvk {
         RW_STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_ACCUMULATION_INPUT_OUTPUT)
         RW_STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_RESOLVED_INPUT_OUTPUT)
         RW_STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_UPDATE_COUNTERS_INPUT_OUTPUT)
+        RW_STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_CELL_OBSERVATIONS_INPUT_OUTPUT)
+        STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_CELL_GUIDANCE_INPUT)
+        STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_CELL_FILTERED_INPUT)
+        RW_STRUCTURED_BUFFER(INTEGRATE_INDIRECT_BINDING_SHARC_CELL_STATE_OUTPUT)
 
         RW_TEXTURE2D(INTEGRATE_INDIRECT_BINDING_INDIRECT_RADIANCE_HIT_DISTANCE_OUTPUT)
         RW_TEXTURE2D(INTEGRATE_INDIRECT_BINDING_REFLECTION_SEGMENT_OUTPUT)
@@ -345,6 +351,7 @@ namespace dxvk {
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA0_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA1_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_INPUT)
+        TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SURFACE_INDEX_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DATA_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DIFFUSION_PROFILE_DATA_INPUT)
@@ -391,6 +398,7 @@ namespace dxvk {
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA0_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA1_INPUT)
         RW_TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_INPUT)
+        RW_TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT)
         RW_TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SURFACE_INDEX_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DATA_INPUT)
         TEXTURE2D(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DIFFUSION_PROFILE_DATA_INPUT)
@@ -602,8 +610,19 @@ namespace dxvk {
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_MEDIUM_MATERIAL_INDEX_INPUT, rtOutput.m_sharedMediumMaterialIndex.view, nullptr);
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_TEXTURE_COORD_INPUT, rtOutput.m_sharedTextureCoord.view, nullptr);
+    ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT,
+      MaterialOptions::enableUvBoundsLooping()
+        ? rtOutput.m_sharedTextureCoordBounds.view
+        : nullptr,
+      nullptr);
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_SURFACE_INDEX_INPUT, rtOutput.m_sharedSurfaceIndex.view(Resources::AccessType::Read), nullptr);
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_SUBSURFACE_DATA_INPUT, rtOutput.m_sharedSubsurfaceData.view, nullptr);
+    ctx->bindResourceView(
+      INTEGRATE_INDIRECT_BINDING_SHARED_INTEGRATION_SURFACE_PDF_INPUT,
+      RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC
+        ? rtOutput.m_sharedIntegrationSurfacePdf.view(Resources::AccessType::Read)
+        : nullptr,
+      nullptr);
 
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_PRIMARY_CONE_RADIUS_INPUT, rtOutput.m_primaryConeRadius.view, nullptr);
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SECONDARY_CONE_RADIUS_INPUT, rtOutput.m_secondaryConeRadius.view(Resources::AccessType::Read), nullptr);
@@ -745,6 +764,11 @@ namespace dxvk {
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA0_INPUT, rtOutput.m_sharedMaterialData0.view, nullptr);
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_MATERIAL_DATA1_INPUT, rtOutput.m_sharedMaterialData1.view, nullptr);
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_INPUT, rtOutput.m_sharedTextureCoord.view, nullptr);
+    ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT,
+      MaterialOptions::enableUvBoundsLooping()
+        ? rtOutput.m_sharedTextureCoordBounds.view
+        : nullptr,
+      nullptr);
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_SURFACE_INDEX_INPUT, rtOutput.m_sharedSurfaceIndex.view(Resources::AccessType::Read), nullptr);
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DATA_INPUT, rtOutput.m_sharedSubsurfaceData.view, nullptr);
     ctx->bindResourceView(INTEGRATE_NEE_BINDING_SHARED_SUBSURFACE_DIFFUSION_PROFILE_DATA_INPUT, rtOutput.m_sharedSubsurfaceDiffusionProfileData.view, nullptr);
@@ -863,7 +887,6 @@ namespace dxvk {
             shaders.addGeneralShader(GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectRayGenShader, integrate_indirect_rayquery_raygen_wboit));
           }
         }
-        shaders.debugName = "Integrate Indirect RayQuery (RGS)";
       } else {
         if (nrcEnabled) {
           if (serEnabled) {
@@ -1121,7 +1144,6 @@ namespace dxvk {
           }
         }
       }
-      shaders.debugName = "Integrate Indirect TraceRay (RGS)";
     } else {
       if (useRayQuery) {
         if (nrcEnabled) {
@@ -1155,7 +1177,6 @@ namespace dxvk {
             shaders.addGeneralShader(GET_SHADER_VARIANT(VK_SHADER_STAGE_RAYGEN_BIT_KHR, IntegrateIndirectRayGenShader, integrate_indirect_rayquery_raygen));
           }
         }
-        shaders.debugName = "Integrate Indirect RayQuery (RGS)";
       } else {
         if (nrcEnabled) {
           if (serEnabled) {
@@ -1412,13 +1433,24 @@ namespace dxvk {
             }
           }
         }
-
-        shaders.debugName = "Integrate Indirect TraceRay (RGS)";
       }
     }
 
-    if (ommEnabled)
+    if (ommEnabled) {
       shaders.pipelineFlags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+    }
+
+    // The ray query raygen does not depend on SER, portals or POM, so only the TraceRay branch tags them.
+    static ShaderVariantNameCache s_names;
+    if (useRayQuery) {
+      shaders.debugName = s_names.get("Integrate Indirect RayQuery (RGS)", {
+        {"omm", ommEnabled}, {"neeCache", useNeeCache}, {"nrc", nrcEnabled},
+        {"sharcUpdate", sharcUpdateEnabled}, {"sharcQuery", sharcQueryEnabled}, {"wboit", wboitEnabled}});
+    } else {
+      shaders.debugName = s_names.get("Integrate Indirect TraceRay (RGS)", {
+        {"ser", serEnabled}, {"omm", ommEnabled}, {"neeCache", useNeeCache}, {"portals", includePortals}, {"pom", pomEnabled},
+        {"nrc", nrcEnabled}, {"sharcUpdate", sharcUpdateEnabled}, {"sharcQuery", sharcQueryEnabled}, {"wboit", wboitEnabled}});
+    }
 
     return shaders;
   }

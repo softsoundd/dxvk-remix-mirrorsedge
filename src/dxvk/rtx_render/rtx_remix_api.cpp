@@ -29,6 +29,7 @@
 #include "rtx_option.h"
 #include "rtx_option_manager.h"
 #include "rtx_globals.h"
+#include "rtx_gpu_resident_scene.h"
 #include "rtx_options.h"
 #include "rtx_debug_view.h"
 
@@ -41,8 +42,10 @@
 #include "../dxvk_image.h"
 
 #include "../../util/util_math.h"
+#include "../../util/util_remix_api_texture.h"
 #include "../../util/util_remix_api_version.h"
 #include "../../util/util_vector.h"
+#include "../../util/util_pack.h"
 #include "../../util/util_string.h"
 #include "../../util/util_sentry.h"
 
@@ -50,9 +53,14 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace dxvk {
   HRESULT CreateD3D9(
@@ -81,6 +89,24 @@ namespace {
   IDirect3D9Ex* s_dxvkD3D9 { nullptr };
   dxvk::D3D9DeviceEx* s_dxvkDevice { nullptr };
   dxvk::mutex s_mutex {};
+  std::atomic<uint64_t> s_nextMeshId { 1 };
+
+  // Retained lights (SceneLightAdd) are LightManager's externally tracked lights, which are lit until they are removed.
+  // The API thread checks the handed out ids under s_mutex, and only the command stream thread touches the lights.
+  uint64_t s_nextRetainedLightId { 1 };
+  std::unordered_set<uint64_t> s_retainedLightIds;
+  std::unordered_map<uint64_t, dxvk::RtLight*> s_retainedLights;
+
+  // Config layer handles are ids, which the API thread checks under s_mutex.
+  // A layer stays registered while the API holds a reference, so the pointer stays valid until the last API release.
+  // The layer registry is not owned by a device, so the ids stay valid across device registrations.
+  struct ApiConfigLayer {
+    dxvk::RtxOptionLayer* layer;
+    uint32_t refCount;
+  };
+  uint64_t s_nextConfigLayerId { 1 };
+  std::unordered_map<uint64_t, ApiConfigLayer> s_configLayers;
+  std::unordered_map<const dxvk::RtxOptionLayer*, uint64_t> s_configLayerIds;
 
 
   dxvk::D3D9DeviceEx* tryAsDxvk() {
@@ -90,10 +116,11 @@ namespace {
 
   // from rtx_mod_usd.cpp
   XXH64_hash_t hack_getNextGeomHash() {
-    static uint64_t s_id = UINT64_MAX;
-    std::lock_guard lock { s_mutex };
-    --s_id;
-    return XXH64(&s_id, sizeof(s_id), 0);
+    // This helper also runs from CS callbacks. It must not acquire s_mutex,
+    // which API calls may hold while synchronizing the CS thread.
+    static std::atomic<uint64_t> s_id { UINT64_MAX };
+    const uint64_t id = s_id.fetch_sub(1, std::memory_order_relaxed) - 1;
+    return XXH64(&id, sizeof(id), 0);
   }
 
 
@@ -203,93 +230,91 @@ namespace {
     // --
 
     struct PreloadSource {
-      std::filesystem::path albedoTexture;
-      std::filesystem::path normalTexture;
-      std::filesystem::path tangentTexture;
-      std::filesystem::path emissiveTexture;
-      std::filesystem::path transmittanceTexture;
-      std::filesystem::path roughnessTexture;
-      std::filesystem::path metallicTexture;
-      std::filesystem::path heightTexture;
-      std::filesystem::path subsurfaceTransmittanceTexture;
-      std::filesystem::path subsurfaceThicknessTexture;
-      std::filesystem::path subsurfaceSingleScatteringAlbedoTexture;
-      std::filesystem::path subsurfaceRadiusTexture;
+      remixapi_TextureHandle albedoTexture;
+      remixapi_TextureHandle normalTexture;
+      remixapi_TextureHandle tangentTexture;
+      remixapi_TextureHandle emissiveTexture;
+      remixapi_TextureHandle transmittanceTexture;
+      remixapi_TextureHandle roughnessTexture;
+      remixapi_TextureHandle metallicTexture;
+      remixapi_TextureHandle heightTexture;
+      remixapi_TextureHandle subsurfaceTransmittanceTexture;
+      remixapi_TextureHandle subsurfaceThicknessTexture;
+      remixapi_TextureHandle subsurfaceSingleScatteringAlbedoTexture;
+      remixapi_TextureHandle subsurfaceRadiusTexture;
     };
 
     PreloadSource makePreloadSource(const remixapi_MaterialInfo& info) {
-      // TODO: C++20 designated initializers
       if (auto extOpaque = pnext::find<remixapi_MaterialInfoOpaqueEXT>(&info)) {
         auto extSubsurface = pnext::find<remixapi_MaterialInfoOpaqueSubsurfaceEXT>(&info);
         return PreloadSource {
-          topath(info.albedoTexture),   // albedoTexture;
-          topath(info.normalTexture),   // normalTexture;
-          topath(info.tangentTexture),  // tangentTexture;
-          topath(info.emissiveTexture), // emissiveTexture;
-          {},                           // transmittanceTexture;
-          topath(extOpaque->roughnessTexture),  // roughnessTexture;
-          topath(extOpaque->metallicTexture),   // metallicTexture;
-          topath(extOpaque->heightTexture),     // heightTexture;
-          topath(extSubsurface ? extSubsurface->subsurfaceTransmittanceTexture          : nullptr), // subsurfaceTransmittanceTexture;
-          topath(extSubsurface ? extSubsurface->subsurfaceThicknessTexture              : nullptr), // subsurfaceThicknessTexture;
-          topath(extSubsurface ? extSubsurface->subsurfaceSingleScatteringAlbedoTexture : nullptr), // subsurfaceSingleScatteringAlbedoTexture;
-          topath(s_apiVersion >= REMIXAPI_VERSION_MAKE(0, 5, 1) && extSubsurface ? extSubsurface->subsurfaceRadiusTexture : nullptr), // subsurfaceRadiusTexture;
+          info.albedoTexture,
+          info.normalTexture,
+          info.tangentTexture,
+          info.emissiveTexture,
+          nullptr,
+          extOpaque->roughnessTexture,
+          extOpaque->metallicTexture,
+          extOpaque->heightTexture,
+          extSubsurface ? extSubsurface->subsurfaceTransmittanceTexture : nullptr,
+          extSubsurface ? extSubsurface->subsurfaceThicknessTexture : nullptr,
+          extSubsurface ? extSubsurface->subsurfaceSingleScatteringAlbedoTexture : nullptr,
+          (s_apiVersion >= REMIXAPI_VERSION_MAKE(0, 5, 1) && extSubsurface) ? extSubsurface->subsurfaceRadiusTexture : nullptr,
         };
       }
       if (auto extTranslucent = pnext::find<remixapi_MaterialInfoTranslucentEXT>(&info)) {
         return PreloadSource {
-          topath(info.albedoTexture),   // albedoTexture;
-          topath(info.normalTexture),   // normalTexture;
-          topath(info.tangentTexture),  // tangentTexture;
-          topath(info.emissiveTexture), // emissiveTexture;
-          topath(extTranslucent->transmittanceTexture), // transmittanceTexture;
-          {}, // roughnessTexture;
-          {}, // metallicTexture;
-          {}, // heightTexture;
-          {}, // subsurfaceTransmittanceTexture;
-          {}, // subsurfaceThicknessTexture;
-          {}, // subsurfaceSingleScatteringAlbedoTexture;
-          {}, // subsurfaceRadiusTexture;
+          info.albedoTexture,
+          info.normalTexture,
+          info.tangentTexture,
+          info.emissiveTexture,
+          extTranslucent->transmittanceTexture,
+          nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr,
         };
       }
       if (auto extPortal = pnext::find<remixapi_MaterialInfoPortalEXT>(&info)) {
         return PreloadSource {
-          topath(info.albedoTexture),   // albedoTexture;
-          topath(info.normalTexture),   // normalTexture;
-          topath(info.tangentTexture),  // tangentTexture;
-          topath(info.emissiveTexture), // emissiveTexture;
-          {}, // transmittanceTexture;
-          {}, // roughnessTexture;
-          {}, // metallicTexture;
-          {}, // heightTexture;
-          {}, // subsurfaceTransmittanceTexture;
-          {}, // subsurfaceThicknessTexture;
-          {}, // subsurfaceSingleScatteringAlbedoTexture;
-          {}, // subsurfaceRadiusTexture;
+          info.albedoTexture,
+          info.normalTexture,
+          info.tangentTexture,
+          info.emissiveTexture,
+          nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, nullptr,
         };
       }
       return {};
     }
 
     MaterialData toRtMaterialFinalized(dxvk::DxvkContext& ctx, const MaterialData& materialWithoutPreload, const PreloadSource& preload) {
-      auto preloadTexture = [&ctx](const std::filesystem::path& path)->TextureRef {
-        if (path.empty()) {
-          return {};
+      auto preloadTexture = [&ctx](remixapi_TextureHandle handle) {
+        return ctx.getCommonObjects()->getSceneManager().getAssetReplacer()->accessExternalTexture(handle);
+      };
+
+      // The GPU-resident scene creates surface materials without a draw call to take a sampler from,
+      // so its materials carry their own sampler.
+      auto finalize = [&ctx](MaterialData material) {
+        if (!ctx.getCommonObjects()->getSceneManager().tryGpuResidentScene()) {
+          return material;
         }
-        auto assetData = AssetDataManager::get().findAsset(path.string());
-        if (assetData == nullptr) {
-          return {};
-        }
-        auto uploadedTexture = ctx.getCommonObjects()->getTextureManager()
-          .preloadTextureAsset(assetData, dxvk::ColorSpace::AUTO, false);
-        return TextureRef { uploadedTexture };
+        DxvkSamplerCreateInfo info {};
+        material.populateSamplerInfo(info);
+        Rc<DxvkSampler> sampler = ctx.getCommonObjects()->getResources().getSampler(
+          info.magFilter,
+          VK_SAMPLER_MIPMAP_MODE_LINEAR,
+          info.addressModeU,
+          info.addressModeV,
+          VK_SAMPLER_ADDRESS_MODE_REPEAT,
+          info.borderColor);
+        std::visit([&](auto& value) { value.setSamplerOverride(sampler); }, material.m_data);
+        return material;
       };
 
       switch (materialWithoutPreload.getType()) {
       case MaterialDataType::Opaque:
       {
         const auto& src = materialWithoutPreload.getOpaqueMaterialData();
-        return MaterialData { OpaqueMaterialData{
+        return finalize(MaterialData { OpaqueMaterialData{
           preloadTexture(preload.albedoTexture),
           preloadTexture(preload.normalTexture),
           preloadTexture(preload.tangentTexture),
@@ -364,12 +389,12 @@ namespace {
           src.getMetallicGameTiling(),
           src.getEmissiveColorGameTiling(),
           src.getEmissiveFromCompositeBake()
-        } };
+        } });
       }
       case MaterialDataType::Translucent: 
       {
         const auto& src = materialWithoutPreload.getTranslucentMaterialData();
-        return MaterialData { TranslucentMaterialData {
+        return finalize(MaterialData { TranslucentMaterialData {
           preloadTexture(preload.normalTexture),
           preloadTexture(preload.transmittanceTexture),
           preloadTexture(preload.emissiveTexture),
@@ -393,12 +418,12 @@ namespace {
           src.getTextureScale(),
           src.getTextureOffset(),
           src.getTextureRotation()
-        } };
+        } });
       }
       case MaterialDataType::RayPortal:
       {
         const auto& src = materialWithoutPreload.getRayPortalMaterialData();
-        return MaterialData { RayPortalMaterialData {
+        return finalize(MaterialData { RayPortalMaterialData {
           preloadTexture(preload.emissiveTexture),
           {}, // unused
           src.getRayPortalIndex(),
@@ -411,17 +436,15 @@ namespace {
           src.getFilterMode(),
           src.getWrapModeU(),
           src.getWrapModeV()
-        } };
+        } });
       }
       default: assert(0); return materialWithoutPreload;
       }
     }
 
     MaterialData toRtMaterialWithoutTexturePreload(const remixapi_MaterialInfo& info) {
-      const bool hasTextureTransform = s_apiVersion >= REMIXAPI_VERSION_MAKE(0, 6, 6);
       if (auto extOpaque = pnext::find<remixapi_MaterialInfoOpaqueEXT>(&info)) {
         auto extSubsurface = pnext::find<remixapi_MaterialInfoOpaqueSubsurfaceEXT>(&info);
-        const bool hasDlssControlMask = s_apiVersion >= REMIXAPI_VERSION_MAKE(0, 6, 5);
         return MaterialData { OpaqueMaterialData {
           {},
           {},
@@ -470,15 +493,15 @@ namespace {
           info.filterMode,
           info.wrapModeU,
           info.wrapModeV,
-          hasDlssControlMask ? tobool(extOpaque->enableDlssControlMask) : true,
-          hasDlssControlMask ? extOpaque->dlssControlMaskIntensity : 1.f,
-          hasDlssControlMask ? extOpaque->dlssControlMaskToneStrength : 1.f,
-          hasDlssControlMask ? extOpaque->dlssControlMaskStructuralStrength : 1.f,
-          hasTextureTransform ? extOpaque->textureScrollRate : 0.f,
-          hasTextureTransform ? extOpaque->textureScrollAngle : 0.f,
-          hasTextureTransform && extOpaque->textureScale_hasvalue ? tovec2(extOpaque->textureScale_value) : Vector2(1.f),
-          hasTextureTransform ? tovec2(extOpaque->textureOffset) : Vector2(0.f),
-          hasTextureTransform ? extOpaque->textureRotation : 0.f,
+          tobool(extOpaque->enableDlssControlMask),
+          extOpaque->dlssControlMaskIntensity,
+          extOpaque->dlssControlMaskToneStrength,
+          extOpaque->dlssControlMaskStructuralStrength,
+          extOpaque->textureScrollRate,
+          extOpaque->textureScrollAngle,
+          extOpaque->textureScale_hasvalue ? tovec2(extOpaque->textureScale_value) : Vector2(1.f),
+          tovec2(extOpaque->textureOffset),
+          extOpaque->textureRotation,
           // The API has no flow layer, game tiling or composite emission parameters, so these are the defaults.
           true, // EnableFlowLayer
           0, 0, // FlowNormalEncoding, FlowMaskChannel
@@ -512,11 +535,11 @@ namespace {
           info.filterMode,
           info.wrapModeU,
           info.wrapModeV,
-          hasTextureTransform ? extTranslucent->textureScrollRate : 0.f,
-          hasTextureTransform ? extTranslucent->textureScrollAngle : 0.f,
-          hasTextureTransform && extTranslucent->textureScale_hasvalue ? tovec2(extTranslucent->textureScale_value) : Vector2(1.f),
-          hasTextureTransform ? tovec2(extTranslucent->textureOffset) : Vector2(0.f),
-          hasTextureTransform ? extTranslucent->textureRotation : 0.f,
+          extTranslucent->textureScrollRate,
+          extTranslucent->textureScrollAngle,
+          extTranslucent->textureScale_hasvalue ? tovec2(extTranslucent->textureScale_value) : Vector2(1.f),
+          tovec2(extTranslucent->textureOffset),
+          extTranslucent->textureRotation,
         } };
       }
       if (auto extPortal = pnext::find<remixapi_MaterialInfoPortalEXT>(&info)) {
@@ -929,6 +952,14 @@ std::unique_ptr<dxvk::ExternalDrawState> dxvk::RemixAPIPrivateAccessor::toRtDraw
     }
   }
 
+  if (auto mask = pnext::find<remixapi_InstanceInfoParticleSpawnMaskEXT>(&info)) {
+    if (state->optionalParticleDesc) {
+      state->optionalParticleDesc->spawnMaskSource = uint32_t(mask->maskSource);
+      state->optionalParticleDesc->spawnMaskResponse = uint32_t(mask->maskResponse);
+      state->optionalParticleDesc->spawnMaskThreshold = mask->maskThreshold;
+    }
+  }
+
   if (auto extInstancing = pnext::find<remixapi_InstanceInfoGpuInstancingEXT>(&info)) {
     if (extInstancing->instanceTransforms_count > 0 && extInstancing->instanceTransforms_values) {
       auto& gpuInstancingTransforms = state->gpuInstancingTransforms;
@@ -948,6 +979,71 @@ std::unique_ptr<dxvk::ExternalDrawState> dxvk::RemixAPIPrivateAccessor::toRtDraw
 }
 
 namespace {
+  dxvk::GpuResidentScene* tryGpuResidentScene(dxvk::D3D9DeviceEx* remixDevice) {
+    return remixDevice->GetDXVKDevice()->getCommon()->getSceneManager().tryGpuResidentScene();
+  }
+
+  // Clients older than 0.5.2 pass a shorter struct without isVertexColorBakedLighting,
+  // so only the fields before it are copied, and the value comes from rtx.vertexColorIsBakedLighting, as in toRtDrawState.
+  std::optional<remixapi_InstanceInfoBlendEXT> copyInstanceBlend(const remixapi_InstanceInfo& info) {
+    const auto* source = pnext::find<remixapi_InstanceInfoBlendEXT>(&info);
+    if (source == nullptr) {
+      return std::nullopt;
+    }
+    remixapi_InstanceInfoBlendEXT blend {};
+    if (s_apiVersion >= REMIXAPI_VERSION_MAKE(0, 5, 2)) {
+      blend = *source;
+    } else {
+      std::memcpy(&blend, source, offsetof(remixapi_InstanceInfoBlendEXT, isVertexColorBakedLighting));
+      blend.isVertexColorBakedLighting = dxvk::RtxOptions::vertexColorIsBakedLighting();
+    }
+    blend.pNext = nullptr;
+    return blend;
+  }
+
+  remixapi_ErrorCode createGpuResidentMaterial(
+    dxvk::D3D9DeviceEx* remixDevice,
+    dxvk::GpuResidentScene& scene,
+    const remixapi_MaterialInfo& info,
+    remixapi_MaterialHandle* out_handle) {
+    const dxvk::MaterialId id = dxvk::gpuResidentSceneAllocMaterialId(scene);
+    if (!id) {
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = &scene,
+                         id,
+                         cMaterialData = convert::toRtMaterialWithoutTexturePreload(info),
+                         cPreloadSrc = convert::makePreloadSource(info)](dxvk::DxvkContext* ctx) {
+      dxvk::gpuResidentSceneSetMaterial(
+        *pScene,
+        ctx->getCommonObjects()->getSceneManager(),
+        id,
+        convert::toRtMaterialFinalized(*ctx, cMaterialData, cPreloadSrc));
+    });
+    *out_handle = dxvk::packGenerationArrayId<remixapi_MaterialHandle>(id);
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode destroyGpuResidentMaterial(
+    dxvk::D3D9DeviceEx* remixDevice,
+    dxvk::GpuResidentScene& scene,
+    remixapi_MaterialHandle handle) {
+    const dxvk::MaterialId id = dxvk::unpackGenerationArrayId<dxvk::MaterialId>(handle);
+    if (!dxvk::gpuResidentSceneFreeMaterialId(scene, id)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = &scene, id](dxvk::DxvkContext* ctx) {
+      bool cameraMediumDestroyed = false;
+      dxvk::gpuResidentSceneReleaseMaterial(*pScene, id, cameraMediumDestroyed);
+      if (cameraMediumDestroyed) {
+        ctx->getCommonObjects()->getSceneManager().getCamera().invalidateViewHistory(ctx->getDevice()->getCurrentFrameId());
+      }
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
   remixapi_ErrorCode REMIXAPI_CALL remixapi_CreateMaterial(
     const remixapi_MaterialInfo* info,
     remixapi_MaterialHandle* out_handle) {
@@ -957,6 +1053,9 @@ namespace {
     }
     if (!out_handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_MATERIAL_INFO) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+      return createGpuResidentMaterial(remixDevice, *scene, *info, out_handle);
     }
     static_assert(sizeof(remixapi_MaterialHandle) == sizeof(info->hash));
     auto handle = reinterpret_cast<remixapi_MaterialHandle>(info->hash);
@@ -983,6 +1082,9 @@ namespace {
   remixapi_ErrorCode REMIXAPI_CALL remixapi_DestroyMaterial(
     remixapi_MaterialHandle handle) {
     if (auto remixDevice = tryAsDxvk()) {
+      if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+        return destroyGpuResidentMaterial(remixDevice, *scene, handle);
+      }
       std::lock_guard lock { s_mutex };
       remixDevice->EmitCs([cHandle = handle](dxvk::DxvkContext* ctx) {
         auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
@@ -991,6 +1093,311 @@ namespace {
       return REMIXAPI_ERROR_CODE_SUCCESS;
     }
     return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+  }
+
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_UNDEFINED) == VK_FORMAT_UNDEFINED);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_R8_UNORM) == VK_FORMAT_R8_UNORM);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RG8_UNORM) == VK_FORMAT_R8G8_UNORM);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RGBA8_UNORM) == VK_FORMAT_R8G8B8A8_UNORM);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RGBA8_SRGB) == VK_FORMAT_R8G8B8A8_SRGB);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_BGRA8_UNORM) == VK_FORMAT_B8G8R8A8_UNORM);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_BGRA8_SRGB) == VK_FORMAT_B8G8R8A8_SRGB);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RGBA16_SFLOAT) == VK_FORMAT_R16G16B16A16_SFLOAT);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_R32_SFLOAT) == VK_FORMAT_R32_SFLOAT);
+  static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RGBA32_SFLOAT) == VK_FORMAT_R32G32B32A32_SFLOAT);
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_CreateTextureFromMemory(
+    const remixapi_TextureFromMemoryInfo* info,
+    remixapi_TextureHandle* out_handle) {
+    if (!out_handle || !info || !info->pixelData) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    const size_t pixelDataSize = remixapi_texture::pixelDataSize(*info);
+    if (pixelDataSize == 0) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    // DirectX and OpenGL normal maps are converted to octahedral RG8.
+    const bool convertNormals = info->purpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_DX || info->purpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_OGL;
+    const VkFormat vkFormat = convertNormals ? VK_FORMAT_R8G8_UNORM : static_cast<VkFormat>(info->format);
+    const uint32_t bpp = remixapi_texture::bytesPerPixel(info->format);
+    const bool generateMipmaps = (info->flags & REMIXAPI_TEXTURE_FROM_MEMORY_BIT_NO_MIPMAPS) == 0;
+
+    dxvk::DxvkImageCreateInfo imageInfo = {};
+    {
+      imageInfo.type = VK_IMAGE_TYPE_2D;
+      imageInfo.format = vkFormat;
+      imageInfo.flags = 0;
+      imageInfo.sampleCount = VK_SAMPLE_COUNT_1_BIT;
+      imageInfo.extent = { info->width, info->height, 1 };
+      imageInfo.numLayers = 1;
+      imageInfo.mipLevels = generateMipmaps ? dxvk::util::computeMipLevelCount(imageInfo.extent) : 1;
+      imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+      imageInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+      imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+      // generateMipmaps renders into each mip while sampling the previous level.
+      if (generateMipmaps) {
+        imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        imageInfo.stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        imageInfo.access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      }
+    }
+
+    static_assert(sizeof(remixapi_TextureHandle) == sizeof(info->hash));
+    auto handle = reinterpret_cast<remixapi_TextureHandle>(static_cast<uintptr_t>(info->hash));
+
+    // The copy runs outside s_mutex, so a large texture does not block other API calls.
+    std::vector<uint8_t> pixelDataCopy(pixelDataSize);
+    remixapi_texture::copyPackedPixels(*info, 0, pixelDataSize, pixelDataCopy.data());
+
+    std::lock_guard lock { s_mutex };
+    // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    // A failed image creation on the render thread ends the process, so the caller gets the failure here.
+    VkImageFormatProperties imageProperties = {};
+    const VkResult status = remixDevice->GetDXVKDevice()->adapter()->imageFormatProperties(
+      imageInfo.format, imageInfo.type, imageInfo.tiling, imageInfo.usage, imageInfo.flags, imageProperties);
+    if (status != VK_SUCCESS ||
+        imageInfo.extent.width > imageProperties.maxExtent.width ||
+        imageInfo.extent.height > imageProperties.maxExtent.height ||
+        imageInfo.mipLevels > imageProperties.maxMipLevels) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    VkFormatFeatureFlags requiredFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+                                          | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (generateMipmaps) {
+      requiredFeatures |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+      if (info->purpose == REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP) {
+        if (!remixDevice->GetDXVKDevice()->features().vulkan12Features.samplerFilterMinmax) {
+          return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+        }
+        requiredFeatures |= VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+      }
+    }
+    const VkFormatProperties formatProperties = remixDevice->GetDXVKDevice()->adapter()->formatProperties(vkFormat);
+    if ((formatProperties.optimalTilingFeatures & requiredFeatures) != requiredFeatures) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    remixDevice->EmitCs([cHandle = handle,
+                         cPixelData = std::move(pixelDataCopy),
+                         cWidth = info->width,
+                         cHeight = info->height,
+                         cBpp = bpp,
+                         cImageInfo = imageInfo,
+                         cConvertNormals = convertNormals,
+                         cPurpose = info->purpose](dxvk::DxvkContext* ctx) {
+      auto device = ctx->getDevice();
+
+      std::vector<uint8_t> octData;
+      if (cConvertNormals) {
+        octData.resize(cWidth * cHeight * 2);
+        for (uint32_t p = 0; p < cWidth * cHeight; p++) {
+          float nx = (cPixelData[p * cBpp + 0] / 255.0f) * 2.0f - 1.0f;
+          float ny = (cPixelData[p * cBpp + 1] / 255.0f) * 2.0f - 1.0f;
+          float nz = (cPixelData[p * cBpp + 2] / 255.0f) * 2.0f - 1.0f;
+          if (cPurpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_DX) { ny = -ny; }
+
+          dxvk::Vector2 oct = dxvk::hemisphereDirectionToUnsignedOctahedral(dxvk::Vector3(nx, ny, nz));
+          octData[p * 2 + 0] = dxvk::packUnorm<8, uint8_t>(oct.x);
+          octData[p * 2 + 1] = dxvk::packUnorm<8, uint8_t>(oct.y);
+        }
+      }
+      const uint8_t* pPixels = cConvertNormals ? octData.data() : cPixelData.data();
+      const uint32_t bytesPerPixel = cConvertNormals ? 2 : cBpp;
+
+      const char* debugName = cConvertNormals
+        ? "Remix API octahedral normal"
+        : "Remix API memory texture";
+      auto image = device->createImage(cImageInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, dxvk::DxvkMemoryStats::Category::RTXMaterialTexture, debugName);
+
+      // Material hashes include TextureRef::getImageHash(), so each image needs its own nonzero hash.
+      // A replaced texture keeps its handle, so a unique key tells its images apart, like file textures.
+      const XXH64_hash_t uniqueKey = dxvk::RtxTextureManager::getUniqueKey();
+      image->setHash(XXH64(&uniqueKey, sizeof(uniqueKey), reinterpret_cast<uint64_t>(cHandle)));
+
+      VkImageSubresourceLayers subresources = {};
+      {
+        subresources.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        subresources.mipLevel = 0;
+        subresources.baseArrayLayer = 0;
+        subresources.layerCount = 1;
+      }
+
+      ctx->updateImage(image, subresources, { 0, 0, 0 }, { cWidth, cHeight, 1},
+                       pPixels,
+                       cWidth * bytesPerPixel,
+                       cWidth * cHeight * bytesPerPixel);
+
+      dxvk::DxvkImageViewCreateInfo viewInfo = {};
+      {
+        viewInfo.type = VK_IMAGE_VIEW_TYPE_2D;
+        viewInfo.format = cImageInfo.format;
+        viewInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        viewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        viewInfo.minLevel = 0;
+        viewInfo.numLevels = cImageInfo.mipLevels;
+        viewInfo.minLayer = 0;
+        viewInfo.numLayers = 1;
+      }
+
+      auto imageView = device->createImageView(image, viewInfo);
+
+      // A future EXT struct on remixapi_TextureFromMemoryInfo could let callers supply precomputed mip levels.
+      if (cImageInfo.mipLevels > 1) {
+        // Parallax occlusion mapping uses height maxima to take safe steps over several texels.
+        const VkSamplerReductionMode reductionMode = cPurpose == REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP
+          ? VK_SAMPLER_REDUCTION_MODE_MAX
+          : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+        ctx->generateMipmaps(imageView, VK_FILTER_LINEAR, reductionMode);
+      }
+
+      auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
+      assets->registerExternalTexture(cHandle, dxvk::TextureRef(imageView));
+    });
+
+    *out_handle = handle;
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_CreateTextureFromFile(
+    remixapi_Path filePath,
+    remixapi_TextureHandle* out_handle) {
+    if (!out_handle || !filePath) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    std::string path;
+    dxvk::Rc<dxvk::AssetData> assetData;
+    // Exceptions must not cross the C API.
+    // The path conversion throws for characters outside the code page.
+    // The loader throws when the process runs out of file handles.
+    try {
+      path = convert::topath(filePath).string();
+      assetData = dxvk::AssetDataManager::get().findAsset(path);
+    } catch (const dxvk::DxvkError& e) {
+      dxvk::Logger::warn("CreateTextureFromFile: " + e.message());
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    } catch (const std::exception& e) {
+      dxvk::Logger::warn(std::string("CreateTextureFromFile: ") + e.what());
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    if (assetData == nullptr) {
+      dxvk::Logger::warn("CreateTextureFromFile: Failed to find asset: " + path);
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+
+    XXH64_hash_t assetHash = assetData->hash();
+    static_assert(sizeof(remixapi_TextureHandle) == sizeof(assetHash));
+    auto handle = reinterpret_cast<remixapi_TextureHandle>(static_cast<uintptr_t>(assetHash));
+    if (!handle) {
+      handle = reinterpret_cast<remixapi_TextureHandle>(static_cast<uintptr_t>(1ULL));
+    }
+
+    std::lock_guard lock { s_mutex };
+    // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    // The render thread would reject the format later, so the caller gets the failure here.
+    if (!dxvk::RtxTextureManager::isFormatSupported(*remixDevice->GetDXVKDevice()->adapter(), assetData->info().format)) {
+      dxvk::Logger::warn("CreateTextureFromFile: Unsupported texture format: " + path);
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    remixDevice->EmitCs([cHandle = handle,
+                         cAssetData = assetData](dxvk::DxvkContext* ctx) {
+      auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
+
+      auto device = ctx->getDevice();
+      auto& textureManager = device->getCommon()->getTextureManager();
+      // The texture streams like a material texture.
+      // A dome light still requests all mips, because it tracks the texture without sampler feedback.
+      dxvk::Rc<dxvk::ManagedTexture> managedTexture = textureManager.preloadTextureAsset(cAssetData, dxvk::ColorSpace::AUTO, false);
+      if (managedTexture == nullptr) {
+        dxvk::Logger::warn("CreateTextureFromFile: Failed to create texture");
+        // Counts the reference, so DestroyTexture stays balanced. The handle keeps its previous texture.
+        assets->registerExternalTexture(cHandle, {});
+        return;
+      }
+
+      dxvk::TextureRef texture(managedTexture);
+      if (!texture.isValid()) {
+        dxvk::Logger::warn("CreateTextureFromFile: Invalid texture data");
+        assets->registerExternalTexture(cHandle, {});
+        return;
+      }
+
+      assets->registerExternalTexture(cHandle, std::move(texture));
+    });
+
+    *out_handle = handle;
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_DestroyTexture(
+    remixapi_TextureHandle handle) {
+    if (!handle) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    std::lock_guard lock { s_mutex };
+    // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    remixDevice->EmitCs([cHandle = handle](dxvk::DxvkContext* ctx) {
+      auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
+      assets->destroyExternalTexture(cHandle);
+    });
+
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  // Returns true when the surface's counts and data pointers can form a triangle list.
+  bool validateSurface(const remixapi_MeshInfoSurfaceTriangles& src) {
+    constexpr uint64_t kMaxCount = std::numeric_limits<uint32_t>::max();
+    if (src.vertices_count == 0 || src.vertices_values == nullptr || src.vertices_count >= kMaxCount) {
+      return false;
+    }
+    if (src.indices_count >= kMaxCount) {
+      return false;
+    }
+    if (src.indices_count > 0 && src.indices_values == nullptr) {
+      return false;
+    }
+    if (src.indices_count == 0 && src.vertices_count % 3 != 0) {
+      return false;
+    }
+    if (src.skinning_hasvalue) {
+      const remixapi_MeshInfoSkinning& skinning = src.skinning_value;
+      if (skinning.bonesPerVertex > REMIXAPI_INSTANCE_INFO_MAX_BONES_COUNT) {
+        return false;
+      }
+      if (skinning.blendWeights_count > 0 && skinning.blendWeights_values == nullptr) {
+        return false;
+      }
+
+      // Skinning reads one tuple of bonesPerVertex weights and indices for every vertex.
+      if (skinning.bonesPerVertex > 0) {
+        const uint64_t tupleCount = src.vertices_count * uint64_t(skinning.bonesPerVertex);
+        if (skinning.blendWeights_count < tupleCount || skinning.blendWeights_values == nullptr) {
+          return false;
+        }
+        if (skinning.blendIndices_count < tupleCount || skinning.blendIndices_values == nullptr) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   // Allocates GPU buffers for a single surface and builds its RasterGeometry.
@@ -1071,6 +1478,9 @@ namespace {
     dst.normalBuffer = dxvk::RasterBuffer { vertexSlice, offsetof(remixapi_HardcodedVertex, normal), sizeof(remixapi_HardcodedVertex), VK_FORMAT_R32G32B32_SFLOAT };
     dst.texcoordBuffer = dxvk::RasterBuffer { vertexSlice, offsetof(remixapi_HardcodedVertex, texcoord), sizeof(remixapi_HardcodedVertex), VK_FORMAT_R32G32_SFLOAT };
     dst.color0Buffer = dxvk::RasterBuffer { vertexSlice, offsetof(remixapi_HardcodedVertex, color), sizeof(remixapi_HardcodedVertex), VK_FORMAT_B8G8R8A8_UNORM };
+    if (src.flags & REMIXAPI_MESH_INFO_SURFACE_TRIANGLES_BIT_TEXCOORD_BOUNDS) {
+      dst.texcoordBoundsBuffer = dxvk::RasterBuffer { vertexSlice, offsetof(remixapi_HardcodedVertex, texcoordBounds), sizeof(remixapi_HardcodedVertex), VK_FORMAT_R16G16B16A16_SFLOAT };
+    }
     if (src.skinning_hasvalue) {
       dst.numBonesPerVertex = src.skinning_value.bonesPerVertex;
       // Skinning advances by the stride per vertex, so it spans the whole tuple of each vertex.
@@ -1092,6 +1502,49 @@ namespace {
     return dst;
   }
 
+  // Unlike the hash-keyed path, the GPU-resident scene rejects meshes without surfaces.
+  remixapi_ErrorCode createGpuResidentMesh(
+    dxvk::D3D9DeviceEx* remixDevice,
+    dxvk::GpuResidentScene& scene,
+    const remixapi_MeshInfo& info,
+    remixapi_MeshHandle* out_handle) {
+    if (info.surfaces_count == 0 || info.surfaces_values == nullptr) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    std::vector<dxvk::RasterGeometry> surfaces;
+    surfaces.reserve(info.surfaces_count);
+    for (size_t i = 0; i < info.surfaces_count; i++) {
+      surfaces.push_back(allocateSurfaceGeometry(remixDevice, info.surfaces_values[i]));
+    }
+
+    // The slot is reserved only after the buffer allocations, which can throw.
+    const dxvk::BlasId id = dxvk::gpuResidentSceneAllocMeshId(scene);
+    if (!id) {
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = &scene, id, cSurfaces = std::move(surfaces)](dxvk::DxvkContext* ctx) mutable {
+      dxvk::gpuResidentSceneSetMesh(*pScene, ctx->getCommonObjects()->getSceneManager(), ctx, id, std::move(cSurfaces));
+    });
+    *out_handle = dxvk::packGenerationArrayId<remixapi_MeshHandle>(id);
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode destroyGpuResidentMesh(
+    dxvk::D3D9DeviceEx* remixDevice,
+    dxvk::GpuResidentScene& scene,
+    remixapi_MeshHandle handle) {
+    const dxvk::BlasId id = dxvk::unpackGenerationArrayId<dxvk::BlasId>(handle);
+    if (!dxvk::gpuResidentSceneFreeMeshId(scene, id)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = &scene, id](dxvk::DxvkContext*) {
+      dxvk::gpuResidentSceneReleaseMesh(*pScene, id);
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
   remixapi_ErrorCode REMIXAPI_CALL remixapi_CreateMesh(
     const remixapi_MeshInfo* info,
     remixapi_MeshHandle* out_handle) {
@@ -1102,10 +1555,16 @@ namespace {
     if (!out_handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_MESH_INFO) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
-    static_assert(sizeof(remixapi_MeshHandle) == sizeof(info->hash));
-    auto handle = reinterpret_cast<remixapi_MeshHandle>(info->hash);
-    if (!handle) {
+    if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+      return createGpuResidentMesh(remixDevice, *scene, *info, out_handle);
+    }
+    if (info->surfaces_count == 0 || info->surfaces_values == nullptr) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    for (size_t i = 0; i < info->surfaces_count; i++) {
+      if (!validateSurface(info->surfaces_values[i])) {
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      }
     }
 
     auto allocatedSurfaces = std::vector<dxvk::RasterGeometry> {};
@@ -1114,7 +1573,8 @@ namespace {
       allocatedSurfaces.push_back(allocateSurfaceGeometry(remixDevice, info->surfaces_values[i]));
     }
     std::lock_guard lock { s_mutex };
-
+    const auto handle = reinterpret_cast<remixapi_MeshHandle>(
+      static_cast<uintptr_t>(s_nextMeshId++));
     remixDevice->EmitCs([cHandle = handle, cSurfaces = std::move(allocatedSurfaces)](dxvk::DxvkContext* ctx) mutable {
       auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
       assets->registerExternalMesh(cHandle, std::move(cSurfaces));
@@ -1129,6 +1589,9 @@ namespace {
     dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
     if (!remixDevice) {
       return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+      return destroyGpuResidentMesh(remixDevice, *scene, handle);
     }
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([cHandle = handle](dxvk::DxvkContext* ctx) {
@@ -1153,7 +1616,7 @@ namespace {
     // for a client to be able to reproject to world space using the projection matrices
     if (dxvk::RtxOptions::enableNearPlaneOverride()) {
       assert(0);
-      const_cast<bool&>(dxvk::RtxOptions::enableNearPlaneOverride()) = false;
+      dxvk::RtxOptions::enableNearPlaneOverride.setImmediately(false);
     }
     remixDevice->EmitCs([cRtCamera = convert::toRtCamera(*info)](dxvk::DxvkContext* ctx) {
       static_cast<dxvk::RtxContext*>(ctx)->prepareScreenResolution();
@@ -1174,6 +1637,16 @@ namespace {
     }
 
     const remixapi_MaterialHandle handle = info->medium;
+
+    if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+      std::lock_guard lock { s_mutex };
+      remixDevice->EmitCs([pScene = scene, id = dxvk::unpackGenerationArrayId<dxvk::MaterialId>(handle)](dxvk::DxvkContext* ctx) {
+        if (dxvk::gpuResidentSceneSetCameraMediumMaterial(*pScene, id)) {
+          ctx->getCommonObjects()->getSceneManager().getCamera().invalidateViewHistory(ctx->getDevice()->getCurrentFrameId());
+        }
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
 
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([handle](dxvk::DxvkContext* ctx) {
@@ -1207,6 +1680,10 @@ namespace {
     if (!remixDevice) {
       return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
     }
+    if (tryGpuResidentScene(remixDevice)) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] GPU-resident scene does not run the water simulation."));
+    }
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([cInfo = *info](dxvk::DxvkContext* ctx) {
       ctx->getCommonObjects()->metaWaterSim().setState(cInfo);
@@ -1227,6 +1704,10 @@ namespace {
     dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
     if (!remixDevice) {
       return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (tryGpuResidentScene(remixDevice)) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] GPU-resident scene does not run the water simulation."));
     }
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs([cInfo = *info](dxvk::DxvkContext* ctx) {
@@ -1259,13 +1740,148 @@ namespace {
       }
     }
 
+    if (auto mask = pnext::find<remixapi_InstanceInfoParticleSpawnMaskEXT>(info)) {
+      if (uint32_t(mask->maskSource) > REMIXAPI_PARTICLE_SPAWN_MASK_SOURCE_ALPHA_TIMES_LUMINANCE
+          || uint32_t(mask->maskResponse) > REMIXAPI_PARTICLE_SPAWN_MASK_RESPONSE_CUTOUT
+          || !std::isfinite(mask->maskThreshold) || mask->maskThreshold < 0.f || mask->maskThreshold > 1.f) {
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+      }
+    }
+
     // Hoist conversion outside of mutex
     auto drawState = convert::toRtDrawState(*info);
+
+    // On the GPU-resident scene, a drawn instance is a frame-local instance.
+    if (dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice)) {
+      std::optional<remixapi_InstanceInfoBlendEXT> blend = copyInstanceBlend(*info);
+      std::lock_guard lock { s_mutex };
+      remixDevice->EmitCs<false>([pScene = scene, cState = std::move(drawState), blend](dxvk::DxvkContext*) mutable {
+        dxvk::gpuResidentSceneAddFrameLocalInstance(*pScene, std::move(*cState), blend ? &*blend : nullptr);
+      });
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    }
 
     std::lock_guard lock { s_mutex };
     remixDevice->EmitCs<false>([cRtDrawState = std::move(drawState)](dxvk::DxvkContext* dxvkCtx) mutable {
       auto* ctx = static_cast<dxvk::RtxContext*>(dxvkCtx);
       ctx->commitExternalGeometryToRT(std::move(cRtDrawState));
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_UpdateMaterial(
+    remixapi_MaterialHandle handle,
+    const remixapi_MaterialInfo* info) {
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (!handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_MATERIAL_INFO) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
+    if (!scene) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] UpdateMaterial requires rtx.gpuResidentScene."));
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    const dxvk::MaterialId id = dxvk::unpackGenerationArrayId<dxvk::MaterialId>(handle);
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = scene,
+                         id,
+                         cMaterialData = convert::toRtMaterialWithoutTexturePreload(*info),
+                         cPreloadSrc = convert::makePreloadSource(*info)](dxvk::DxvkContext* ctx) {
+      bool cameraMediumUpdated = false;
+      dxvk::gpuResidentSceneUpdateMaterial(
+        *pScene,
+        id,
+        convert::toRtMaterialFinalized(*ctx, cMaterialData, cPreloadSrc),
+        cameraMediumUpdated);
+      if (cameraMediumUpdated) {
+        ctx->getCommonObjects()->getSceneManager().getCamera().invalidateViewHistory(ctx->getDevice()->getCurrentFrameId());
+      }
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneInstanceAdd(
+    const remixapi_InstanceInfo* info,
+    remixapi_SceneInstanceHandle* out_handle) {
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (!info || !out_handle || info->sType != REMIXAPI_STRUCT_TYPE_INSTANCE_INFO || !info->mesh) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
+    if (!scene) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] SceneInstanceAdd requires rtx.gpuResidentScene."));
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    auto state = convert::toRtDrawState(*info);
+    std::optional<remixapi_InstanceInfoBlendEXT> blend = copyInstanceBlend(*info);
+    const dxvk::SurfaceId id = dxvk::gpuResidentSceneAllocInstanceId(*scene);
+    if (!id) {
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = scene, id, cState = std::move(state), blend](dxvk::DxvkContext*) mutable {
+      dxvk::gpuResidentSceneSetInstance(*pScene, id, std::move(*cState), blend ? &*blend : nullptr);
+    });
+    *out_handle = dxvk::packGenerationArrayId<remixapi_SceneInstanceHandle>(id);
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneInstanceUpdate(
+    remixapi_SceneInstanceHandle handle,
+    const remixapi_InstanceInfo* info) {
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (!handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_INSTANCE_INFO || !info->mesh) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
+    if (!scene) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] SceneInstanceUpdate requires rtx.gpuResidentScene."));
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    auto state = convert::toRtDrawState(*info);
+    std::optional<remixapi_InstanceInfoBlendEXT> blend = copyInstanceBlend(*info);
+    const dxvk::SurfaceId id = dxvk::unpackGenerationArrayId<dxvk::SurfaceId>(handle);
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = scene, id, cState = std::move(state), blend](dxvk::DxvkContext*) mutable {
+      dxvk::gpuResidentSceneUpdateInstance(*pScene, id, std::move(*cState), blend ? &*blend : nullptr);
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneInstanceRemove(
+    remixapi_SceneInstanceHandle handle) {
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (!handle) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    dxvk::GpuResidentScene* scene = tryGpuResidentScene(remixDevice);
+    if (!scene) {
+      using namespace dxvk;
+      ONCE(Logger::warn("[RTX] SceneInstanceRemove requires rtx.gpuResidentScene."));
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    const dxvk::SurfaceId id = dxvk::unpackGenerationArrayId<dxvk::SurfaceId>(handle);
+    if (!dxvk::gpuResidentSceneFreeInstanceId(*scene, id)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    std::lock_guard lock { s_mutex };
+    remixDevice->EmitCs([pScene = scene, id](dxvk::DxvkContext*) {
+      dxvk::gpuResidentSceneReleaseInstance(*pScene, id);
     });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
@@ -1286,36 +1902,35 @@ namespace {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
 
+    const auto* dome = pnext::find<remixapi_LightInfoDomeEXT>(info);
+    if (dome != nullptr && (
+        !std::isfinite(dome->opacity) ||
+        dome->blendType < static_cast<int>(BlendType::kMinValue) ||
+        dome->blendType > static_cast<int>(BlendType::kMaxValue))) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
     // async load
     std::lock_guard lock { s_mutex };
-    if (auto src = pnext::find<remixapi_LightInfoDomeEXT>(info)) {
+    if (dome != nullptr) {
       // Special case for dome lights
       remixDevice->EmitCs([cHandle = handle, 
                           cRadiance = convert::tovec3(info->radiance), 
-                          cTransform = convert::tomat4(src->transform), 
-                          cTexturePath = convert::topath(src->colorTexture)]
+                          cTransform = convert::tomat4(dome->transform),
+                          cTextureHandle = dome->colorTexture,
+                          cOpacity = std::clamp(dome->opacity, 0.f, 1.f),
+                          cBlendType = static_cast<BlendType>(dome->blendType)]
                           (dxvk::DxvkContext* ctx) {
-        auto preloadTexture = [&ctx](const std::filesystem::path& path)->dxvk::TextureRef {
-          if (path.empty()) {
-            return {};
-          }
-          auto assetData = dxvk::AssetDataManager::get().findAsset(path.string().c_str());
-          if (assetData == nullptr) {
-            return {};
-          }
-          auto uploadedTexture = ctx->getCommonObjects()->getTextureManager()
-            .preloadTextureAsset(assetData, dxvk::ColorSpace::AUTO, true);
-          return dxvk::TextureRef { uploadedTexture };
-        };
-
         dxvk::DomeLight domeLight;
         domeLight.radiance = cRadiance;
         domeLight.worldToLight = inverse(cTransform);
-        domeLight.texture = preloadTexture(cTexturePath);
+        domeLight.texture = ctx->getCommonObjects()->getSceneManager().getAssetReplacer()->accessExternalTexture(cTextureHandle);
+        domeLight.opacity = cOpacity;
+        domeLight.blendType = cBlendType;
 
         // Ensures a texture stays in VidMem
         uint32_t unused;
-        ctx->getCommonObjects()->getSceneManager().trackTexture(domeLight.texture, unused, true, true);
+        ctx->getCommonObjects()->getSceneManager().trackTexture(domeLight.texture, unused, true, false);
 
         auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
         lightMgr.addExternalDomeLight(cHandle, domeLight);
@@ -1367,11 +1982,98 @@ namespace {
 
     // async load
     std::lock_guard lock { s_mutex };
-    remixDevice->EmitCs([lightHandle](dxvk::DxvkContext* ctx) {
-      auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
-      lightMgr.addExternalLightInstance(lightHandle);
+    remixDevice->EmitCs([lightHandle](dxvk::DxvkContext* dxvkCtx) {
+      auto* ctx = static_cast<dxvk::RtxContext*>(dxvkCtx);
+      ctx->commitExternalLightToRT(lightHandle);
     });
 
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneLightAdd(
+    const remixapi_LightInfo* info,
+    remixapi_SceneLightHandle* out_handle) {
+    // A dome light also draws into the sky each frame it is committed, so it stays with CreateLight and DrawLightInstance.
+    if (!info || !out_handle || info->sType != REMIXAPI_STRUCT_TYPE_LIGHT_INFO ||
+        pnext::find<remixapi_LightInfoDomeEXT>(info) != nullptr) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    const auto rtLight = convert::toRtLight(*info);
+    if (!rtLight.has_value()) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    std::lock_guard lock { s_mutex };
+    // The device is read under s_mutex, so a concurrent registration cannot pair a handle with the previous device.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    const uint64_t id = s_nextRetainedLightId++;
+    s_retainedLightIds.insert(id);
+    remixDevice->EmitCs([id, cRtLight = *rtLight](dxvk::DxvkContext* ctx) {
+      auto& lightMgr = ctx->getCommonObjects()->getSceneManager().getLightManager();
+      s_retainedLights[id] = lightMgr.createExternallyTrackedLight(cRtLight);
+    });
+    *out_handle = reinterpret_cast<remixapi_SceneLightHandle>(static_cast<uintptr_t>(id));
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneLightUpdate(
+    remixapi_SceneLightHandle handle,
+    const remixapi_LightInfo* info) {
+    if (!handle || !info || info->sType != REMIXAPI_STRUCT_TYPE_LIGHT_INFO ||
+        pnext::find<remixapi_LightInfoDomeEXT>(info) != nullptr) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    const auto rtLight = convert::toRtLight(*info);
+    if (!rtLight.has_value()) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    std::lock_guard lock { s_mutex };
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (s_retainedLightIds.count(id) == 0) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    remixDevice->EmitCs([id, cRtLight = *rtLight](dxvk::DxvkContext* ctx) {
+      const auto found = s_retainedLights.find(id);
+      if (found == s_retainedLights.end()) {
+        return;
+      }
+      ctx->getCommonObjects()->getSceneManager().getLightManager().updateExternallyTrackedLight(found->second, cRtLight);
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneLightRemove(
+    remixapi_SceneLightHandle handle) {
+    if (!handle) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    std::lock_guard lock { s_mutex };
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    if (s_retainedLightIds.erase(id) == 0) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    remixDevice->EmitCs([id](dxvk::DxvkContext*) {
+      const auto found = s_retainedLights.find(id);
+      if (found == s_retainedLights.end()) {
+        return;
+      }
+      // The light manager drops it in its next garbage collection.
+      found->second->markForGarbageCollection();
+      s_retainedLights.erase(found);
+    });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
@@ -1407,6 +2109,136 @@ namespace {
       option->readOption(newSetting, dxvk::RtxOptionLayer::getUserLayer());
     }
 
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_AcquireConfigLayer(
+    const char* path,
+    float priority,
+    float blendThreshold,
+    remixapi_ConfigLayerHandle* out_handle) {
+    if (!path || path[0] == '\0' || !out_handle ||
+        !std::isfinite(priority) || !std::isfinite(blendThreshold)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    *out_handle = nullptr;
+    const std::string configPath{ path };
+    const float clampedThreshold = std::clamp(blendThreshold, 0.0f, 1.0f);
+    const dxvk::RtxOptionLayerKey layerKey = {
+      dxvk::clampDynamicLayerPriority(priority), configPath
+    };
+
+    if (priority < static_cast<float>(dxvk::kMinDynamicRtxOptionLayerPriority) ||
+        priority > static_cast<float>(dxvk::kMaxDynamicRtxOptionLayerPriority)) {
+      dxvk::Logger::warn(dxvk::str::format(
+        "remixapi_AcquireConfigLayer: priority ", priority, " for '", configPath,
+        "' is outside the valid dynamic layer range and will be clamped."));
+    }
+
+    dxvk::RtxOptionLayer* acquiredLayer = nullptr;
+    uint64_t id = 0;
+
+    // The acquire waits for the CS thread, which owns the layer registry, because it returns a handle and the file status.
+    // EmitCs and SynchronizeCsThread both use the device's current CS chunk, so they run together under s_mutex.
+    // A cached layer is returned without reading its file again.
+    {
+      std::lock_guard lock{ s_mutex };
+      // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+      dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+      if (!remixDevice) {
+        return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+      }
+      remixDevice->EmitCs([
+        &acquiredLayer,
+        configPath,
+        layerKey,
+        clampedThreshold](dxvk::DxvkContext*) {
+        acquiredLayer = dxvk::RtxOptionManager::acquireLayer(
+          configPath, layerKey, 0.0f, clampedThreshold,
+          false, nullptr, false,
+          dxvk::ConfigFileLoadFailureBehavior::Fail);
+      });
+      remixDevice->SynchronizeCsThread();
+
+      // Repeated acquires of a layer share its id, and each one adds an API reference.
+      if (acquiredLayer != nullptr) {
+        const auto [found, inserted] = s_configLayerIds.try_emplace(acquiredLayer, s_nextConfigLayerId);
+        if (inserted) {
+          s_configLayers.emplace(s_nextConfigLayerId++, ApiConfigLayer { acquiredLayer, 0 });
+        }
+        id = found->second;
+        s_configLayers.at(id).refCount++;
+      }
+    }
+
+    if (acquiredLayer == nullptr) {
+      dxvk::Logger::warn(dxvk::str::format(
+        "remixapi_AcquireConfigLayer: '", configPath,
+        "': file not found or unreadable."));
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+    *out_handle = reinterpret_cast<remixapi_ConfigLayerHandle>(static_cast<uintptr_t>(id));
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_SetConfigLayerBlending(
+    remixapi_ConfigLayerHandle handle,
+    float strength,
+    float blendThreshold) {
+    if (!handle || !std::isfinite(strength) || !std::isfinite(blendThreshold)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    const float clampedStrength = std::clamp(strength, 0.0f, 1.0f);
+    const float clampedThreshold = std::clamp(blendThreshold, 0.0f, 1.0f);
+
+    std::lock_guard lock{ s_mutex };
+    // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    const auto found = s_configLayers.find(id);
+    if (found == s_configLayers.end()) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    dxvk::RtxOptionLayer* layer = found->second.layer;
+    remixDevice->EmitCs([layer, clampedStrength, clampedThreshold](dxvk::DxvkContext*) {
+      layer->requestEnabled(true);
+      layer->requestBlendStrength(clampedStrength);
+      layer->requestBlendThreshold(clampedThreshold);
+    });
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_ReleaseConfigLayer(
+    remixapi_ConfigLayerHandle handle) {
+    if (!handle) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    const uint64_t id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+    std::lock_guard lock{ s_mutex };
+    // The device is read under s_mutex, so a concurrent shutdown cannot release it before EmitCs.
+    dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
+    if (!remixDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    const auto found = s_configLayers.find(id);
+    if (found == s_configLayers.end()) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    const dxvk::RtxOptionLayer* layer = found->second.layer;
+    // The id is dropped before the layer can be freed, so a later layer at the same address gets a new id.
+    if (--found->second.refCount == 0) {
+      s_configLayerIds.erase(layer);
+      s_configLayers.erase(found);
+    }
+    remixDevice->EmitCs([layer](dxvk::DxvkContext*) {
+      dxvk::RtxOptionManager::releaseLayer(layer);
+    });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
@@ -1493,9 +2325,9 @@ namespace {
 
     // slightly different initial settings for HdRemix
     if (info.editorModeEnabled) {
-      const_cast<dxvk::LightManager::FallbackLightMode&>(dxvk::LightManager::fallbackLightMode()) = dxvk::LightManager::FallbackLightMode::Never;
-      const_cast<bool&>(dxvk::DxvkPostFx::desaturateOthersOnHighlight()) = false;
-      const_cast<bool&>(dxvk::RtxOptions::showUICursor()) = false;
+      dxvk::LightManager::fallbackLightMode.setDeferred(dxvk::LightManager::FallbackLightMode::Never);
+      dxvk::DxvkPostFx::desaturateOthersOnHighlight.setDeferred(false);
+      dxvk::RtxOptions::showUICursor.setDeferred(false);
     }
 
     *out_pD3D9 = d3d9ex;
@@ -1538,13 +2370,21 @@ namespace {
       assert(0);
       return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
     }
+    std::lock_guard lock { s_mutex };
     // if D3D9 already exists, check that user-provided D3D9 corresponds to our s_dxvkD3D9
     if (s_dxvkD3D9) {
       assert(s_dxvkD3D9 == dxvkD3d9Ex);
     }
+    // Retained lights live in the previous device's light manager, so their handles must not reach this one.
+    // A new device can reuse the address of a destroyed one, so the handles are dropped on every registration.
+    s_retainedLightIds.clear();
     s_dxvkD3D9 = dxvkD3d9Ex;
     s_dxvkDevice = dxvkDevice;
     dxvk::g_dxvkDeviceNative = dxvkDevice->GetDXVKDevice().ptr();
+    // The map is only touched on the command stream thread, so it is cleared there, after any work queued before.
+    dxvkDevice->EmitCs([](dxvk::DxvkContext*) {
+      s_retainedLights.clear();
+    });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
@@ -1836,18 +2676,29 @@ namespace {
   }
 
   remixapi_ErrorCode REMIXAPI_CALL remixapi_Shutdown(void) {
-    if (s_dxvkDevice) {
-      if (dxvk::D3D9SwapchainExternal* presenter = s_dxvkDevice->GetExternalPresenter()) {
+    // The device is destroyed outside the lock, because its destruction can run object picking callbacks,
+    // which may call back into this API.
+    dxvk::D3D9DeviceEx* remixDevice;
+    {
+      std::lock_guard lock { s_mutex };
+      remixDevice = s_dxvkDevice;
+      s_dxvkDevice = nullptr;
+      s_retainedLightIds.clear();
+    }
+    if (remixDevice) {
+      if (dxvk::D3D9SwapchainExternal* presenter = remixDevice->GetExternalPresenter()) {
         presenter->clearPresentTasks();
       }
       dxvk::g_dxvkDeviceNative = nullptr;
       while (true) {
-        ULONG left = s_dxvkDevice->Release();
+        ULONG left = remixDevice->Release();
         if (left == 0) {
           break;
         }
       }
-      s_dxvkDevice = nullptr;
+
+      // The command stream thread has stopped, and the light manager and its lights went with the device.
+      s_retainedLights.clear();
     }
     if (s_dxvkD3D9) {
       while (true) {
@@ -1983,8 +2834,21 @@ extern "C"
       interf.dxvk_SetDefaultOutput = remixapi_dxvk_SetDefaultOutput;
       interf.pick_RequestObjectPicking = remixapi_pick_RequestObjectPicking;
       interf.pick_HighlightObjects = remixapi_pick_HighlightObjects;
+      interf.SceneInstanceAdd = remixapi_SceneInstanceAdd;
+      interf.SceneInstanceUpdate = remixapi_SceneInstanceUpdate;
+      interf.SceneInstanceRemove = remixapi_SceneInstanceRemove;
+      interf.UpdateMaterial = remixapi_UpdateMaterial;
+      interf.SceneLightAdd = remixapi_SceneLightAdd;
+      interf.SceneLightUpdate = remixapi_SceneLightUpdate;
+      interf.SceneLightRemove = remixapi_SceneLightRemove;
+      interf.CreateTextureFromFile = remixapi_CreateTextureFromFile;
+      interf.DestroyTexture = remixapi_DestroyTexture;
+      interf.AcquireConfigLayer = remixapi_AcquireConfigLayer;
+      interf.SetConfigLayerBlending = remixapi_SetConfigLayerBlending;
+      interf.ReleaseConfigLayer = remixapi_ReleaseConfigLayer;
+      interf.CreateTextureFromMemory = remixapi_CreateTextureFromMemory;
     }
-    static_assert(sizeof(interf) == 192, "Add/remove function registration");
+    static_assert(sizeof(interf) == 296, "Add/remove function registration");
 
     remixapi_version::writeClientInterface(interf, info->version, out_result);
     return REMIXAPI_ERROR_CODE_SUCCESS;

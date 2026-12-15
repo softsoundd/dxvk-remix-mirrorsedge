@@ -73,8 +73,10 @@
 #define COMPOSITE_PIXEL_SAMPLING_RATE_INPUT                         31
 #define COMPOSITE_PRIMARY_SURFACE_FLAGS_INPUT                       32
 #define COMPOSITE_SKY_PROBE_TEXTURE                                 33
+#define COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT                     34
+#define COMPOSITE_VIEW_DISTANCE_FOREGROUND_INPUT                    35
 
-#define COMPOSITE_ATMOSPHERE_AERIAL_PERSPECTIVE_INPUT               60
+#define COMPOSITE_ATMOSPHERE_AERIAL_PERSPECTIVE_INPUT               72
 // Signed first-bounce length from the indirect integrator, for reflections PSR declined.
 #define COMPOSITE_INDIRECT_REFLECTION_SEGMENT_INPUT                 61
 #define COMPOSITE_SKY_HEMISPHERE_MEAN_INPUT                         62
@@ -104,3 +106,4 @@
 #define COMPOSITE_RAY_RECONSTRUCTION_HIT_DISTANCE_OUTPUT            55
 #define COMPOSITE_PRIMARY_COVERAGE_OUTPUT                           56
 #define COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT                       59
+#define COMPOSITE_NOISELESS_LUMINANCE_OUTPUT                        60

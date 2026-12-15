@@ -54,6 +54,7 @@ namespace dxvk {
   template<typename T>
   void deduplicateSortIndices(const void* pIndexData, const size_t indexCount, const uint32_t maxIndexValue, std::vector<T>& uniqueIndicesOut) {
     // One bit per index value in [0, maxIndexValue], in a table reused per worker thread.
+    // D3D9Rtx::validateVertexRange bounds this range by the size of a bound vertex buffer.
     thread_local std::vector<uint32_t> tlsIndexBits;
     const uint32_t wordCount = (maxIndexValue >> 5) + 1;
     tlsIndexBits.assign(wordCount, 0u);

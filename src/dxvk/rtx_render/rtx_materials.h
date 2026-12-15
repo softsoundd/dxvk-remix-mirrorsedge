@@ -63,6 +63,18 @@ static bool isBlendTypeEmissive(const BlendType type) {
   }
 }
 
+// Returns whether a blend type adds its source to an unattenuated destination.
+static bool isBlendTypeAdditive(const BlendType type) {
+  switch (type) {
+  default:
+    return false;
+  case BlendType::kAlphaEmissive:
+  case BlendType::kColorEmissive:
+  case BlendType::kEmissive:
+    return true;
+  }
+}
+
 static BlendType tryConvertToEmissive(const BlendType type) {
   switch (type) {
   case BlendType::kAlpha:
@@ -214,8 +226,9 @@ struct RtSurface {
     return transform;
   }
 
+  // eyeDataIndex is the surface's entry in the eye data buffer. The surface counts as an eye only with a valid index.
   void writeGPUData(unsigned char* data, std::size_t& offset, size_t surfaceIndex, uint64_t timeUs,
-      uint32_t gpuMaterialIndex = MATERIAL_INDEX_INVALID) const {
+      uint32_t gpuMaterialIndex = MATERIAL_INDEX_INVALID, uint32_t eyeDataIndex = eyeDataIndexInvalid) const {
     [[maybe_unused]] const std::size_t oldOffset = offset;
 
     // Note: Position buffer and surface material index are required for proper
@@ -350,28 +363,16 @@ struct RtSurface {
     writeGPUHelper(data, offset, instanceToWorld.data[3].y);
     writeGPUHelper(data, offset, instanceToWorld.data[3].z);
 
-    if (eyeParams) {
-      // eye vectors are aliased with texture transform
-      writeGPUHelper(data, offset, eyeParams->eyeRightU[0]);
-      writeGPUHelper(data, offset, eyeParams->eyeRightU[1]);
-      writeGPUHelper(data, offset, eyeParams->eyeRightU[2]);
-      writeGPUHelper(data, offset, eyeParams->eyeViewModelMode);
-      writeGPUHelper(data, offset, eyeParams->eyeUpV[0]);
-      writeGPUHelper(data, offset, eyeParams->eyeUpV[1]);
-      writeGPUHelper(data, offset, eyeParams->eyeUpV[2]);
-      writeGPUHelper(data, offset, uint32_t{});
-    } else {
-      const Matrix4 composedTextureTransform = getTextureTransform(timeUs);
-      // Note: Only 2 rows of texture transform written for now due to limit of 2 element restriction.
-      writeGPUHelper(data, offset, composedTextureTransform.data[0].x);
-      writeGPUHelper(data, offset, composedTextureTransform.data[1].x);
-      writeGPUHelper(data, offset, composedTextureTransform.data[2].x);
-      writeGPUHelper(data, offset, composedTextureTransform.data[3].x);
-      writeGPUHelper(data, offset, composedTextureTransform.data[0].y);
-      writeGPUHelper(data, offset, composedTextureTransform.data[1].y);
-      writeGPUHelper(data, offset, composedTextureTransform.data[2].y);
-      writeGPUHelper(data, offset, composedTextureTransform.data[3].y);
-    }
+    const Matrix4 composedTextureTransform = getTextureTransform(timeUs);
+    // Note: Only 2 rows of texture transform written for now due to limit of 2 element restriction.
+    writeGPUHelper(data, offset, composedTextureTransform.data[0].x);
+    writeGPUHelper(data, offset, composedTextureTransform.data[1].x);
+    writeGPUHelper(data, offset, composedTextureTransform.data[2].x);
+    writeGPUHelper(data, offset, composedTextureTransform.data[3].x);
+    writeGPUHelper(data, offset, composedTextureTransform.data[0].y);
+    writeGPUHelper(data, offset, composedTextureTransform.data[1].y);
+    writeGPUHelper(data, offset, composedTextureTransform.data[2].y);
+    writeGPUHelper(data, offset, composedTextureTransform.data[3].y);
 
     std::uint32_t textureSpritesheetData = 0;
 
@@ -399,37 +400,37 @@ struct RtSurface {
     textureFlags |= ((static_cast<uint32_t>(textureAlphaArg2Source) & 0x3) << 9);
     textureFlags |= ((static_cast<uint32_t>(textureAlphaOperation)  & 0x7) << 11);
 
-    textureFlags |= eyeParams ? (1 << 14) : 0;
-    // The highlight tint shares the eye origin's slots, so an eye keeps its origin and goes untinted.
-    const bool hasHighlightTint = !eyeParams &&
-      (highlightTint.x != 1.0f || highlightTint.y != 1.0f || highlightTint.z != 1.0f ||
-       highlightGlow.x > 0.0f || highlightGlow.y > 0.0f || highlightGlow.z > 0.0f);
-    textureFlags |= hasHighlightTint ? (1 << 15) : 0;
+    assert(eyeDataIndex <= eyeDataIndexInvalid);
+    const bool isEye = eyeParams && eyeDataIndex != eyeDataIndexInvalid;
+    textureFlags |= isEye ? (1 << 14) : 0;
+    textureFlags |= isRaytracedRenderTargetScreenSpace ? (1 << 15) : 0;
     const bool hasFadeCoverage = fadeCoverage != 1.0f;
     textureFlags |= hasFadeCoverage ? (1 << 16) : 0;
 
     static_assert(static_cast<uint32_t>(TexGenMode::Count) <= 4);
     textureFlags |= ((static_cast<uint32_t>(texgenMode) & 0x3) << 17);
-    textureFlags |= highlightGlowFromEmissiveTexture ? (1 << 19) : 0;
-    textureFlags |= highlightGlowTextureIsLinear ? (1 << 20) : 0;
-    textureFlags |= (static_cast<uint32_t>(highlightGlowTextureChannel) & 0x3) << 21;
-    textureFlags |= color0IsTexcoord ? (1 << 23) : 0;
+    textureFlags |= (static_cast<uint32_t>(alphaBlendDissolve) & alphaBlendDissolveMask) << alphaBlendDissolveShift;
+    textureFlags |= isViewModel ? (1 << 22) : 0;
+    textureFlags |= alphaState.additiveBlend ? (1 << 23) : 0;
     textureFlags |= colorTextureIsSrgb ? (1 << 24) : 0;
-    // textureFlags bits 25-30 unused
+    // The highlight tint takes the clip plane's slots, so a surface with a clip plane keeps it and goes untinted.
+    const bool hasHighlightTint = !isClipPlaneEnabled &&
+      (highlightTint.x != 1.0f || highlightTint.y != 1.0f || highlightTint.z != 1.0f ||
+       highlightGlow.x > 0.0f || highlightGlow.y > 0.0f || highlightGlow.z > 0.0f);
+    textureFlags |= hasHighlightTint ? (1 << 25) : 0;
+    textureFlags |= highlightGlowFromEmissiveTexture ? (1 << 26) : 0;
+    textureFlags |= highlightGlowTextureIsLinear ? (1 << 27) : 0;
+    textureFlags |= (static_cast<uint32_t>(highlightGlowTextureChannel) & 0x3) << 28;
+    textureFlags |= color0IsTexcoord ? (1 << 30) : 0;
+    // textureFlags bit 31 unused
 
     writeGPUHelper(data, offset, textureFlags);
 
     // Note: This element of the normal object to world matrix is encoded to minimize padding
     writeGPUHelper(data, offset, normalInstanceToWorld.data[2].z);
 
-    writeGPUHelper(data, offset, clipPlane);
-
-    // eye origin, or the highlight tint and glow
-    if (eyeParams) {
-      writeGPUHelper(data, offset, eyeParams->eyeballOrigin.x);
-      writeGPUHelper(data, offset, eyeParams->eyeballOrigin.y);
-      writeGPUHelper(data, offset, eyeParams->eyeballOrigin.z);
-    } else if (hasHighlightTint) {
+    // clip plane, or the highlight tint and glow
+    if (hasHighlightTint) {
       auto packHalves = [](const float low, const float high) {
         return uint32_t(glm::packHalf1x16(low)) | (uint32_t(glm::packHalf1x16(high)) << 16);
       };
@@ -437,11 +438,16 @@ struct RtSurface {
       writeGPUHelper(data, offset, packHalves(highlightTint.x, highlightTint.y));
       writeGPUHelper(data, offset, packHalves(highlightTint.z, glow.x));
       writeGPUHelper(data, offset, packHalves(glow.y, glow.z));
+      writeGPUHelper(data, offset, uint32_t{});
     } else {
-      writeGPUHelper(data, offset, uint32_t{});
-      writeGPUHelper(data, offset, uint32_t{});
-      writeGPUHelper(data, offset, uint32_t{});
+      writeGPUHelper(data, offset, clipPlane);
     }
+
+    writeGPUHelper(data, offset, texcoordBoundsOffset);
+    writeGPUHelper(data, offset, texcoordBoundsBufferIndex);
+    // The stride takes the low 8 bits, so the eye data index fits in the same word.
+    assert(texcoordBoundsStride <= 0xFF);
+    writeGPUHelper(data, offset, (texcoordBoundsStride & 0xFF) | ((isEye ? eyeDataIndex : eyeDataIndexInvalid) << eyeDataIndexShift));
     assert(gpuMaterialIndex == MATERIAL_INDEX_INVALID || gpuMaterialIndex < MATERIAL_INDEX_MAX_VALUE);
     writeGPUHelper(data, offset, gpuMaterialIndex < MATERIAL_INDEX_MAX_VALUE ? gpuMaterialIndex : MATERIAL_INDEX_INVALID);
 
@@ -470,6 +476,10 @@ struct RtSurface {
   uint32_t color0Offset = 0;
   uint32_t color0Stride = 0;
 
+  uint32_t texcoordBoundsBufferIndex = kSurfaceInvalidBufferIndex;
+  uint32_t texcoordBoundsOffset = 0;
+  uint32_t texcoordBoundsStride = 0;
+
   uint32_t surfaceMaterialIndex = kSurfaceInvalidSurfaceMaterialIndex;
 
   uint16_t particlePickingBufferIndex = kSurfaceInvalidBufferIndex;
@@ -492,6 +502,10 @@ struct RtSurface {
   bool cullBackfacesInShadows = false;
   // Is set when the color0 buffer holds a second UV set rather than a vertex colour (RasterGeometry::color0IsTexcoord).
   bool color0IsTexcoord = false;
+  AlphaBlendDissolve alphaBlendDissolve = AlphaBlendDissolve::None;
+  // Set on view-model instances, which the view-model perspective correction shrinks around the camera.
+  bool isViewModel = false;
+  bool isRaytracedRenderTargetScreenSpace = false;
 
   RtTextureArgSource textureColorArg1Source = RtTextureArgSource::Texture;
   RtTextureArgSource textureColorArg2Source = RtTextureArgSource::None;
@@ -529,6 +543,9 @@ struct RtSurface {
         && color0Offset == surface.color0Offset
         && particlePickingBufferIndex == surface.particlePickingBufferIndex
         && particlePickingPrimitivesPerParticle == surface.particlePickingPrimitivesPerParticle
+        && texcoordBoundsBufferIndex == surface.texcoordBoundsBufferIndex
+        && texcoordBoundsOffset == surface.texcoordBoundsOffset
+        && texcoordBoundsStride == surface.texcoordBoundsStride
         && firstIndex == surface.firstIndex;
   }
 
@@ -635,13 +652,15 @@ struct RtSurface {
     bool emissiveBlend = false;
     bool isParticle = false;
     bool isDecal = false;
+    // Premultiplied alpha translates to an emissive blend type too, but attenuates its destination.
+    bool additiveBlend = false;
   } alphaState;
 
   // Original draw call state
   DxvkBlendMode blendModeState;
 
   // Static validation to detect any changes that require an alignment re-check
-  static_assert(sizeof(AlphaState) == 9);
+  static_assert(sizeof(AlphaState) == 10);
 
   Matrix4 objectToWorld;
   Matrix4 prevObjectToWorld;
@@ -671,44 +690,57 @@ struct RtSurface {
 
 struct LegacyMaterialDefaults {
   friend class ImGUI;
-  RTX_OPTION("rtx.legacyMaterial", float, anisotropy, 0.f,
+  // Marks the default legacy material for a rebuild; the change callback of the options it reads
+  static void onDefaultChanged(DxvkDevice* device);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", float, anisotropy, 0.f,
                   "The default roughness anisotropy to use for non-replaced \"legacy\" materials. "
-                  "Should be in the range -1 to 1, where 0 is isotropic.");
-  RTX_OPTION("rtx.legacyMaterial", float, emissiveIntensity, 0.f,
-                  "The default emissive intensity to use for non-replaced \"legacy\" materials.");
+                  "Should be in the range -1 to 1, where 0 is isotropic.",
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", float, emissiveIntensity, 0.f,
+                  "The default emissive intensity to use for non-replaced \"legacy\" materials.",
+                  args.onChangeCallback = onDefaultChanged);
   RTX_OPTION("rtx.legacyMaterial", bool, useAlbedoTextureIfPresent, true,
                   "A flag to determine if an \"albedo\" texture (a qualifying color texture) from the original application "
                   "should be used if present on non-replaced \"legacy\" materials.");
-  RTX_OPTION("rtx.legacyMaterial", Vector3, albedoConstant, Vector3(1.0f, 1.0f, 1.0f),
+  RTX_OPTION_ARGS("rtx.legacyMaterial", Vector3, albedoConstant, Vector3(1.0f, 1.0f, 1.0f),
                   "The default albedo constant to use for non-replaced \"legacy\" materials. "
-                  "Should be a color in sRGB colorspace with gamma encoding.");
-  RTX_OPTION("rtx.legacyMaterial", float, opacityConstant, 1.f,
+                  "Should be a color in sRGB colorspace with gamma encoding.",
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", float, opacityConstant, 1.f,
                   "The default opacity constant to use for non-replaced \"legacy\" materials. "
-                  "Should be in the range 0 to 1.");
+                  "Should be in the range 0 to 1.",
+                  args.onChangeCallback = onDefaultChanged);
   RTX_OPTION_ARGS("rtx.legacyMaterial", float, roughnessConstant, 0.7f,
                   "The default perceptual roughness constant to use for non-replaced \"legacy\" materials. "
                   "Should be in the range 0 to 1.",
-                  args.environment = "DXVK_LEGACY_MATERIAL_DEFAULT_ROUGHNESS");
-  RTX_OPTION("rtx.legacyMaterial", float, metallicConstant, 0.1f,
+                  args.environment = "DXVK_LEGACY_MATERIAL_DEFAULT_ROUGHNESS";
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", float, metallicConstant, 0.1f,
                   "The default metallic constant to use for non-replaced \"legacy\" materials. "
-                  "Should be in the range 0 to 1.");
-  RTX_OPTION("rtx.legacyMaterial", Vector3, emissiveColorConstant, Vector3(0.0f, 0.0f, 0.0f),
+                  "Should be in the range 0 to 1.",
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", Vector3, emissiveColorConstant, Vector3(0.0f, 0.0f, 0.0f),
                   "The default emissive color constant to use for non-replaced \"legacy\" materials. "
-                  "Should be a color in sRGB colorspace with gamma encoding.");
-  RTX_OPTION("rtx.legacyMaterial", bool, enableEmissive, false,
-                  "A flag to determine if emission should be used on non-replaced \"legacy\" materials.");
+                  "Should be a color in sRGB colorspace with gamma encoding.",
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", bool, enableEmissive, false,
+                  "A flag to determine if emission should be used on non-replaced \"legacy\" materials.",
+                  args.onChangeCallback = onDefaultChanged);
   RTX_OPTION("rtx.legacyMaterial", bool, ignoreAlphaChannel, false,
                   "A flag to determine if the albedo alpha channel should be ignored on non-replaced \"legacy\" materials.");
-  RTX_OPTION("rtx.legacyMaterial", bool, enableThinFilm, false,
-                  "A flag to determine if a thin-film layer should be used on non-replaced \"legacy\" materials.");
-  RTX_OPTION("rtx.legacyMaterial", bool, alphaIsThinFilmThickness, false,
+  RTX_OPTION_ARGS("rtx.legacyMaterial", bool, enableThinFilm, false,
+                  "A flag to determine if a thin-film layer should be used on non-replaced \"legacy\" materials.",
+                  args.onChangeCallback = onDefaultChanged);
+  RTX_OPTION_ARGS("rtx.legacyMaterial", bool, alphaIsThinFilmThickness, false,
                   "A flag to determine if the alpha channel from the albedo source should be treated as thin film thickness "
-                  "on non-replaced \"legacy\" materials.");
+                  "on non-replaced \"legacy\" materials.",
+                  args.onChangeCallback = onDefaultChanged);
   // Note: Should be something non-zero as 0 is an invalid thickness to have (even if this is just unused).
-  RTX_OPTION("rtx.legacyMaterial", float, thinFilmThicknessConstant, 200.f,
+  RTX_OPTION_ARGS("rtx.legacyMaterial", float, thinFilmThicknessConstant, 200.f,
                   "The thickness (in nanometers) of the thin-film layer assuming it is enabled on non-replaced \"legacy\" materials.\n"
                   "Should be any value larger than 0, typically within the wavelength of light, but must be less than or equal to "
-                  "OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS (" STRINGIFY(OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS) " nm).");
+                  "OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS (" STRINGIFY(OPAQUE_SURFACE_MATERIAL_THIN_FILM_MAX_THICKNESS) " nm).",
+                  args.onChangeCallback = onDefaultChanged);
 };
 
 // Surface Materials
@@ -2477,6 +2509,17 @@ struct Ue3FlowLayer {
   }
 };
 
+// How a fixed-function draw call fades its alpha by the texture factor, see getTextureFactorFade.
+// Only rtx.enableAlphaBlendDissolve uses it, as the game's fade.
+enum class TextureFactorFade : uint8_t {
+  None = 0,
+  // The first stage selects the texture factor alpha as the alpha: opacity = tFactor alpha.
+  Select = 1,
+  // The first stage selects the texture alpha and the second multiplies it by the texture factor alpha:
+  // opacity = texture alpha * tFactor alpha.
+  ModulateTexture = 2
+};
+
 // Note: For use with "Legacy" D3D9 material information
 struct LegacyMaterialData {
   static OpaqueMaterialData createDefault();
@@ -2584,6 +2627,8 @@ struct LegacyMaterialData {
   uint32_t tFactor = 0xffffffff;  // Value for D3DRS_TEXTUREFACTOR, default value of is opaque white
   D3DMATERIAL9 d3dMaterial = {};
   bool isTextureFactorBlend = false;
+  // Set when the game fades the alpha by the texture factor in one of the stage setups of TextureFactorFade.
+  TextureFactorFade textureFactorFade = TextureFactorFade::None;
   bool isVertexColorBakedLighting = true;
   bool colorTextureIsSrgb = false;
   // UE3 constant-color materials: shaders with no material texture samplers carry their

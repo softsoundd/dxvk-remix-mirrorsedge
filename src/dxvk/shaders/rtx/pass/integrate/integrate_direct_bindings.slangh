@@ -23,6 +23,7 @@
 
 #include "rtx/pass/integrate/integrate_direct_binding_indices.h"
 
+#define RAB_HAS_COMPACTED_RESERVOIR_MAPPING 1
 #include "rtx/algorithm/rtxdi/rtxdi.slangh"
 
 // Shared Inputs
@@ -44,6 +45,9 @@ Texture2D<uint> SharedMaterialData1;
 [[vk::binding(INTEGRATE_DIRECT_BINDING_SHARED_TEXTURE_COORD_INPUT)]]
 Texture2D<float2> SharedTextureCoord;
 
+[[vk::binding(INTEGRATE_DIRECT_BINDING_SHARED_TEXTURE_COORD_BOUNDS_INPUT)]]
+Texture2D<float4> SharedTextureCoordBounds;
+
 [[vk::binding(INTEGRATE_DIRECT_BINDING_SHARED_SURFACE_INDEX_INPUT)]]
 Texture2D<uint> SharedSurfaceIndex;
 
@@ -58,6 +62,12 @@ StructuredBuffer<uint> ActivePixelCoords;
 
 [[vk::binding(INTEGRATE_DIRECT_BINDING_ACTIVE_PIXEL_COUNT_INPUT)]]
 StructuredBuffer<uint> ActivePixelCount;
+
+[[vk::binding(INTEGRATE_DIRECT_BINDING_COMPACTED_PIXEL_INDICES_INPUT)]]
+Texture2D<uint16_t> CompactedPixelIndices;
+
+[[vk::binding(INTEGRATE_DIRECT_BINDING_TILE_ACTIVE_COUNTS_INPUT)]]
+Texture2D<uint2> TileActiveCounts;
 
 // Shared Inputs/Outputs
 
@@ -90,11 +100,24 @@ Texture2D<float4> PrimaryWorldPositionWorldTriangleNormal;
 [[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_POSITION_ERROR_INPUT)]]
 Texture2D<float> PrimaryPositionError;
 
+// Holds the attenuation of the path to the primary surface, including a PSR path's. It is read only at PSR pixels while shadowEdgeUsesReflectedLight is set.
+[[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_ATTENUATION_INPUT)]]
+Texture2D<uint> PrimaryAttenuation;
+
+// Holds the transmittance of the layers in front of the primary hit. See storeLayerTransmittance.
+[[vk::binding(INTEGRATE_DIRECT_BINDING_SPARSE_LAYER_TRANSMITTANCE_INPUT)]]
+Texture2D<float> SparseLayerTransmittance;
+
 [[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_RTXDI_RESERVOIR)]]
 RWStructuredBuffer<RTXDI_PackedReservoir> RtxdiReservoirBuffer;
 
 [[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_RTXDI_ILLUMINANCE_OUTPUT)]]
 RWTexture2D<float> PrimaryRtxdiIlluminance;
+
+// Holds the luminance of the direct light the primary surface reflects, for sparse rendering's shadow edge visibility.
+// It is bound only while cb.sparseRenderingArgs.shadowEdgeUsesReflectedLight is set.
+[[vk::binding(INTEGRATE_DIRECT_BINDING_SPARSE_DIRECT_REFLECTED_LUMINANCE_OUTPUT)]]
+RWTexture2D<float> SparseDirectReflectedLuminance;
 
 [[vk::binding(INTEGRATE_DIRECT_BINDING_NEE_CACHE)]]
 ByteAddressBuffer NeeCache;

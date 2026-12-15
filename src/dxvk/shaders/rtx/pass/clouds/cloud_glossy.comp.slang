@@ -183,8 +183,8 @@ GlossyHistory reprojectHistory(
   }
 
   const vec3 pixelDirection = cameraPixelCoordinateToDirection(cb.camera, ivec2(pixel), false).worldDirection;
-  const vec3 virtualPosition = cameraGetWorldPosition(cb.camera) + pixelDirection * (depthKm * cloud.worldUnitsPerKm);
-  const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraWorldPosToPrevNDC(cb.camera, virtualPosition));
+  const vec3 virtualPosition = pixelDirection * (depthKm * cloud.worldUnitsPerKm);
+  const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, virtualPosition, vec3(0.0f)));
   if (any(previousUv <= vec2(0.0f)) || any(previousUv >= vec2(1.0f))) {
     return glossyHistoryCreateEmpty();
   }

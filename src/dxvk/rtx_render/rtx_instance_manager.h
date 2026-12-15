@@ -46,6 +46,21 @@ class DxvkDevice;
 class ResourceCache;
 class CameraManager;
 
+// Selects how much of an instance RtInstance::asJson writes.
+// Each level includes the members of the levels below it.
+enum class InstanceDetailLevel : uint32_t {
+  // Identifies the instance: its ids, original hashes, replacement, and whether it is hidden or traced.
+  Summary = 0,
+  // Adds what a consumer outside the renderer can act on, such as transforms, geometry and cameras.
+  Standard,
+  // Adds the renderer's own bookkeeping, such as TLAS instance fields and bindless slots.
+  Full,
+
+  Count
+};
+
+struct AssetReplacer;
+
 // RtInstance defines a SceneObjects placement/parameterization within the current scene.
 class RtInstance {
 public:
@@ -78,14 +93,6 @@ public:
   const Vector3& getPrevWorldPosition() const { return surface.prevObjectToWorld.data[3].xyz(); }
 
   bool isCreatedThisFrame(uint32_t frameIndex) const { return frameIndex == m_frameCreated; }
-  // NV-DXVK start: churn-aware bucketing
-  // Instances that were only just created (short-lived particles, streamed-in geometry) have no
-  // motion history yet; keeping them with the churning set for a while avoids dirtying the static
-  // buckets once per spawn.
-  bool isCreatedRecently(uint32_t frameIndex, uint32_t holdFrames) const {
-    return m_frameCreated != kInvalidFrameIndex && frameIndex - m_frameCreated <= holdFrames;
-  }
-  // NV-DXVK end
 
   // Particle-emitter spawn-discontinuity guard state (rtx.particles.enableDiscontinuityGuard).
   // velocityMovingAverage tracks the emitter's per-frame world translation. A one-frame motion that
@@ -136,6 +143,10 @@ public:
   uint32_t getFrameAge() const { return m_frameLastUpdated - m_frameCreated; }
   // Signal this object should be collected on the next GC pass
   void markForGarbageCollection() const;
+  // Records that AccelManager submitted billboards of this instance to the ray-traced scene this frame.
+  // Rays can then hit the instance even when its geometric mask is 0.
+  // setFrameLastUpdated clears it on the next frame.
+  void markTracedThroughBillboards() const { m_isTracedThroughBillboards = true; }
   // Returns true if a new camera type was registered
   bool registerCamera(CameraType::Enum cameraType, uint32_t frameIndex);
   bool isCameraRegistered(CameraType::Enum cameraType) const;
@@ -207,24 +218,10 @@ uint32_t getFirstBillboardIndex() const { return m_firstBillboard; }
   bool isBlasDirty() const { return m_blasDirty; }
   void clearBlasDirty() { m_blasDirty = false; }
 
-  // NV-DXVK start: transform churn tracking for merged-BLAS bucketing
-  // Records a transform change so AccelManager can keep instances that move every frame out of
-  // the buckets holding static geometry (a moving instance forces its whole bucket to be re-routed
-  // and its merged BLAS refitted each frame).
-  void noteTransformChanged(uint32_t frame) {
-    if (m_frameLastTransformChanged != frame) {
-      m_framePrevTransformChanged = m_frameLastTransformChanged;
-      m_frameLastTransformChanged = frame;
-    }
-  }
+  // NV-DXVK start: merged-BLAS bucket diagnostics
+  // Records the frame of the last transform change, which rtx.logDynamicGeometryStats reports per dirtied bucket.
+  void noteTransformChanged(uint32_t frame) { m_frameLastTransformChanged = frame; }
   uint32_t getFrameLastTransformChanged() const { return m_frameLastTransformChanged; }
-  // Same hold behaviour as BlasEntry::isGeometryChurning.
-  bool isTransformChurning(uint32_t currentFrame) const {
-    return m_frameLastTransformChanged != kInvalidFrameIndex &&
-           m_framePrevTransformChanged != kInvalidFrameIndex &&
-           currentFrame - m_frameLastTransformChanged <= BlasEntry::kChurnHoldFrames &&
-           m_frameLastTransformChanged - m_framePrevTransformChanged <= 2;
-  }
   // NV-DXVK end
   bool isBillboardGeometryDirty() const { return m_billboardGeometryDirty; }
   void clearBillboardGeometryDirty() { m_billboardGeometryDirty = false; }
@@ -233,7 +230,13 @@ uint32_t getFirstBillboardIndex() const { return m_firstBillboard; }
 
   PrimInstanceOwner& getPrimInstanceOwner() { return m_primInstanceOwner; }
   
-  void printDebugInfo() const;
+  // Returns whether the instance is in the ray-traced scene, so primary rays can hit it.
+  bool isTraced() const;
+  // Returns the instance as a JSON object, which printDebugInfo and the visible-set dump share.
+  // Leaves out the replacement members when pReplacer is null.
+  std::string asJson(InstanceDetailLevel detail, AssetReplacer* pReplacer, int indentLevel) const;
+  // Prints the instance at a detail level, then the BLAS, draw call and surface the instance uses.
+  void printDebugInfo(AssetReplacer* pReplacer = nullptr, InstanceDetailLevel detail = InstanceDetailLevel::Standard) const;
 
 private:
 
@@ -256,9 +259,8 @@ private:
 
   mutable uint32_t m_frameLastUpdated = kInvalidFrameIndex;
   mutable uint32_t m_frameCreated = kInvalidFrameIndex;
-  // NV-DXVK start: transform churn tracking for merged-BLAS bucketing
+  // NV-DXVK start: merged-BLAS bucket diagnostics
   uint32_t m_frameLastTransformChanged = kInvalidFrameIndex;
-  uint32_t m_framePrevTransformChanged = kInvalidFrameIndex;
   // NV-DXVK end
 
   // Particle-emitter spawn-discontinuity guard state, lazily allocated (null for non-emitter instances).
@@ -286,6 +288,7 @@ private:
   bool m_isAnimated = false;
 
   mutable bool m_isMarkedForGC = false;
+  mutable bool m_isTracedThroughBillboards = false;
 
   bool m_isHidden = false;
   bool m_isPlayerModel = false;
@@ -299,6 +302,13 @@ private:
   BlasEntry* m_linkedBlas = nullptr;
   XXH64_hash_t m_materialHash = kEmptyHash;
   XXH64_hash_t m_materialDataHash = kEmptyHash;
+
+  // These hold the original mesh hash, replacement index and mesh replacements drawn for renderer-created clones,
+  // which have no ReplacementInstance.
+  XXH64_hash_t m_originalMeshHash = kEmptyHash;
+  uint32_t m_originalReplacementIndex = ReplacementInstance::kInvalidReplacementIndex;
+  std::shared_ptr<const ReplacementBucket> m_originalMeshReplacements;
+
   XXH64_hash_t m_texcoordHash = kEmptyHash;
   XXH64_hash_t m_indexHash = kEmptyHash;
   VkAccelerationStructureInstanceKHR m_vkInstance;
@@ -449,6 +459,7 @@ public:
 
   const std::array<Matrix3, 2>& getEyeShadingToWorld() const { return m_eyeShadingToWorld; }
   const std::array<Matrix3, 2>& getEyeWorldToShading() const { return m_eyeWorldToShading; }
+  float getViewModelDistanceScale() const { return m_viewModelDistanceScale; }
 
   void createPlayerModelVirtualInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
 
@@ -509,6 +520,8 @@ private:
   std::array<Matrix3, 2> m_eyeShadingToWorld;
   std::array<Matrix3, 2> m_eyeWorldToShading;
   bool m_hasViewModelEyeCorrection = false;
+  // Mean linear scale of this frame's view-model perspective correction (1 without one).
+  float m_viewModelDistanceScale = 1.0f;
 
   // Previous frame's view-model FOV, for detecting in-progress zoom transitions.
   float m_heldEquipmentPrevFovDegrees = -1.f;
@@ -579,7 +592,8 @@ private:
 
   void removeInstance(RtInstance* instance);
 
-  static RtSurface::AlphaState calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData);
+  static RtSurface::AlphaState calculateAlphaState(const DrawCallState& drawCall, const MaterialData& materialData,
+                                                   AlphaBlendDissolve alphaBlendDissolve);
 
   // Modifies an instance given active developer options. Returns true if the instance was modified
   bool applyDeveloperOptions(RtInstance& currentInstance, const DrawCallState& drawCall);

@@ -49,6 +49,7 @@
 #define BINDING_VALUE_NOISE_SAMPLER              18
 #define BINDING_SAMPLER_READBACK_BUFFER          19
 #define BINDING_LIGHT_IDENTITY_BUFFER            20
+#define BINDING_EYE_DATA_BUFFER                  21
 
 // The atmosphere and cloud bindings sit above every pass-specific binding and below the D3D9 resource slots,
 // which start at baseSlotOffset (1000) in dxso_util.h.
@@ -63,7 +64,7 @@
 #define BINDING_CLOUD_SHADOW_MAP                 906
 #define BINDING_CLOUD_SAMPLER                    907
 
-#define COMMON_MAX_BINDING                       BINDING_LIGHT_IDENTITY_BUFFER
+#define COMMON_MAX_BINDING                       BINDING_EYE_DATA_BUFFER
 #define COMMON_NUM_BINDINGS                      (COMMON_MAX_BINDING + 1)
 
 // Note: Used to represent a non-existent buffer
@@ -79,18 +80,14 @@
 
 #define SAMPLER_FEEDBACK_INVALID           uint16_t(0xFFFF)
 #define SAMPLER_FEEDBACK_MAX_TEXTURE_COUNT uint16_t(0xFFFF)
+#define SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 15 // levels are relative to a 32768 texture, the largest one streamed
+#define SAMPLER_FEEDBACK_LEVEL_COUNT (SAMPLER_FEEDBACK_REFERENCE_SIZE_LOG2 + 1) // per texture a sample count per level
 
-// Sampler feedback measures the accessed mip against a fixed square reference texture rather than
-// against the texture actually bound, so that differently sized assets report a comparable value.
-// A reported index N means the surface needs (SAMPLER_FEEDBACK_REFERENCE_MIP_COUNT - N) mips counted
-// from the finest mip: how many mips a surface needs follows from its UV gradient, not from the
-// resolution of the texture it happens to sample.
-#define SAMPLER_FEEDBACK_REFERENCE_TEXTURE_SIZE 4096
-#define SAMPLER_FEEDBACK_REFERENCE_MIP_COUNT    13
-
-// Note: Light array may only be up to a size of 2^16-1, allowing the last index to be
+// Note: Light array may only be up to a size of 2^16-2, allowing the last index to be
 // used for an invalid index similar to the max binding index for materials.
 #define LIGHT_INDEX_INVALID (0xFFFF)
+// The index before the invalid index is reserved for the environment light in volumetric ReSTIR reservoirs.
+#define LIGHT_INDEX_ENVIRONMENT (0xFFFE)
 
 #ifdef __cplusplus
 
@@ -115,6 +112,7 @@
   SAMPLER3D(BINDING_VALUE_NOISE_SAMPLER)                            \
   RW_STRUCTURED_BUFFER(BINDING_SAMPLER_READBACK_BUFFER)             \
   STRUCTURED_BUFFER(BINDING_LIGHT_IDENTITY_BUFFER)                  \
+  STRUCTURED_BUFFER(BINDING_EYE_DATA_BUFFER)                        \
   TEXTURE2D(BINDING_ATMOSPHERE_TRANSMITTANCE_LUT)                   \
   TEXTURE2D(BINDING_ATMOSPHERE_MULTISCATTERING_LUT)                 \
   TEXTURE2D(BINDING_ATMOSPHERE_SKY_VIEW_LUT)                        \

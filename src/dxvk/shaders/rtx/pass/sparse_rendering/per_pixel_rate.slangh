@@ -29,6 +29,10 @@
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "rtx/pass/nrc/nrc_utilities.slangh"
 #include "rtx/utility/noise.slangh"
+#include "rtx/algorithm/rng_offsets.slangh"
+
+// Starts after the integrator's last draw to limit any correlation.
+static const uint32_t kSparseActivityRngOffset = kPathBounceLimit * kApproxRNGSamplesPerBounce + kRNGOffsetSampleClosestHitShader;
 
 // Returns a deterministic [0,1) sample for thresholding the per-pixel sampling rate.
 float calculatePerPixelRateThreshold(uvec2 pixelCoordinate, SparseRenderingArgs args, uint32_t frameIdx)
@@ -42,14 +46,15 @@ float calculatePerPixelRateThreshold(uvec2 pixelCoordinate, SparseRenderingArgs 
     }
     case PerPixelRateNoiseSource::BlueNoise128x128x64x8:
     {
-      const ivec3 c = ivec3(int(pixelCoordinate.x & 127u), int(pixelCoordinate.y & 127u), int(frameIdx & 63u));
-      return BlueNoise.Load(int4(c, 0)).r;
+      // The read moves every 64 frames, so no pixel stays inactive across cycles.
+      RNG rng = createRNG(pixelCoordinate, frameIdx, kSparseActivityRngOffset);
+      return getNextSampleBlueNoise(rng);
     }
   }
 }
 
-// The sampling rate lives in an R8_UNORM texture, and the mask pass repeats the activity test on the value it
-// reads back. So the writer has to test what the reader will see: n / 255, the hardware decode, not n * (1/255).
+// The sampling rate lives in an R8_UNORM texture, and its readers scale the radiance by the value they read back.
+// So the activity test has to use what they will see: n / 255, the hardware decode, not n * (1/255).
 uint quantizeSamplingRate(float samplingRate)
 {
   return uint(round(clamp(samplingRate, 0.0f, 1.0f) * 255.0f));
@@ -60,8 +65,7 @@ float dequantizeSamplingRate(uint samplingRate255)
   return float(samplingRate255) / 255.0f;
 }
 
-// Per-pixel-rate active selection given an already-computed sampling rate. Returns active==true
-// with probability ~rate via the configured per-pixel noise source.
+// Returns whether the pixel is active, with the probability calculateActivityProbability gives for the rate.
 bool isActivePixelFromSamplingRate(
   uvec2 pixelCoordinate,
   float samplingRate,
@@ -69,7 +73,7 @@ bool isActivePixelFromSamplingRate(
   uint32_t frameIdx)
 {
   const float threshold = calculatePerPixelRateThreshold(pixelCoordinate, args, frameIdx);
-  return threshold <= samplingRate;
+  return threshold < calculateActivityProbability(samplingRate, args);
 }
 
 // Decorrelates the training query-pixel selection key from the per-pixel rate thresholds.
@@ -80,10 +84,15 @@ static const uint32_t kNrcTrainingQueryKeySampleOffset = 0x9E3779B9u;
 static const float kNrcTrainingQueryKeyScale = float((1u << (32u - Nrc::kNrcTrainingQueryKeyShift)) - 1u);
 
 // Key selecting one query pixel per training cell (highest wins); non-zero so 0 means an empty reservoir.
-// candidateProbability is the pixel's sampling rate, which is also its chance of competing, since a pixel is a
-// candidate exactly on the frames it is active.
-uint calculateNrcTrainingQueryKey(uvec2 pixelCoordinate, uint32_t frameIdx, float candidateProbability)
+// A pixel is a candidate exactly on the frames it is active, so its activity probability is its chance of competing.
+uint calculateNrcTrainingQueryKey(
+  uvec2 pixelCoordinate,
+  float samplingRate,
+  SparseRenderingArgs args,
+  uint32_t frameIdx)
 {
+  const float candidateProbability = calculateActivityProbability(samplingRate, args);
+
   // White noise, not the blue noise the activity test uses: its tiling would keep picking the same pixel per cell.
   const float u = whiteNoise(pixelCoordinate, frameIdx, kNrcTrainingQueryKeySampleOffset);
 

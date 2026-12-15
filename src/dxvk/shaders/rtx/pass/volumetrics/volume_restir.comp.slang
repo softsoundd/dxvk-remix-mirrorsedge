@@ -35,6 +35,8 @@
 // volumetric ReSTIR operations done with respect to light radiance take it into account (e.g.
 // ensuring lights that are significantly boosted are sampled from more).
 #define ENABLE_VOLUMETRIC_RADIANCE_SCALE 1
+// Exposes the environment light as an extra light type through the RTXDI application bridge, which only volume passes sample.
+#define VOLUME_ENVIRONMENT_LIGHT_SAMPLING 1
 
 #define INITIAL       0
 #define VISIBILITY    1
@@ -57,6 +59,14 @@ void main()
 [numthreads(16, 8, 1)]
 void main(uint3 ipos : SV_DispatchThreadID)
 { 
+  // The dispatch is rounded up to whole workgroups.
+  // Padding threads past the last active froxel volume would index outside the camera array and the packed X dimension of VolumeReservoirs.
+  const uint activeFroxelWidth = cb.volumeArgs.restirFroxelGridDimensions.x * cb.volumeArgs.numActiveFroxelVolumes;
+  if (ipos.x >= activeFroxelWidth)
+  {
+    return;
+  }
+
   volume_restir_pass(ipos);
 }
 #endif

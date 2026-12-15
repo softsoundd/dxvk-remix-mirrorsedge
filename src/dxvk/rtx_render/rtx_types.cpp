@@ -144,9 +144,11 @@ namespace dxvk {
       , identityHash(key.identityHash)
       , spatialMapHash(key.spatialMapHash)
       , materialHash(key.materialHash)
+      , originalMeshHash(key.originalMeshHash)
       , vertexPositionHash(key.vertexPositionHash)
       , centroid(key.worldPos)
       , prevCentroid(key.worldPos)
+      , pose(key.pose.value_or(Pose { key.worldPos }))
       , frameCreated(frameId)
       , textureTransform(key.textureTransform)
       , texgenMode(key.texgenMode)
@@ -467,6 +469,7 @@ namespace dxvk {
       { InstanceCategories::HairCards, &RtxOptions::hairCardTextures() },
       { InstanceCategories::ViewModel, &RtxOptions::viewModelTextures() },
       { InstanceCategories::CullBackfacesInShadows, &RtxOptions::cullBackfacesInShadowTextures() },
+      { InstanceCategories::SmoothNormals, &RtxOptions::smoothNormalsTextures() },
     };
 
     // Under the option mutex: the CS thread assigns whole sets (RtxOptionImpl::copyValue) under it
@@ -540,6 +543,7 @@ namespace dxvk {
     setCategory(InstanceCategories::HairCards, matched(InstanceCategories::HairCards));
     setCategory(InstanceCategories::ViewModel, matched(InstanceCategories::ViewModel));
     setCategory(InstanceCategories::CullBackfacesInShadows, matched(InstanceCategories::CullBackfacesInShadows));
+    setCategory(InstanceCategories::SmoothNormals, matched(InstanceCategories::SmoothNormals));
   }
 
   void DrawCallState::setupCategoriesForGeometry() {

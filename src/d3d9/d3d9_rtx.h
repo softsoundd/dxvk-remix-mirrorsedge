@@ -1456,6 +1456,13 @@ namespace dxvk {
     DxvkBufferSlice allocVertexCaptureBuffer(const VkDeviceSize size, bool allowPooledBuffer);
     void trimVertexCaptureBufferPool();
 
+    // Returns the RasterGeometry buffer that processVertices fills from the element.
+    // Returns null when the element is not used for ray tracing.
+    RasterBuffer* getTargetBuffer(const D3DVERTEXELEMENT9& element, RasterGeometry& geoData) const;
+
+    // Returns true when the bound vertex streams hold every vertex in the range.
+    bool validateVertexRange(const VertexContext vertexContext[caps::MaxStreams], int64_t firstVertex, uint32_t vertexCount);
+
     void processVertices(const VertexContext vertexContext[caps::MaxStreams], int vertexIndexOffset, RasterGeometry& geoData);
 
     bool processRenderState(const DrawContext& drawContext);
@@ -1827,11 +1834,9 @@ namespace dxvk {
       bool useBuffersDirectly = false;
       bool fogIgnoreSky = false;
       bool needsMeshBoundingBox = false;
-      bool validateCPUIndexData = false;
       bool alwaysCopyDecalGeometries = false;
       bool terrainAsDecalsEnabledIfNoBaker = false;
       bool terrainAsDecalsAllowOverModulate = false;
-      bool enableMultiStageTextureFactorBlending = false;
       bool ignoreAllVertexColorBakedLighting = false;
       bool vertexColorIsBakedLighting = false;
       bool logReplacementResolution = false;
@@ -1848,7 +1853,6 @@ namespace dxvk {
       const fast_unordered_set* neverAlbedoTextures = nullptr;
       const fast_unordered_set* preferredAlbedoTextures = nullptr;
       const fast_unordered_set* ue3CompositeMaterialTextures = nullptr;
-      const fast_unordered_set* smoothNormalsTextures = nullptr;
       const fast_unordered_set* ignoreBakedLightingTextures = nullptr;
       const fast_unordered_set* raytracedRenderTargetTextures = nullptr;
       const fast_unordered_set* vsTexcoordCaptureOutlierTextures = nullptr;
@@ -1874,7 +1878,6 @@ namespace dxvk {
       fast_unordered_set neverAlbedoTextures;
       fast_unordered_set preferredAlbedoTextures;
       fast_unordered_set ue3CompositeMaterialTextures;
-      fast_unordered_set smoothNormalsTextures;
       fast_unordered_set ignoreBakedLightingTextures;
       fast_unordered_set raytracedRenderTargetTextures;
       fast_unordered_set vsTexcoordCaptureOutlierTextures;

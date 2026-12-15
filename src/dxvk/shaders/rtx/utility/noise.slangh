@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
 *
 * Permission is hereby granted, free of charge, to any person obtaining a
 * copy of this software and associated documentation files (the "Software"),
@@ -214,12 +214,8 @@ RNG createRNGAnywhere(uint temporalIdx, uint offset)
   return createRNG(pixelIdx, temporalIdx, offset);
 }
 
-// Note: Used for validating blue noise implementation. Set to 1 to use white noise for everything which should be
-// fairly purely random with full float precision. Blue noise on the other hand will be quantized to the precision of
-// unorms in the blue noise texture, but generally this does not matter even as low as 8 bits of precision.
-#ifndef WHITE_NOISE_OVERRIDE
-#define WHITE_NOISE_OVERRIDE 0
-#endif
+// The blue noise texture is 8-bit, so it holds 256 distinct values.
+static const float kBlueNoiseValueCount = 256.0f;
 
 // Samples a floating point noise value from the RNG. Returned range is [0, 1)
 // Note: This is a scalar (1D) sample value, ideally it should only be used for uncorrelated 1D scalar samples, not samples
@@ -227,13 +223,11 @@ RNG createRNGAnywhere(uint temporalIdx, uint offset)
 // generate proper 2D or 3D blue noise samples however, so subsequent samples of this should at least be reasonable as this
 // roughly follows the spatio-temporal blue noise algorithm for scalar generation. This could be improved some day however.
 // See: "Scalar Spatiotemporal Blue Noise Masks": https://arxiv.org/pdf/2112.09629.pdf
+[ForceInline]
 float getNextSampleBlueNoise(inout RNG rng)
 {
   const uint oldSeed = rng.seed++;
 
-#if WHITE_NOISE_OVERRIDE
-  return whiteNoise(rng.pixelIdx, rng.temporalIdx, oldSeed);
-#else
   // Note: Increment the seed once per sample to let each sample be distinct within the current blue noise
   // temporal layer.
   uvec2 seedOffset = uvec2(R2(oldSeed) * uvec2(128, 128));
@@ -241,9 +235,15 @@ float getNextSampleBlueNoise(inout RNG rng)
                                             (rng.pixelIdx.y + seedOffset.y) & 127, 
                                             (rng.temporalIdx) & (RNG_SEED_FRAME_RANGE - 1)), 
                                             0).r;
-  const float quantum = 1.0f / 255.0f;
   // unorm blue noise texture returns values in the range [0, 1], make sure to never return 1.0 exactly
   // as a number of sampling strategies use a [0, 1) range.
-  return min(value, 1.0f - quantum);
-#endif
+  // Remapping to n / 256 does that while keeping the 256 values evenly spaced.
+  return value * ((kBlueNoiseValueCount - 1.0f) / kBlueNoiseValueCount);
+}
+
+// Returns the rate at which getNextSampleBlueNoise(rng) < probability passes, a multiple of 1 / 256.
+// Divide by this rather than by probability, so passing samples are weighted by the rate they actually pass.
+float calculateBlueNoisePassProbability(float probability)
+{
+  return ceil(probability * kBlueNoiseValueCount) / kBlueNoiseValueCount;
 }

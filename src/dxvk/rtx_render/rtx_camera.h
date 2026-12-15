@@ -48,6 +48,10 @@ namespace dxvk
     };
   }
 
+  // Holds the names of CameraType values, indexed by value.
+  constexpr const char* kCameraTypeNames[] = { "Main", "ViewModel", "Portal0", "Portal1", "Sky", "RenderToTexture", "Unknown" };
+  static_assert(sizeof(kCameraTypeNames) / sizeof(kCameraTypeNames[0]) == CameraType::Count, "kCameraTypeNames must name every CameraType value.");
+
   class HaltonSamplePattern
   {
   public:
@@ -298,6 +302,12 @@ namespace dxvk
 
     Vector3 getPreviousPosition(bool freecam = true) const;
 
+    // The previous frame's primary ray origin minus this frame's, each the fp32 position its frame was rendered from.
+    Vector3d getPreviousPositionDelta(bool freecam = true) const;
+    // View space to the previous frame's view space, displaced by the ray origins rather than the unrounded positions,
+    // so that it agrees with the motion vectors.
+    Matrix4d getViewToPreviousView(bool freecam = true) const;
+
     // Note: getNearPlane() / getFarPlane() return values
     // corresponding to the viewToProjection matrix passed into update(..),
     // and NOT to the viewToProjection in the m_matCache, because of 'enableNearPlaneOverride' option.
@@ -322,6 +332,9 @@ namespace dxvk
     const Matrix4d& getPreviousProjectionToViewJittered() const { return m_matCache[MatrixType::PreviousProjectionToViewJittered]; }
 
     void setResolution(const uint32_t renderResolution[2], const uint32_t finalResolution[2]);
+    // Returns the final output resolution in pixels, after upscaling.
+    // Returns {0,0} until setResolution runs.
+    const uint32_t* getFinalResolution() const { return m_finalResolution; }
     bool update(
       uint32_t frameIdx, const Matrix4& newWorldToView, const Matrix4& newViewToProjection,
       float fov, float aspectRatio, float nearPlane, float farPlane, bool isLHS, uint32_t flags = (uint32_t)UpdateFlag::UpdateNormal

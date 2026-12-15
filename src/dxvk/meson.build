@@ -110,6 +110,8 @@ dxvk_src = files([
   'dxvk_limits.h',
   'dxvk_memory.cpp',
   'dxvk_memory.h',
+  'dxvk_memory_diagnostics.cpp',
+  'dxvk_memory_diagnostics.h',
   'dxvk_meta_blit.cpp',
   'dxvk_meta_blit.h',
   'dxvk_meta_clear.cpp',
@@ -179,6 +181,7 @@ dxvk_src = files([
   'rtx_render/rtx_accel_manager.h',
   'rtx_render/rtx_accumulation.cpp',
   'rtx_render/rtx_accumulation.h',
+  'rtx_render/rtx_alpha_blend_dissolve.h',
   'rtx_render/rtx_sparse_rendering.cpp',
   'rtx_render/rtx_sparse_rendering.h',
   'rtx_render/rtx_asset_data.h',
@@ -214,6 +217,8 @@ dxvk_src = files([
   'rtx_render/rtx_composite.h',
   'rtx_render/rtx_context.cpp',
   'rtx_render/rtx_context.h',
+  'rtx_render/rtx_crash_report_tags.cpp',
+  'rtx_render/rtx_crash_report_tags.h',
   'rtx_render/rtx_gpu_crash.cpp',
   'rtx_render/rtx_gpu_crash.h',
   'rtx_render/rtx_debug_view.cpp',
@@ -244,6 +249,7 @@ dxvk_src = files([
   'rtx_render/rtx_game_capturer.cpp',
   'rtx_render/rtx_game_capturer.h',
   'rtx_render/rtx_game_capturer_utils.h',
+  'rtx_render/rtx_generation_array.h',
   'rtx_render/rtx_geometry_utils.cpp',
   'rtx_render/rtx_geometry_utils.h',
   'rtx_render/rtx_global_volumetrics.cpp',
@@ -256,6 +262,9 @@ dxvk_src = files([
   'rtx_render/rtx_gpu_pass_timer.h',
   'rtx_render/rtx_gpu_profile.cpp',
   'rtx_render/rtx_gpu_profile.h',
+  'rtx_render/rtx_gpu_resident_scene.cpp',
+  'rtx_render/rtx_gpu_resident_scene.h',
+  'rtx_render/rtx_gpu_resident_scene_nee.h',
   'rtx_render/rtx_graphics_preset.h',
   'rtx_render/rtx_hashing.cpp',
   'rtx_render/rtx_hashing.h',
@@ -369,6 +378,8 @@ dxvk_src = files([
   'rtx_render/rtx_shader_manager.cpp',
   'rtx_render/rtx_shader_manager.h',
   'rtx_render/rtx_skipping_writer.h',
+  'rtx_render/rtx_sky_compositor.cpp',
+  'rtx_render/rtx_sky_compositor.h',
   'rtx_render/rtx_sky_utils.h',
   'rtx_render/rtx_sparse_unique_cache.h',
   'rtx_render/rtx_spatially_hashed_radiance_cache.cpp',
@@ -387,6 +398,8 @@ dxvk_src = files([
   'rtx_render/rtx_texture.h',
   'rtx_render/rtx_texture_manager.cpp',
   'rtx_render/rtx_texture_manager.h',
+  'rtx_render/rtx_texture_streaming.cpp',
+  'rtx_render/rtx_texture_streaming.h',
   'rtx_render/rtx_tone_mapping.cpp',
   'rtx_render/rtx_tone_mapping.h',
   'rtx_render/rtx_types.cpp',
@@ -395,7 +408,11 @@ dxvk_src = files([
   'rtx_render/rtx_ue3_map_settings.h',
   'rtx_render/rtx_ue3_tone_mapping.cpp',
   'rtx_render/rtx_ue3_tone_mapping.h',
+  'rtx_render/rtx_upload_pages.h',
   'rtx_render/rtx_utils.h',
+  'rtx_render/rtx_visible_set_exporter.cpp',
+  'rtx_render/rtx_visible_set_exporter.h',
+  'rtx_render/rtx_visible_set_serialize.h',
   'rtx_render/rtx_water_sim.cpp',
   'rtx_render/rtx_water_sim.h',
   'rtx_render/rtx_xess.cpp',
@@ -405,9 +422,13 @@ dxvk_src = files([
   'rtx_render/rtx_system_info.h',
   
   'rtx_render/rtx_particle_spawn_cache.h',
+  'shaders/rtx/pass/particles/particle_spawn_mask.h',
   'rtx_render/rtx_particle_system.cpp',
   'rtx_render/rtx_particle_system.h',
   'shaders/rtx/pass/particles/particle_screen_size.h',
+
+  'rtx_render/rtx_geometry_initializer.cpp',
+  'rtx_render/rtx_geometry_initializer.h',
 
   'rtx_render/rtx_point_instancer_system.cpp',
   'rtx_render/rtx_point_instancer_system.h',
@@ -463,8 +484,10 @@ dxvk_src = files([
   'imgui/dxvk_imgui_about.h',
   'imgui/dxvk_imgui_capture.cpp',
   'imgui/dxvk_imgui_capture.h',
+  'imgui/dxvk_imgui_development_settings.cpp',
   'imgui/dxvk_imgui_first_use_guide.cpp',
   'imgui/dxvk_imgui_first_use_guide.h',
+  'imgui/dxvk_imgui_gpu_overrides.cpp',
   'imgui/dxvk_imgui_splash.cpp',
   'imgui/dxvk_imgui_splash.h',
   'imgui/rtx_user_menu.cpp',
@@ -529,11 +552,24 @@ submodules_dep = declare_dependency(
 )
 
 generated_dxvk_shaders = glsl_generator.process(dxvk_shaders)
+
+# The runtime prefers the debug shaders, so every build of rtx_shaders also refreshes them.
+rtx_shaders_depends = []
+if get_option('enable_shader_debug_info')
+  rtx_shaders_depends += custom_target(
+    'rtx_shaders_debug',
+    build_by_default: true,
+    output: ['_built_shaders_debug.txt'],
+    command: [ python_interpreter ] + rtx_shaders_debug_command_arguments
+  )
+endif
+
 rtx_shaders = custom_target(
   'rtx_shaders',
   build_by_default: true,
   output: ['_built_shaders.txt'],
-  command: [ python_interpreter ] + rtx_shaders_command_arguments
+  command: [ python_interpreter ] + rtx_shaders_command_arguments,
+  depends: rtx_shaders_depends
 )
 
 dxvk_embedded_data_files = files([
@@ -567,7 +603,7 @@ dxvk_deps += delayimp_dep
 dxvk_lib = static_library('dxvk', dxvk_src, dxvk_version, [generated_dxvk_shaders, rtx_shaders, dxvk_generated_embedded_files],
   link_with           : [ util_lib, spirv_lib, usd_plugins ], 
   dependencies        : [ dxvk_deps ],
-  include_directories : [ dxvk_include_path, dxvk_shader_include_path, rtxdi_include_path, remix_api_include_path, rtxcr_include_path, submodules_include_path ],
+  include_directories : [ dxvk_include_path, dxvk_shader_include_path, remix_api_include_path, rtxcr_include_path, submodules_include_path ],
   override_options    : ['cpp_std='+dxvk_cpp_std],
   # Force switch statements over enums to either cover all cases or have a default case.
   cpp_args            : dxvk_is_msvc ? ['/we4062', '/DREMIX_LIBRARY_EXPORTS=1'] : ['-Wswitch'],

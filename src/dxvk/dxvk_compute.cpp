@@ -22,6 +22,9 @@
 #include <cstring>
 
 #include "../util/util_time.h"
+// NV-DXVK start: Metric to track shader compile times
+#include "../util/log/metrics.h"
+// NV-DXVK end
 
 #include "dxvk_compute.h"
 #include "dxvk_device.h"
@@ -180,8 +183,14 @@ namespace dxvk {
       t0 = dxvk::high_resolution_clock::now();
     
     VkPipeline pipeline = VK_NULL_HANDLE;
-    if (m_vkd->vkCreateComputePipelines(m_vkd->device(),
-          m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
+    // NV-DXVK start: Metric to track shader compile times
+    VkResult result;
+    {
+      Metrics::ShaderCompileScope compileScope(m_shaders.cs->debugName());
+      result = m_vkd->vkCreateComputePipelines(m_vkd->device(), m_pipeMgr->m_cache->handle(), 1, &info, nullptr, &pipeline);
+    }
+    // NV-DXVK end
+    if (result != VK_SUCCESS) {
       Logger::err("DxvkComputePipeline: Failed to compile pipeline");
       Logger::err(str::format("  cs  : ", m_shaders.cs->debugName()));
       return VK_NULL_HANDLE;
@@ -192,6 +201,17 @@ namespace dxvk {
       auto td = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0);
       Logger::debug(str::format("DxvkComputePipeline: Finished in ", td.count(), " ms"));
     }
+
+    // NV-DXVK start: Name compute pipelines so GPU captures show them by name
+    if (m_vkd->vkSetDebugUtilsObjectNameEXT) {
+      const std::string debugName = m_shaders.cs->debugName();
+      VkDebugUtilsObjectNameInfoEXT nameInfo = { VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT };
+      nameInfo.objectType = VK_OBJECT_TYPE_PIPELINE;
+      nameInfo.objectHandle = (uint64_t) pipeline;
+      nameInfo.pObjectName = debugName.c_str();
+      m_vkd->vkSetDebugUtilsObjectNameEXT(m_vkd->device(), &nameInfo);
+    }
+    // NV-DXVK end
 
     return pipeline;
   }

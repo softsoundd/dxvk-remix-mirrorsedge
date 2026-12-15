@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 
 #include "dxvk_device.h"
 
@@ -91,6 +92,28 @@ namespace dxvk {
     delete s_instance;
     s_instance = nullptr;
   }
+
+#ifdef REMIX_SHADER_DEBUG_INFO_PATH
+  void ShaderManager::loadDebugSpirv(ShaderInfo& info) {
+    const auto filePath = std::filesystem::path{ WIDEN_MACRO_LITERAL(REMIX_SHADER_DEBUG_INFO_PATH) } / (std::string{ info.m_name } + ".spv");
+    const auto spirvPath = filePath.u8string();
+
+    std::ifstream file(filePath, std::ios::binary);
+
+    if (!file) {
+      Logger::warn(str::format("No debug info SPIR-V found, using the embedded shader: \"", spirvPath, "\""));
+      return;
+    }
+
+    SpirvCodeBuffer code(file);
+
+    if (code.size()) {
+      info.m_staticCode = code;
+    } else {
+      Logger::warn(str::format("Shader file was empty: \"", spirvPath, "\""));
+    }
+  }
+#endif
 
 #ifdef REMIX_DEVELOPMENT
   void ShaderManager::update() {
@@ -570,6 +593,9 @@ namespace dxvk {
 
     bool allShaderRecreationSuccessful = true;
 
+    // Other threads look up and add shaders during the reload.
+    std::lock_guard lock(m_shaderMapLock);
+
     for (auto& [name, info] : m_shaderMap) {
       const auto shaderSPIRVBinaryPath = (std::filesystem::path{ spirvBinaryOutputPath } / (std::string { info.m_name } + ".spv")).u8string();
 
@@ -580,8 +606,11 @@ namespace dxvk {
         SpirvCodeBuffer code(file);
 
         if (code.size()) {
-          info.m_staticCode = code; // Update the code
-          info.m_shader.emplace_back(createShader(info));
+          // The code goes into a copy because SpirvCodeBuffer has no move assignment.
+          // Clearing the map entry's code would keep its allocation.
+          ShaderInfo reloadInfo = info;
+          reloadInfo.m_staticCode = code;
+          info.m_shader.push_back(findOrRegisterShader(createShader(reloadInfo), reloadInfo));
 
           recreationSuccessful = true;
         }

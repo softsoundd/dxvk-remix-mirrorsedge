@@ -21,9 +21,11 @@
 */
 #include "rtx_draw_call_tracker.h"
 #include "rtx_options.h"
+#include "rtx_asset_replacer.h"
 #include "rtx_instance_manager.h"
 #include "rtx_ray_portal_manager.h"
 #include "rtx_intersection_test.h"
+#include "rtx_geometry_initializer.h"
 #include "dxvk_device.h"
 #include "../util/util_struct_hash.h"
 #include "../util/log/log.h"
@@ -171,9 +173,11 @@ namespace dxvk {
     match->identityHash = key.identityHash;
     match->vertexPositionHash = key.vertexPositionHash;
     match->materialHash = key.materialHash;
+    match->originalMeshHash = key.originalMeshHash;
     match->prevCentroid = match->centroid;
     match->centroid = key.worldPos;
     match->isViewModelDraw = key.isViewModelDraw;
+    match->pose = key.pose.value_or(ReplacementInstance::Pose { key.worldPos });
 
     // Gather moved instances for history repair using spatial hash and source vertex buffer as keys
     if (match->prevCentroid != match->centroid) {
@@ -284,6 +288,7 @@ namespace dxvk {
           match->materialHash = key.materialHash;
           match->prevCentroid = match->centroid;
           match->centroid = key.worldPos;
+          match->pose = key.pose.value_or(ReplacementInstance::Pose { key.worldPos });
           if (match->prevCentroid != match->centroid) {
             m_movedInstanceClusters[match->spatialMapHash][key.sourceVertexBufferAddress].push_back(match);
           }
@@ -307,22 +312,41 @@ namespace dxvk {
     const float spatialMapCellSize = RtxOptions::uniqueObjectDistance() * 2.f;
 
     // Runs once per candidate the search examines, so counting here measures the scan exactly.
+    // With a pose, the bones can carry the world placement: the pose centre must be within the tracking distance too
     auto l2Filter = [&](const ReplacementInstance* candidate) {
       ++m_identityStats.candidatesExamined;
       return candidate->frameLastSeen != currentFrameId &&
              candidate->materialHash == key.materialHash &&
              candidate->isViewModelDraw == key.isViewModelDraw &&
-             candidate->sourceVertexBufferAddress == key.sourceVertexBufferAddress;
+             candidate->sourceVertexBufferAddress == key.sourceVertexBufferAddress &&
+             (!key.pose || lengthSqr(candidate->pose.center - key.pose->center) <= uniqueObjectDistanceSqr);
     };
+
+    // With a pose, of the instances that match equally well, the one with the nearest pose wins
+    std::function<std::pair<float, float>(const ReplacementInstance*)> poseRank;
+    if (key.pose) {
+      poseRank = [&](const ReplacementInstance* candidate) {
+        return candidate->pose.rank(*key.pose);
+      };
+    }
 
     auto spatialMapIter = m_assetSpatialMaps.find(key.spatialMapHash);
     if (spatialMapIter != m_assetSpatialMaps.end()) {
       // Try exact transform + vertex position hash match first
       ReplacementInstance* exactTransformMatch = nullptr;
+      std::pair<float, float> exactTransformPoseRank { FLT_MAX, FLT_MAX };
       spatialMapIter->second.forEachAtTransform(key.transform, [&](const ReplacementInstance* candidate) {
-        if (candidate->vertexPositionHash == key.vertexPositionHash && l2Filter(candidate)) {
+        if (candidate->vertexPositionHash != key.vertexPositionHash || !l2Filter(candidate)) {
+          return false;
+        }
+        if (!poseRank) {
           exactTransformMatch = const_cast<ReplacementInstance*>(candidate);
           return true;
+        }
+        const std::pair<float, float> candidatePoseRank = poseRank(candidate);
+        if (candidatePoseRank < exactTransformPoseRank) {
+          exactTransformMatch = const_cast<ReplacementInstance*>(candidate);
+          exactTransformPoseRank = candidatePoseRank;
         }
         return false;
       });
@@ -334,8 +358,10 @@ namespace dxvk {
         computeDirtyFlags(exactTransformMatch, key);
         m_identityHashMap.erase(exactTransformMatch->identityHash);
         exactTransformMatch->identityHash = key.identityHash;
+        exactTransformMatch->originalMeshHash = key.originalMeshHash;
         m_identityHashMap[key.identityHash] = exactTransformMatch;
         exactTransformMatch->prevCentroid = exactTransformMatch->centroid;
+        exactTransformMatch->pose = key.pose.value_or(ReplacementInstance::Pose { key.worldPos });
         updateInstanceClusterCount(key.spatialMapHash, key.sourceVertexBufferAddress,
                                    false);
         return exactTransformMatch;
@@ -344,7 +370,7 @@ namespace dxvk {
       // Spatial nearest-neighbor search
       float nearestDistSqr = FLT_MAX;
       const ReplacementInstance* nearestMatch = spatialMapIter->second.getNearestData(
-        key.worldPos, uniqueObjectDistanceSqr, nearestDistSqr, l2Filter);
+        key.worldPos, uniqueObjectDistanceSqr, nearestDistSqr, l2Filter, poseRank);
 
       if (nearestMatch != nullptr) {
         ++m_identityStats.l2SpatialHits;
@@ -388,7 +414,8 @@ namespace dxvk {
   ReplacementInstance* DrawCallTracker::findOrCreateReplacementInstance(
       const DrawCallState& drawCallState,
       const RayPortalManager& rayPortalManager,
-      const MaterialData* overrideMaterialData) {
+      const MaterialData* overrideMaterialData,
+      const std::vector<uint32_t>* pRigidBones) {
     // Tracking hash uses topology only (indices + geometry descriptor), matching how the
     // baseline grouped instances by BlasEntry (topological hash). The material hash is used
     // as a filter in the spatial search, not as part of the key — this allows matching
@@ -396,8 +423,46 @@ namespace dxvk {
     const auto& hashes = drawCallState.getGeometryData().hashes;
     const Matrix4& objectToWorld = drawCallState.getTransformData().objectToWorld;
 
+    // Instances of a skinned mesh can share one objectToWorld and differ only in their bones.
+    // With pRigidBones, the bounding box moved by the average of the draw's bone matrices tells them apart.
+    // It lies near the posed geometry, and the bones' axes keep the pose's rotation and scale.
+    std::optional<ReplacementInstance::Pose> pose;
+    const SkinningData& skinning = drawCallState.getSkinningState();
+    const uint32_t boneEnd = std::min(skinning.numBones, uint32_t(skinning.pBoneMatrices.size()));
+    if (pRigidBones != nullptr && skinning.minBoneIndex < boneEnd) {
+      Matrix4 boneSum(0.f);
+      for (uint32_t i = skinning.minBoneIndex; i < boneEnd; ++i) {
+        boneSum += skinning.pBoneMatrices[i];
+      }
+      // Skinning writes only xyz of the transformed position, so the average is affine as well.
+      Matrix4 averageBone = boneSum / float(boneEnd - skinning.minBoneIndex);
+      averageBone[0].w = averageBone[1].w = averageBone[2].w = 0.f;
+      averageBone[3].w = 1.f;
+      const Matrix4 poseToWorld = objectToWorld * averageBone;
+      const AxisAlignedBoundingBox& box = drawCallState.getGeometryData().boundingBox;
+      const Matrix3 poseToWorld3(poseToWorld);
+      pose = ReplacementInstance::Pose {
+        box.getTransformedCentroid(poseToWorld),
+        { poseToWorld3[0], poseToWorld3[1], poseToWorld3[2] }
+      };
+    }
+
+    // The bone hash of the draw covers the bones from the lowest one its own vertices use, without their slots.
+    // A rigid part follows one slot, which can also lie below that bone.
+    // An unchanged identity skips the replacement's rebuild, so the matrix in each slot that a rigid part follows is part of it.
+    // Other bones below the lowest one are not, so that a change to an unused bone does not split two passes of one draw into two instances.
+    XXH64_hash_t identityHash = computeIdentityHash(drawCallState, overrideMaterialData);
+    if (pRigidBones != nullptr) {
+      for (const uint32_t rigidBone : *pRigidBones) {
+        if (rigidBone >= boneEnd) {
+          break;
+        }
+        identityHash = XXH3_64bits_withSeed(&skinning.pBoneMatrices[rigidBone], sizeof(Matrix4), identityHash);
+      }
+    }
+
     const ReplacementInstance::LookupKey key {
-      computeIdentityHash(drawCallState, overrideMaterialData),
+      identityHash,
       hashes.getHashForRule<rules::TopologicalHash>(),
       drawCallState.getMaterialData().getHash(),
       hashes[HashComponents::VertexPosition],
@@ -406,6 +471,9 @@ namespace dxvk {
       drawCallState.getTransformData().textureTransform,
       drawCallState.getTransformData().texgenMode,
       drawCallState.getGeometryData().sourceVertexBufferAddress,
+      // This is the original combined asset hash, which replacement lookups and mesh_<HASH> prims key on.
+      drawCallState.getHash(RtxOptions::geometryAssetHashRule()),
+      pose,
       drawCallState.cameraType == CameraType::ViewModel,
       drawCallState.decomposedInstanceId != kEmptyHash
     };
@@ -443,11 +511,14 @@ namespace dxvk {
       return nullptr;
     }
 
+    // With a pose, the bones can carry the world placement: the posed centre must match through the portal too
+    Vector3 virtualPoseCenter(0.f);
     auto portalFilter = [&](const ReplacementInstance* candidate) {
       return candidate != newInstance &&
              candidate->frameLastSeen != currentFrameId &&
              candidate->materialHash == key.materialHash &&
-             candidate->isViewModelDraw == key.isViewModelDraw;
+             candidate->isViewModelDraw == key.isViewModelDraw &&
+             (!key.pose || lengthSqr(candidate->pose.center - virtualPoseCenter) <= uniqueObjectDistanceSqr);
     };
 
     for (auto& rayPortalPair : rayPortalManager.getRayPortalPairInfos()) {
@@ -458,6 +529,10 @@ namespace dxvk {
         const auto& rayPortal = rayPortalPair->pairInfos[portalIdx];
         const Vector3 virtualPos = rayPortalManager.getVirtualPosition(
             key.worldPos, rayPortal.portalToOpposingPortalDirection);
+        if (key.pose) {
+          virtualPoseCenter = rayPortalManager.getVirtualPosition(
+              key.pose->center, rayPortal.portalToOpposingPortalDirection);
+        }
 
         float nearestDistSqr = FLT_MAX;
         const ReplacementInstance* portalMatch = spatialMapIter->second.getNearestData(
@@ -646,6 +721,14 @@ namespace dxvk {
           continue;
         }
       }
+
+      // Mark the survived instance replacement geometries to keep AssetReplacements::garbageCollect from releasing them.
+      if (replacementInstance->activeReplacements != nullptr) {
+        for (const auto& replacement : replacementInstance->activeReplacements->replacements) {
+          GeometryInitializer::setLastUsedFrame(replacement.geometry, currentFrame);
+        }
+      }
+
       ++i;
     }
   }

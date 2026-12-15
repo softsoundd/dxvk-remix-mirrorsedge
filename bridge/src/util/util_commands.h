@@ -54,6 +54,19 @@ namespace Commands {
     RemixApi_GetInitializationStatus,
     RemixApi_SetWaterSim,
     RemixApi_AddWaterDisturbance,
+    RemixApi_UpdateMaterial,
+    RemixApi_SceneInstanceAdd,
+    RemixApi_SceneInstanceUpdate,
+    RemixApi_SceneInstanceRemove,
+    RemixApi_SceneLightAdd,
+    RemixApi_SceneLightUpdate,
+    RemixApi_SceneLightRemove,
+    RemixApi_CreateTextureFromFile,
+    RemixApi_DestroyTexture,
+    RemixApi_AcquireConfigLayer,
+    RemixApi_SetConfigLayerBlending,
+    RemixApi_ReleaseConfigLayer,
+    RemixApi_CreateTextureFromMemory,
 
     Bridge_SharedHeap_AddSeg,
     Bridge_SharedHeap_Alloc,
@@ -496,6 +509,19 @@ namespace Commands {
     case RemixApi_GetInitializationStatus: return "RemixApi_GetInitializationStatus";
     case RemixApi_SetWaterSim: return "RemixApi_SetWaterSim";
     case RemixApi_AddWaterDisturbance: return "RemixApi_AddWaterDisturbance";
+    case RemixApi_UpdateMaterial: return "RemixApi_UpdateMaterial";
+    case RemixApi_SceneInstanceAdd: return "RemixApi_SceneInstanceAdd";
+    case RemixApi_SceneInstanceUpdate: return "RemixApi_SceneInstanceUpdate";
+    case RemixApi_SceneInstanceRemove: return "RemixApi_SceneInstanceRemove";
+    case RemixApi_SceneLightAdd: return "RemixApi_SceneLightAdd";
+    case RemixApi_SceneLightUpdate: return "RemixApi_SceneLightUpdate";
+    case RemixApi_SceneLightRemove: return "RemixApi_SceneLightRemove";
+    case RemixApi_CreateTextureFromFile: return "RemixApi_CreateTextureFromFile";
+    case RemixApi_DestroyTexture: return "RemixApi_DestroyTexture";
+    case RemixApi_AcquireConfigLayer: return "RemixApi_AcquireConfigLayer";
+    case RemixApi_SetConfigLayerBlending: return "RemixApi_SetConfigLayerBlending";
+    case RemixApi_ReleaseConfigLayer: return "RemixApi_ReleaseConfigLayer";
+    case RemixApi_CreateTextureFromMemory: return "RemixApi_CreateTextureFromMemory";
 
     case Bridge_SharedHeap_AddSeg: return "SharedHeap_AddSeg";
     case Bridge_SharedHeap_Alloc: return "SharedHeap_Alloc";

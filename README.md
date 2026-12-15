@@ -171,6 +171,17 @@ To profile:
 3. When ready, hit `Connect` in Tracy to begin profiling.
 4. It's best to collect at least 500 frames worth of data, so you can average out the results.
 
+To link GPU profilers such as Nsight Graphics back to shader source, build the shaders with full debug info:
+1. Open a command line window in a build folder (i.e. `dxvk-remix/_CompRelease_x64/`)
+2. Run `meson --reconfigure -D enable_shader_debug_info=true`
+3. Rebuild dxvk-remix-nv
+
+The debug info shaders are too large to embed in the DLL, so they are written to `src/dxvk/rtx_shaders_debug` in the build folder and loaded from there at runtime. Shaders missing from that folder fall back to the embedded version. Run `meson --reconfigure -D enable_shader_debug_info=false` to turn it off.
+
+Use the debug info shaders to find source lines, but measure performance with them turned off, because debug info can change the code the driver generates.
+
+Additionally, the environment variable `DXVK_PERF_EVENTS=1` can be set before launching to enable GPU performance markers.
+
 ### Remix API
 
 If there's an intent to use the Remix Renderer in projects with *available* source code, Direct3D 9 API can be utilized, since Remix's `d3d9.dll` implements the Direct3D 9 API.
@@ -184,8 +195,10 @@ Alternatively, Remix API can be used to programmatically pass the game data to t
 - [GPU Print](/documentation/GpuPrint.md)
 - [Opacity Micromap](/documentation/OpacityMicromap.md)
 - [Particle Spawn Distribution](/documentation/particle-spawn-distribution.md)
+- [Particle Birth Masking](/documentation/particle-spawn-masking.md)
 - [Remix API](/documentation/RemixSDK.md)
 - [Remix Runtime Binaries](/documentation/RemixRuntimeBinaries.md)
 - [Rtx Options](/RtxOptions.md)
 - [Terrain System](/documentation/TerrainSystem.md)
 - [Unit Test](/documentation/UnitTest.md)
+- [Agentic Remix](/documentation/AgenticRemix.md)

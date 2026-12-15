@@ -78,6 +78,7 @@ namespace pnext::detail {
     remixapi_MaterialInfoTranslucentEXT,
     remixapi_MaterialInfoOpaqueEXT,
     remixapi_MaterialInfoOpaqueSubsurfaceEXT,
+    remixapi_TextureFromMemoryInfo,
     remixapi_LightInfoSphereEXT,
     remixapi_LightInfoRectEXT,
     remixapi_LightInfoDiskEXT,
@@ -94,6 +95,7 @@ namespace pnext::detail {
     remixapi_InstanceInfoParticleObjectPickingEXT,
     remixapi_InstanceInfoParticleSystemEXT,
     remixapi_InstanceInfoParticleSpawnDistributionEXT,
+    remixapi_InstanceInfoParticleSpawnMaskEXT,
     remixapi_InstanceInfoParticleSystemLegacyEXT,
     remixapi_InstanceInfoParticleScreenSizeEXT,
     remixapi_InstanceInfoGpuInstancingEXT,
@@ -126,12 +128,14 @@ namespace pnext::detail {
   template<> constexpr auto ToEnum< remixapi_InstanceInfoParticleSystemEXT  > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT;
   template<> constexpr auto ToEnum< remixapi_InstanceInfoParticleSpawnDistributionEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_DISTRIBUTION_EXT;
   template<> constexpr auto ToEnum< remixapi_InstanceInfoParticleScreenSizeEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SCREEN_SIZE_EXT;
+  template<> constexpr auto ToEnum< remixapi_InstanceInfoParticleSpawnMaskEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_MASK_EXT;
   template<> constexpr auto ToEnum< remixapi_InstanceInfoGpuInstancingEXT   > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT;
   template<> constexpr auto ToEnum< remixapi_CameraInfo                     > = REMIXAPI_STRUCT_TYPE_CAMERA_INFO;
   template<> constexpr auto ToEnum< remixapi_CameraInfoParameterizedEXT     > = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
   template<> constexpr auto ToEnum< remixapi_CameraMediumInfo               > = REMIXAPI_STRUCT_TYPE_CAMERA_MEDIUM_INFO;
   template<> constexpr auto ToEnum< remixapi_WaterSimInfo                   > = REMIXAPI_STRUCT_TYPE_WATER_SIM_INFO;
   template<> constexpr auto ToEnum< remixapi_WaterDisturbanceInfo           > = REMIXAPI_STRUCT_TYPE_WATER_DISTURBANCE_INFO;
+  template<> constexpr auto ToEnum< remixapi_TextureFromMemoryInfo          > = REMIXAPI_STRUCT_TYPE_TEXTURE_FROM_MEMORY_INFO;
 
   template< typename T > struct Root                                         { using Type = T; /* by default, a root is self */ };
   template<>           struct Root< remixapi_MaterialInfoPortalEXT          >{ using Type = remixapi_MaterialInfo;              };
@@ -151,6 +155,7 @@ namespace pnext::detail {
   template<>           struct Root< remixapi_InstanceInfoParticleObjectPickingEXT >{ using Type = remixapi_InstanceInfo;         };
   template<>           struct Root< remixapi_InstanceInfoParticleSystemEXT  >{ using Type = remixapi_InstanceInfo;              };
   template<>           struct Root< remixapi_InstanceInfoParticleSpawnDistributionEXT >{ using Type = remixapi_InstanceInfo;    };
+  template<>           struct Root< remixapi_InstanceInfoParticleSpawnMaskEXT >{ using Type = remixapi_InstanceInfo;    };
   template<>           struct Root< remixapi_InstanceInfoParticleSystemLegacyEXT >{ using Type = remixapi_InstanceInfo;         };
   template<>           struct Root< remixapi_InstanceInfoParticleScreenSizeEXT >{ using Type = remixapi_InstanceInfo;    };
   template<>           struct Root< remixapi_InstanceInfoGpuInstancingEXT   >{ using Type = remixapi_InstanceInfo;              };

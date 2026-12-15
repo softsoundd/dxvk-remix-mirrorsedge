@@ -29,6 +29,7 @@
 #include "rtx_clouds.h"
 #include "rtx/pass/nrd_args.h"
 
+#include <array>
 #include <cstdint>
 #include <chrono>
 #include <memory>
@@ -39,6 +40,8 @@
 
 struct VolumeArgs;
 struct RaytraceArgs;
+struct remixapi_LightHandle_T;
+using remixapi_LightHandle = remixapi_LightHandle_T*;
 
 namespace dxvk {
   class DxvkContext;
@@ -49,6 +52,7 @@ namespace dxvk {
   struct LegacyMaterialData;
   struct Ue3CompositeBakeRequest;
   struct Ue3ToneMapCapture;
+  struct PendingExternalSkyDraws;
 
   struct D3D9RtxVertexCaptureData;
   struct D3D9SharedPS;
@@ -148,6 +152,10 @@ namespace dxvk {
 
     void commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState);
     void commitExternalGeometryToRT(std::unique_ptr<ExternalDrawState> state);
+    void commitExternalLightToRT(remixapi_LightHandle handle);
+    void queueExternalSkyDraw(ExternalDrawState&& state);
+    void rasterizePendingExternalSkyDraws();
+    void discardPendingExternalSkyDraws();
 
     static void blitImageHelper(Rc<DxvkContext> ctx, const Rc<DxvkImage>& srcImage, const Rc<DxvkImage>& dstImage, VkFilter filter);
     static void blitImageHelper(Rc<DxvkContext> ctx, const Rc<DxvkImage>& srcImage, const VkRect2D& srcRect,
@@ -181,6 +189,8 @@ namespace dxvk {
     void setSpecConstantsInfo(VkPipelineBindPoint pipeline, const DxvkScInfo& newSpecConstantInfo);
 
     bool useRayReconstruction() const;
+    Rc<DxvkImageView> acquireSkyMatteRenderTargetView();
+    const std::array<Rc<DxvkImageView>, 6>& acquireSkyProbeRenderTargetViews();
 
     /** Aerial perspective volume view, or nullptr when Physical Atmosphere is not active. */
     Rc<DxvkImageView> getAerialPerspectiveLutView() const;
@@ -243,7 +253,7 @@ namespace dxvk {
 
     VkExtent3D setDownscaleExtent(const VkExtent3D& upscaleExtent);
 
-    VkExtent3D onInjectRtxFrameBegin(const VkExtent3D& upscaleExtent);
+    void onInjectRtxFrameBegin(const VkExtent3D& downscaledExtent, const VkExtent3D& upscaledExtent);
     void onInjectRtxFrameEnd(bool raytracedThisFrame);
 
     void injectFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targetImage, const VkRect2D& requestedOutputRect);
@@ -280,10 +290,14 @@ namespace dxvk {
     // targetOffset is where the raytraced image starts in the target, which picking requests are relative to.
     void dispatchObjectPicking(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent, const VkExtent3D& targetExtent,
                                const VkOffset2D& targetOffset);
+    // Keeps the first-hit surface-index image alive while a request waits for it, and reads it back.
+    void dispatchFirstHitSurfaceIndexReadback(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent);
     void dispatchDLFG();
     void updateMetrics(const float gpuIdleTimeMilliseconds, const bool raytracedThisFrame);
     void rasterizeToSkyMatte(const DrawParameters& params, const DrawCallState& drawCallState);
     void initSkyProbe();
+    void createSkyProbePlaneViews(const Rc<DxvkImage>& image, VkFormat format, std::array<Rc<DxvkImageView>, 6>& planes);
+    void prepareApiSkyTargets();
     void rasterizeToSkyProbe(const DrawParameters& params, const DrawCallState& drawCallState);
     void rasterizeSky(const DrawParameters& params, const DrawCallState& drawCallState);
     enum class TryHandleSkyResult {
@@ -312,11 +326,15 @@ namespace dxvk {
     bool m_captureStateForRTX = true;
 
     Rc<DxvkImage> m_skyProbeImage;
-    Rc<DxvkImageView> m_skyProbeCubePlanes[6];
+    std::array<Rc<DxvkImageView>, 6> m_skyProbeCubePlanes;
     VkFormat m_skyColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkFormat m_skyRtColorFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     VkClearValue m_skyClearValue;
     bool m_skyClearDirty = false;
+    Rc<DxvkImage> m_apiSkyProbeImage;
+    std::array<Rc<DxvkImageView>, 6> m_apiSkyProbeCubePlanes;
+    uint32_t m_apiSkyFrame = kInvalidFrameIndex;
+    std::unique_ptr<PendingExternalSkyDraws> m_pendingExternalSkyDraws;
     SkyMode m_lastSkyMode = SkyMode::SkyboxRasterization;
 
     std::unique_ptr<RtxAtmosphere> m_atmosphere;
@@ -382,6 +400,8 @@ namespace dxvk {
       std::atomic<uint64_t>           signalValue = 1;
       Rc<sync::Fence>                 signal = new sync::Fence{};
       std::vector<std::future<void>>  asyncTasks = {};
+      // Holds the readbacks of the first-hit surface-index image, which do not keep the object-picking image alive.
+      std::vector<std::future<void>>  surfaceIndexTasks = {};
     } m_objectPickingReadback {};
 
     std::vector<DrawCallState> m_delayedRayTracedSky;

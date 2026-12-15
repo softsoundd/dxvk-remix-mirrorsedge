@@ -252,19 +252,6 @@ struct Surface
       data12 = asuint(newValue[1]);
     }
   }
-  // NOTE: eyeball right/up vectors are aliased with a texture transform
-  property vec3 eyeBasisU
-  {
-    get { return asfloat(data11.xyz); }
-  }
-  property vec3 eyeBasisV
-  {
-    get { return asfloat(data12.xyz); }
-  }
-  property uint eyeCorrectionIndex
-  {
-    get { return data11.w; }
-  }
 
   // Buffers
 
@@ -383,6 +370,30 @@ struct Surface
     set { data2.y = (data2.y & 0x00FFFFFF) | (uint32_t(newValue & 0xFF) << 24); }
   }
 
+  property uint texcoordBoundsOffset
+  {
+    get { return data15.x; }
+    set { data15.x = newValue; }
+  }
+
+  property uint16_t texcoordBoundsBufferIndex
+  {
+    get { return uint16_t(data15.y); }
+    set { data15.y = uint32_t(newValue); }
+  }
+
+  property uint8_t texcoordBoundsStride
+  {
+    get { return uint8_t(data15.z & 0xFF); }
+    set { data15.z = (data15.z & ~0xFFu) | uint32_t(newValue); }
+  }
+
+  // Index into the eyes buffer. Only meaningful when isEye.
+  property uint eyeDataIndex
+  {
+    get { return data15.z >> eyeDataIndexShift; }
+  }
+
   property uint firstIndex
   {
     get { return (data2.z & 0xFFFFFF); }
@@ -487,51 +498,79 @@ struct Surface
     set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 14) : packedFlagUnset(data13.z, 1 << 14); }
   }
 
-  // Runner Vision (rtx.d3d9.ue3HighlightTints): a tint on the surface colour and the fraction of the
-  // tinted colour emitted as glow. They share data15.xyz with the eye origin, so an eye never has one.
-  property bool hasHighlightTint
+  property bool isRaytracedRenderTargetScreenSpace
   {
     get { return packedFlagGet(data13.z, 1 << 15); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 15) : packedFlagUnset(data13.z, 1 << 15); }
   }
 
-  property vec3 highlightTint
+  // Set on surfaces converted by rtx.enableAlphaBlendDissolve, see calculateAlphaBlendDissolve.
+  property uint8_t alphaBlendDissolve
   {
-    get { return vec3(f16tof32(data15.x), f16tof32(data15.x >> 16), f16tof32(data15.y)); }
+    get { return uint8_t((data13.z >> alphaBlendDissolveShift) & alphaBlendDissolveMask); }
+    set { data13.z = (data13.z & ~(alphaBlendDissolveMask << alphaBlendDissolveShift)) | (uint32_t(newValue & alphaBlendDissolveMask) << alphaBlendDissolveShift); }
   }
 
-  property vec3 highlightGlow
+  // Set on view-model instances, which the view-model perspective correction shrinks around the camera
+  // (see cb.viewModelDistanceScale).
+  property bool isViewModel
   {
-    get { return vec3(f16tof32(data15.y >> 16), f16tof32(data15.z), f16tof32(data15.z >> 16)); }
+    get { return packedFlagGet(data13.z, 1 << 22); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 22) : packedFlagUnset(data13.z, 1 << 22); }
   }
 
-  // The glow is of one channel of the material's emissive texture, the one the game glows, rather than
-  // of the colour; linear when the game reads it without an sRGB decode.
-  property bool highlightGlowFromEmissiveTexture
-  {
-    get { return packedFlagGet(data13.z, 1 << 19); }
-  }
-
-  property bool highlightGlowTextureIsLinear
-  {
-    get { return packedFlagGet(data13.z, 1 << 20); }
-  }
-
-  property uint highlightGlowTextureChannel
-  {
-    get { return (data13.z >> 21) & 0x3; }
-  }
-
-  // Is set when the color0 buffer holds the second UV set a flow layer reads (rtx.d3d9.ue3FlowLayers), as half2 (u, v),
-  // rather than a vertex colour.
-  property bool color0IsTexcoord
+  // Note: Indicates a blend whose destination factor is one, unlike premultiplied alpha, which shares its emissive blend type.
+  property bool isAdditiveBlend
   {
     get { return packedFlagGet(data13.z, 1 << 23); }
+    set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 23) : packedFlagUnset(data13.z, 1 << 23); }
   }
 
   property bool colorTextureIsSrgb
   {
     get { return packedFlagGet(data13.z, 1 << 24); }
     set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 24) : packedFlagUnset(data13.z, 1 << 24); }
+  }
+
+  // Runner Vision (rtx.d3d9.ue3HighlightTints): a tint on the surface colour and the fraction of the
+  // tinted colour emitted as glow. They take the clip plane's slots, so a surface with a clip plane never has one.
+  property bool hasHighlightTint
+  {
+    get { return packedFlagGet(data13.z, 1 << 25); }
+  }
+
+  property vec3 highlightTint
+  {
+    get { return vec3(f16tof32(data14.x), f16tof32(data14.x >> 16), f16tof32(data14.y)); }
+  }
+
+  property vec3 highlightGlow
+  {
+    get { return vec3(f16tof32(data14.y >> 16), f16tof32(data14.z), f16tof32(data14.z >> 16)); }
+  }
+
+  // The glow is of one channel of the material's emissive texture, the one the game glows, rather than
+  // of the colour; linear when the game reads it without an sRGB decode.
+  property bool highlightGlowFromEmissiveTexture
+  {
+    get { return packedFlagGet(data13.z, 1 << 26); }
+  }
+
+  property bool highlightGlowTextureIsLinear
+  {
+    get { return packedFlagGet(data13.z, 1 << 27); }
+  }
+
+  property uint highlightGlowTextureChannel
+  {
+    get { return (data13.z >> 28) & 0x3; }
+  }
+
+  // Is set when the color0 buffer holds the second UV set a flow layer reads (rtx.d3d9.ue3FlowLayers), as half2 (u, v),
+  // rather than a vertex colour.
+  property bool color0IsTexcoord
+  {
+    get { return packedFlagGet(data13.z, 1 << 30); }
   }
 
   // rtx.d3d9.ue3MaterialFades: how far the material parameters that fade this draw have faded it in.
@@ -554,6 +593,7 @@ struct Surface
 
   // Misc
 
+  // Only valid when isClipPlaneEnabled. Otherwise these words can hold the highlight tint (see hasHighlightTint).
   property vec4 clipPlane
   {
     get { return asfloat(data14); }
@@ -582,13 +622,6 @@ struct Surface
   property uint16_t particlePickingPrimitivesPerParticle
   {
     get { return uint16_t(data2.x >> 16); }
-  }
-
-  // See RtEyeParams::eyeballOrigin (rtx_materials.h) for what this is decoded from. Shared with the
-  // highlight tint on surfaces that are not eyes.
-  property vec3 eyeOrigin
-  {
-    get { return asfloat(data15.xyz); }
   }
 
   // Index into the surfaceMaterials table.
@@ -632,6 +665,7 @@ struct SurfaceInteraction : MinimalSurfaceInteraction
 
   vec3 motion = 0..xxx;
   vec2 textureCoordinates = 0..xx;
+  vec4 textureCoordinateBounds = 0..xxxx;
   vec2 textureGradientX = 0..xx;
   vec2 textureGradientY = 0..xx;
   // The second UV set a flow layer reads (Surface::color0IsTexcoord), untransformed, with its gradients over the same

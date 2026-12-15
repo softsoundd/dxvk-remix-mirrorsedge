@@ -23,6 +23,7 @@
 
 #include <mutex>
 #include <vector>
+#include <tuple>
 #include <unordered_set>
 #include <unordered_map>
 #include "../util/rc/util_rc_ptr.h"
@@ -30,10 +31,13 @@
 #include "rtx_common_object.h"
 #include "rtx_gpu_crash_recorder.h"
 #include "rtx_staging.h"
+#include "rtx_option.h"
 #include "rtx_point_instancer_system.h"
 #include "../util/util_vector.h"
 #include "../util/util_matrix.h"
 #include "../util/util_struct_hash.h"
+
+#include "rtx/concept/surface/eye_data.h"
 
 namespace dxvk 
 {
@@ -60,13 +64,16 @@ class AccelManager : public CommonDeviceObject {
     bool usesUnorderedApproximations = false;
     uint32_t reorderedSurfacesOffset = UINT32_MAX;
     bool hasOmmInstances = false;
-    std::vector<XXH64_hash_t> boundOmmHashes {};  // Lists each OMM bound to the bucket's geometries once.
     bool hasSssInstances = false;
-    // NV-DXVK start: churn-aware bucketing
-    // Buckets holding instances that move or animate every frame are kept apart from the static
-    // ones so that the per-frame rebuild/refit and CPU re-routing only touch the churning set.
-    bool churning = false;
+    // NV-DXVK start: bucket consolidation
+    // The bucket's BlasBucketKey::isChanging, which the bucket cache keeps to group clean buckets by key.
+    bool isChanging = false;
     // NV-DXVK end
+
+    // OMM buffers bound into this bucket's geometries (see tryBindOpacityMicromap).
+    // createBlasBuffersAndInstances moves them onto the assigned BLAS when it builds or updates that BLAS,
+    // so they stay alive for as long as the BLAS is, independent of the OMM manager's cache lifetime.
+    std::vector<Rc<DxvkOpacityMicromap>> boundOmmBuffers;
 
     // The PooledBlas assigned to this bucket by createBlasBuffersAndInstances.
     // Stored here so the per-bucket cache can capture it after buildBlases.
@@ -75,15 +82,9 @@ class AccelManager : public CommonDeviceObject {
     // Tries to add a geometry instance to the bucket. The addition is successful if either:
     //   a) the bucket is empty,
     //   b) the instance has the same mask etc. as all other instances in the bucket.
-    bool tryAddInstance(RtInstance* instance, bool instanceChurning);
+    // The instance's transform is set on the bucket's copies of its geometries only.
+    bool tryAddInstance(RtInstance* instance, VkDeviceAddress transformDeviceAddress);
   };
-
-  // NV-DXVK start: churn-aware bucketing
-  // An instance churns when its transform or its geometry has been changing on back-to-back
-  // frames (with a short hold once it stops). Such instances dirty whichever merged bucket they
-  // sit in every frame, so they are bucketed separately from the static geometry.
-  static bool isInstanceChurning(const RtInstance* instance, uint32_t currentFrame);
-  // NV-DXVK end
 
   // Key for O(1) bucket lookup in the merged-BLAS path.
   // Two instances can share a merged BLAS bucket iff they have identical keys.
@@ -94,7 +95,7 @@ class AccelManager : public CommonDeviceObject {
     uint8_t instanceMask = 0;
     bool usesUnorderedApproximations = false;
     bool isSubsurface = false;
-    bool churning = false;  // NV-DXVK: see BlasBucket::churning
+    bool isChanging = false;
 
     bool operator==(const BlasBucketKey& other) const {
       return instanceMask == other.instanceMask &&
@@ -103,7 +104,7 @@ class AccelManager : public CommonDeviceObject {
              instanceFlags == other.instanceFlags &&
              usesUnorderedApproximations == other.usesUnorderedApproximations &&
              isSubsurface == other.isSubsurface &&
-             churning == other.churning;
+             isChanging == other.isChanging;
     }
   };
 
@@ -116,12 +117,34 @@ class AccelManager : public CommonDeviceObject {
           &BlasBucketKey::instanceMask,
           &BlasBucketKey::usesUnorderedApproximations,
           &BlasBucketKey::isSubsurface,
-          &BlasBucketKey::churning>(k));
+          &BlasBucketKey::isChanging>(k));
+    }
+  };
+
+  // Key of a BLAS of a geometry alone.
+  // The instances of a geometry share one such BLAS for each set of geometry flags, since a BLAS bakes them in.
+  struct UniqueBlasKey {
+    BlasEntry* blasEntry = nullptr;
+    VkGeometryFlagsKHR geometryFlags = 0;
+    uint32_t padding = 0;
+
+    bool operator==(const UniqueBlasKey& other) const {
+      return blasEntry == other.blasEntry && geometryFlags == other.geometryFlags;
+    }
+  };
+
+  struct UniqueBlasKeyHash {
+    size_t operator()(const UniqueBlasKey& k) const {
+      return static_cast<size_t>(hashStructByMemory<UniqueBlasKey,
+          &UniqueBlasKey::blasEntry,
+          &UniqueBlasKey::geometryFlags,
+          &UniqueBlasKey::padding>(k));
     }
   };
 
   struct UniqueBlasInstances {
     BlasEntry* blasEntry = nullptr;
+    VkGeometryFlagsKHR geometryFlags = 0;
     std::vector<RtInstance*> instances;
   };
 
@@ -131,10 +154,30 @@ public:
 
   explicit AccelManager(DxvkDevice* device);
 
+  // Static BLASes: a mesh that gets a BLAS of its own and whose vertices do not change gets one built once for trace speed and then compacted.
+  // Skinned meshes do not get one, since they need BLAS updates when they animate.
+  struct StaticBlasOptions {
+    RTX_OPTION("rtx.staticBlas", bool, enable, true, "Builds the ray tracing data of unchanging meshes that get a BLAS of their own, such as replacement meshes, meshes with several instances, or meshes over rtx.maxPrimsInMergedBLAS triangles, only once, and stores it compactly. This lowers memory use and avoids stutters when such meshes come into view. Has no effect while rtx.forceMergeAllMeshes is on.");
+    RTX_OPTION("rtx.staticBlas", uint32_t, minStaticFrames, 60, "The number of frames a mesh must go without changes to its vertices before it gets its own compact ray tracing data. A replacement mesh whose vertices have not changed since it was created skips this wait. Values below 1 count as 1.");
+    RTX_OPTION("rtx.staticBlas", uint32_t, compactionBudgetMB, 32, "The maximum size in MB of the ray tracing data that one frame compacts, counting its size before compaction. The rest is compacted in later frames. Data larger than this limit is compacted alone in a frame. 0 removes the limit.");
+  };
+
+  // Merged BLASes: geometry that changed recently is merged apart from static geometry.
+  // A merged BLAS is rebuilt whenever any of its geometry changes, so mixing the two would rebuild the static geometry with every change.
+  struct MergedBlasOptions {
+    RTX_OPTION_ARGS("rtx.mergedBlas", uint32_t, separateChangingFrames, 30, "Geometry that changed within this many frames, or that moves this frame, goes into merged BLASes of its own, so that its changes do not rebuild the merged BLASes of static geometry. 0 merges them together.",
+                    args.minValue = static_cast<uint32_t>(0));
+    RTX_OPTION_ARGS("rtx.mergedBlas", uint32_t, newGeometryChangingFrames, 1, "Geometry not updated since it was created counts as changing for this many frames instead of rtx.mergedBlas.separateChangingFrames, so that a new view, such as one after a camera cut, does not stay in the changing merged BLASes. 0 uses rtx.mergedBlas.separateChangingFrames.",
+                    args.minValue = static_cast<uint32_t>(0));
+  };
+
   // Returns a GPU buffer containing the surface data for active instances
   const Rc<DxvkBuffer> getSurfaceBuffer() const { return m_surfaceBuffer; }
 
   const Rc<DxvkBuffer> getSurfaceMappingBuffer() const { return m_surfaceMappingBuffer; }
+
+  // Returns a GPU buffer containing the eye data of eye surfaces, see Surface::eyeDataIndex
+  const Rc<DxvkBuffer> getEyeDataBuffer() const { return m_eyeDataBuffer; }
 
   const Rc<DxvkBuffer> getCurrentFramePrimitiveIDPrefixSumBuffer() const {
     return m_primitiveIDPrefixSumBuffer;
@@ -147,10 +190,21 @@ public:
   const Rc<DxvkBuffer> getBillboardsBuffer() const { return m_billboardsBuffer; }
 
   // Clear all instances currently tracked by manager
-  void clear();
+  void clear(DxvkContext* ctx);
+
+  // Unbinds every context slot that still holds a resource released by clear().
+  void releaseClearedBindings(DxvkContext& ctx);
 
   // Clean up instances which are deemed as no longer required
   void garbageCollection();
+
+  // Moves a BLAS entry's dynamic BLAS into the pool, after tracking it for the frames in flight that may still trace it.
+  // Call this before destroying the entry.
+  void retireDynamicBlas(const Rc<DxvkContext>& ctx, BlasEntry& blasEntry);
+
+  // Keeps the pooled BLASes and the ones compaction replaced alive until the context's command list completes.
+  // Frames in flight can trace TLASes that reference them without tracking them.
+  void trackBlases(const Rc<DxvkContext>& ctx);
 
   // Prepares instance buffers for rendering by the GPU
   void prepareSceneData(Rc<DxvkContext> ctx, class DxvkBarrierSet& execBarriers, InstanceManager& instanceManager);
@@ -204,10 +258,22 @@ private:
     uint32_t prevIndex = 1;
   } buildParticleSurfaceMappingFuncState;
 
+  // An eye projection as uploaded, with the transform its instance had in that upload.
+  struct UploadedEye {
+    RtEyeParams params;
+    Matrix4 objectToWorld;
+  };
+
   // Persistent containers to reduce frame to frame reallocations in ::uploadSurfaceData()
   struct {
     std::vector<unsigned char> surfacesGPUData;
     std::vector<uint32_t> surfaceIndexMapping;
+    std::vector<EyeData> eyeData;
+    // The eye projections uploaded this frame and in the previous frame, keyed by RtInstance::getCacheIdentity().
+    // The uploaded projection already carries the view-model correction and portal teleports of its instance.
+    std::unordered_map<uint64_t, UploadedEye> uploadedEyes;
+    std::unordered_map<uint64_t, UploadedEye> previousFrameUploadedEyes;
+    uint32_t uploadedEyesFrame = kInvalidFrameIndex;
     uint32_t previousFrameSurfaceCount = 0; // Tracks last frame's surface count for mapping coverage
   } uploadSurfaceDataFuncState;
 
@@ -220,8 +286,8 @@ private:
                    const std::vector<VkTransformMatrixKHR>& instanceTransforms,
                    size_t& currentScratchOffset);
   
-  void addBlas(RtInstance* instance, BlasEntry* blasEntry, const Matrix4* instanceToObject);
-  void addPointInstancerBlas(RtInstance* rtInstance, BlasEntry* blasEntry);
+  void addBlas(RtInstance* instance, const PooledBlas& blas, const Matrix4* instanceToObject);
+  void addPointInstancerBlas(RtInstance* rtInstance, const PooledBlas& blas);
 
   void createBlasBuffersAndInstances(Rc<DxvkContext> ctx, 
                                      const std::vector<std::unique_ptr<BlasBucket>>& blasBuckets,
@@ -259,6 +325,10 @@ private:
   // dirty on the next incremental rebuild so tryBindOpacityMicromap runs.
   bool m_ommBindPending = false;
 
+  // Resources released by clear() that are kept until releaseClearedBindings() unbinds them from the context.
+  std::vector<Rc<DxvkBuffer>> m_clearedBuffers;
+  std::vector<Rc<DxvkAccelStructure>> m_clearedAccelStructures;
+
   // Number of non-billboard entries in m_mergedInstances per TLAS type.
   // prepareSceneData() truncates to this baseline before appending fresh billboard instances.
   uint32_t m_mergedInstancesBaselineCount[Tlas::Count] = {};
@@ -280,21 +350,16 @@ private:
     std::vector<uint32_t> indexOffsets;
     // The PooledBlas assigned to this bucket (kept alive via Rc)
     Rc<PooledBlas> assignedBlas;
-    // Lists the OMMs the assigned BLAS was built with, which it references until it is rebuilt.
-    std::vector<XXH64_hash_t> boundOmmHashes;
     // TLAS instance template (surface offset must be adjusted each frame)
     VkAccelerationStructureInstanceKHR tlasInstance {};
     // Which TLAS type(s) this bucket was emitted to
     bool isUnordered = false;
     bool hasSssInstances = false;
-    bool churning = false;  // NV-DXVK: see BlasBucket::churning
-    // Set when one of this bucket's instances was destroyed: the bucket must be rebuilt from the
-    // live instance list next frame and its cached instance pointers must not be dereferenced.
-    bool forceDirty = false;
+    bool isChanging = false;  // NV-DXVK: see BlasBucket::isChanging
   };
   std::vector<CachedBucketState> m_cachedBuckets;
 
-  // NV-DXVK start: churn-aware bucketing
+  // NV-DXVK start: bucket consolidation
   static BlasBucketKey cachedBucketKey(const CachedBucketState& bucket);
 
   // Bucket dirty diagnostics (rtx.logDynamicGeometryStats): how many merged buckets were
@@ -313,7 +378,7 @@ private:
     uint32_t hits = 0;
     uint32_t transformHits = 0;   // hits where the instance's transform changed that frame
     uint32_t bucketInstances = 0; // size of the largest bucket this instance dirtied
-    bool churnBucket = false;
+    bool changingBucket = false;
   };
   struct BucketStats {
     uint32_t firstFrame = kInvalidFrameIndex;
@@ -342,13 +407,38 @@ private:
   // The map is lookup-only; the vector preserves first-seen emission order.
   std::vector<UniqueBlasInstances> m_uniqueDynamicBlas;
   uint32_t m_uniqueDynamicBlasCount = 0;
-  std::unordered_map<BlasEntry*, uint32_t> m_uniqueDynamicBlasIndex;
+  std::unordered_map<UniqueBlasKey, uint32_t, UniqueBlasKeyHash> m_uniqueDynamicBlasIndex;
 
   void resetUniqueDynamicBlasGroups();
+
+  // Moves a BLAS into the pool, after tracking it for the frames in flight that may still trace it.
+  void retireBlas(const Rc<DxvkContext>& ctx, Rc<PooledBlas>&& blas);
+  // Retires the BLASes of the entry's geometry flags that no instance used in this frame's scene pass.
+  void retireUnusedDynamicBlases(const Rc<DxvkContext>& ctx, BlasEntry& blasEntry, uint32_t currentFrame);
+
+  // Returns whether the routing loop in mergeInstancesIntoBlas gives the instance's geometry a BLAS of its own, leaving static BLASes aside.
+  bool requestsOwnBlas(const RtInstance& instance, const BlasEntry& blasEntry) const;
+  // Decides BlasEntry::staticBlas for the geometries of the instances that mergeInstancesIntoBlas routes.
+  // Returns whether any decision changed.
+  bool decideStaticBlasRouting(const std::vector<RtInstance*>& instances, uint32_t currentFrame);
+  // Returns whether the geometry gets a static BLAS in this scene pass.
+  // A decision from an earlier pass is stale, so a pass that skips deciding leaves every geometry without one.
+  bool isStaticBlas(const BlasEntry& blasEntry) const { return blasEntry.staticBlas && blasEntry.staticBlasPass == m_scenePass; }
+  // Counts the scene passes, so that decideStaticBlasRouting can tell a geometry's first instance in a pass.
+  // The GPU crash recorder keys its scene snapshot with it, since a pass can change BLASes without a scene change.
+  uint32_t m_scenePass = 0;
+  // Holds the geometries decideStaticBlasRouting visited in this pass, with their decision from the previous pass.
+  std::vector<std::pair<BlasEntry*, bool>> m_routedBlasEntries;
+  // Holds the frame when the next geometry has gone unchanged long enough for a static BLAS.
+  // Going unchanged does not change the scene, so mergeInstancesIntoBlas forces a scene pass at that frame.
+  uint32_t m_nextStaticBlasFrame = kInvalidFrameIndex;
+  // Holds the static BLAS options of the last scene pass, and the merging options that decide which meshes get a BLAS of their own, so that changing one forces a pass.
+  std::tuple<bool, uint32_t, uint32_t, bool, uint32_t> m_staticBlasSettings;
 
   Rc<DxvkBuffer> m_vkInstanceBuffer; // Note: Holds Vulkan AS Instances, not RtInstances
   Rc<DxvkBuffer> m_surfaceBuffer;
   Rc<DxvkBuffer> m_surfaceMappingBuffer;
+  Rc<DxvkBuffer> m_eyeDataBuffer;
   Rc<DxvkBuffer> m_transformBuffer;
   Rc<DxvkBuffer> m_primitiveIDPrefixSumBuffer;
   Rc<DxvkBuffer> m_primitiveIDPrefixSumBufferLastFrame;
@@ -361,7 +451,24 @@ private:
   void createAndBuildIntersectionBlas(Rc<DxvkContext> ctx, class DxvkBarrierSet& execBarriers);
   
   Rc<DxvkBuffer> getScratchMemory(const size_t requiredScratchAllocSize);
+  // Releases this frame's BLAS, TLAS and opacity micromap build scratch so the rest of the frame can reuse it.
+  void releaseScratchMemory(Rc<DxvkContext> ctx);
   Rc<PooledBlas> createPooledBlas(size_t bufferSize, const char* name) const;
+
+  // Holds one frame's compacted-size queries. The command list tracks it, so the pool lives until the GPU writes it.
+  struct BlasCompactionQueries : public DxvkResource {
+    Rc<vk::DeviceFn> vkd;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    uint32_t frame = 0;
+    std::vector<Rc<PooledBlas>> blases;
+    ~BlasCompactionQueries() { vkd->vkDestroyQueryPool(vkd->device(), pool, nullptr); }
+  };
+  std::vector<Rc<PooledBlas>> m_compactionWrites;              // Holds this frame's builds for compaction until buildTlas queries their sizes.
+  std::vector<Rc<BlasCompactionQueries>> m_compactionQueries;  // Holds earlier frames' queries until their command lists finish.
+  std::vector<std::pair<Rc<DxvkAccelStructure>, uint32_t>> m_retiredBlas;  // Holds the originals of compacted BLASes, with the frame of the copy.
+  void onBlasBuild(PooledBlas& blas, VkBuildAccelerationStructureFlagsKHR flags);
+  void queryCompactedSizes(Rc<DxvkContext> ctx);
+  bool compactBlas(Rc<DxvkContext> ctx, PooledBlas& blas, size_t& copiedBytes);
 
   // The recorder currently lives here because it only captures acceleration
   // structure state. Move it higher if crash recording expands beyond AS data.

@@ -28,6 +28,14 @@ static const uint froxelVolumePortal0 = 1;
 static const uint froxelVolumePortal1 = 2;
 static const uint froxelVolumeCount = 3;
 
+// The directions that volumetric environment light sampling draws from, see rtx.volumetrics.environmentLightSamplingDistribution.
+enum class EnvironmentLightSamplingDistribution : uint {
+  UniformUpperHemisphere = 0,
+  UniformSphere,
+
+  Count
+};
+
 // Note: Ensure 16B alignment
 struct VolumeArgs {
   VolumeDefinitionCamera cameras[froxelVolumeCount];
@@ -98,10 +106,8 @@ struct VolumeArgs {
   float maxAttenuationDistanceForNoAtmosphere;
   uint resetHistory;
   uint16_t enableTranslucentShadows;
-  // Non-zero when rtx.skyMode is Physical Atmosphere (composite CB has no skyMode).
-  uint16_t physicalAtmosphereEnabled;
-  // Artistic gain on froxel-cache in-scatter (Physical Atmosphere). 1 = physical.
-  float fogSunVisibilityGain;
+  uint16_t environmentLightSamplingEnabled;
+  EnvironmentLightSamplingDistribution environmentLightSamplingDistribution;
 
   // Physical Atmosphere froxel lighting (sky-view LUT hemisphere strength).
   float skyAmbientStrength;
@@ -126,11 +132,13 @@ struct VolumeArgs {
 
   // 0 leaves the sky ambient estimate unoccluded, which leaks sky radiance into interiors.
   uint16_t skyAmbientVisibility;
-  uint16_t pad0;
+  // Non-zero when rtx.skyMode is Physical Atmosphere (composite CB has no skyMode).
+  uint16_t physicalAtmosphereEnabled;
   // Composite skips the reflection-segment fog integration for non-PSR pixels whose primary specular
   // albedo (the reflectance that fog term is seen through) stays below this on every channel.
   float reflectionFogMinSpecularAlbedo;
-  uint pad2;
+  // Artistic gain on froxel-cache in-scatter (Physical Atmosphere). 1 = physical.
+  float fogSunVisibilityGain;
   uint pad3;
 };
 

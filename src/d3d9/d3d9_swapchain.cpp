@@ -557,6 +557,13 @@ namespace dxvk {
       return D3D_OK;
     } catch (const DxvkError& e) {
       Logger::err(e.message());
+
+      // NV-DXVK start: Discard the interrupted present
+      // Pending barriers can reference resources that were released during unwinding.
+      m_context->discardRecording();
+      SignalFrameLatency();
+      // NV-DXVK end
+
       return D3DERR_DEVICEREMOVED;
     }
   }
@@ -1195,8 +1202,11 @@ namespace dxvk {
     // NV-DXVK end
 
     // NV-DXVK start: surfaces without a swap chain
-    bool noSwapChain = false;
     bool presented = false;
+    // NV-DXVK end
+
+    // NV-DXVK start: DLFG integration
+    bool skipped = false;
     // NV-DXVK end
 
     for (uint32_t i = 0; i < SyncInterval || i < 1; i++) {
@@ -1209,12 +1219,10 @@ namespace dxvk {
 
       // NV-DXVK start: DLFG integration
       vk::Presenter* presenter = GetPresenter();
-      // NV-DXVK end
 
-      // NV-DXVK start: surfaces without a swap chain
-      // Recreating the swap chain for a 0x0 surface (e.g. a window being minimized) leaves none behind.
+      // Recreating the swapchain creates none while the window client area is empty.
       if (!presenter->hasSwapChain()) {
-        noSwapChain = true;
+        skipped = true;
         break;
       }
       // NV-DXVK end
@@ -1227,37 +1235,40 @@ namespace dxvk {
 
       uint32_t imageIndex = 0;
 
+      // NV-DXVK start: DLFG integration, and bounded acquire retries
+      // A frame that fails to acquire an image skips its present.
+      constexpr uint32_t kMaxSwapChainRecreations = 3;
+
       VkResult status = VK_NOT_READY;
       {
-        // NV-DXVK start: CPU frame breakdown for the built-in pass timer
+        // CPU frame breakdown for the built-in pass timer.
         RtxGpuPassTimer::CpuScope acquireWaitScope(passTimer, RtxGpuPassTimer::CpuCounter::AppAcquireWait);
-        // NV-DXVK end
 
-        // NV-DXVK start: DLFG integration
         status = presenter->acquireNextImage(sync, imageIndex);
-        // NV-DXVK end
 
-        while (status != VK_SUCCESS) {
+        for (uint32_t recreateCount = 0; status != VK_SUCCESS && recreateCount < kMaxSwapChainRecreations; recreateCount++) {
           RecreateSwapChain(m_vsync);
 
-          // NV-DXVK start: surfaces without a swap chain
-          if (!presenter->hasSwapChain())
+          if (!presenter->hasSwapChain()) {
+            status = VK_ERROR_OUT_OF_DATE_KHR;
             break;
-          // NV-DXVK end
-          
-          // NV-DXVK start: DLFG integration
+          }
+
           info = presenter->info();
           status = presenter->acquireNextImage(sync, imageIndex);
-          // NV-DXVK end
 
-          if (status == VK_SUBOPTIMAL_KHR)
+          if (status == VK_SUBOPTIMAL_KHR) {
             break;
+          }
         }
       }
 
-      // NV-DXVK start: surfaces without a swap chain
-      if (!presenter->hasSwapChain()) {
-        noSwapChain = true;
+      if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) {
+        // A minimized window has no swap chain, which is expected and not worth a warning.
+        if (presenter->hasSwapChain()) {
+          Logger::warn(str::format("D3D9SwapChainEx: Skipping present without a swap chain image: ", status));
+        }
+        skipped = true;
         break;
       }
       // NV-DXVK end
@@ -1298,24 +1309,24 @@ namespace dxvk {
       // NV-DXVK end
     }
 
-    // NV-DXVK start: surfaces without a swap chain
-    if (noSwapChain) {
-      // Only the loop's last present signals the frame latency fence, so this id was never signalled.
-      --m_frameId;
+    // NV-DXVK start: DLFG integration
+    // A skipped frame still signals its frame latency fence, otherwise the next frame would wait for it forever.
+    if (skipped) {
+      SubmitSkippedFrame();
 
-      if (!presented)
+      // Only presents advance the device frame id, and injectRTX rejects a second injection under the same id.
+      if (!presented) {
         AdvanceFrameIdWithoutPresent();
-    }
-
-    if (presented) {
-      // Rotate swap chain buffers so that the back
-      // buffer at index 0 becomes the front buffer.
-      for (uint32_t i = 1; i < m_backBuffers.size(); i++)
-        m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
-
-      m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
+      }
     }
     // NV-DXVK end
+
+    // Rotate swap chain buffers so that the back
+    // buffer at index 0 becomes the front buffer.
+    for (uint32_t i = 1; i < m_backBuffers.size(); i++)
+      m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
+
+    m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
 
     // NV-DXVK start: Reflex integration
     // Note: Sleeping here in the present function essentially makes it so when the application calls into a D3D Present function it will block for the desired amount of time Reflex indicates.
@@ -1388,6 +1399,26 @@ namespace dxvk {
 
     m_parent->FlushCsChunk();
   }
+
+  // NV-DXVK start: DLFG integration
+  void D3D9SwapChainEx::SubmitSkippedFrame() {
+    ScopedCpuProfileZone();
+
+    // Signal from a submission, so the fence still advances in order behind earlier frames.
+    m_context->beginRecording(m_device->createCommandList());
+    m_context->signal(m_frameLatencySignal, m_frameId);
+
+    // The callback holds its own device reference, because the swapchain can be released before the CS thread runs it.
+    m_parent->EmitCs([
+      cDevice      = m_device,
+      cCommandList = m_context->endRecording()
+    ] (DxvkContext* ctx) {
+      cDevice->submitCommandList(cCommandList, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    });
+
+    m_parent->FlushCsChunk();
+  }
+  // NV-DXVK end
 
   void D3D9SwapChainEx::SynchronizePresent() {
     ScopedCpuProfileZone();
@@ -1664,6 +1695,19 @@ namespace dxvk {
     // Wait for the sync event so that we respect the maximum frame latency
     m_frameLatencySignal->wait(m_frameId - GetActualFrameLatency());
   }
+
+
+  // NV-DXVK start: Signal the frame latency fence for a skipped present
+  void D3D9SwapChainEx::SignalFrameLatency() {
+    // Signaling through the CS thread keeps the fence ordered after earlier frames' signals.
+    m_parent->EmitCs([
+      cSignal  = m_frameLatencySignal,
+      cFrameId = m_frameId
+    ] (DxvkContext* ctx) {
+      ctx->signal(cSignal, cFrameId);
+    });
+  }
+  // NV-DXVK end
 
 
   // NV-DXVK start

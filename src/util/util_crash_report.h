@@ -34,6 +34,15 @@ namespace dxvk {
   // caught by crashpad) or a normal exit, so it can show an appropriate dialog.
   static constexpr uint32_t kRemixGpuCrashExitCode = 0x60D0DEADu;
 
+  // The GPU-crash exit code used when video memory ran out shortly before the crash.
+  // The exit code carries this to the bridge client, because the window message sent at crash time
+  // can be handled only after the client has already built the crash dialog.
+  static constexpr uint32_t kRemixGpuCrashAfterMemoryExhaustedExitCode = 0x60D0DEAEu;
+
+  inline bool isRemixGpuCrashExitCode(uint32_t exitCode) {
+    return exitCode == kRemixGpuCrashExitCode || exitCode == kRemixGpuCrashAfterMemoryExhaustedExitCode;
+  }
+
   // Named window message sent by the runtime to the bridge client immediately when a GPU crash is
   // detected — before the slow Sentry capture and upload. The bridge client registers a handler
   // via gpRemixMessageChannel so it can disable the Windows ghost dialog and prepare the crash
@@ -48,11 +57,14 @@ namespace dxvk {
     CpuImmediate,   // CPU crash, dialog shown at crash time (bridge server exit).
     CpuNextLaunch,  // Crash detected on the next launch (runtime, no bridge).
     GpuImmediate,   // GPU crash, dialog shown at crash time.
+    CpuNextLaunchUnsent,  // Crash detected on the next launch, and its report has not been sent yet.
   };
 
   // Builds the crash-report dialog message from shared parts so the runtime and bridge produce
   // identical wording. \p hasPermission selects the "will upload" vs. "ask for permission" text.
-  inline std::wstring buildCrashReportMessage(CrashPromptKind kind, bool hasPermission) {
+  // \p memoryExhausted adds a line saying video memory ran out shortly before the crash.
+  // \p unsentReportCount is how many reports a CpuNextLaunchUnsent question sends or deletes.
+  inline std::wstring buildCrashReportMessage(CrashPromptKind kind, bool hasPermission, bool memoryExhausted = false, uint32_t unsentReportCount = 1) {
     std::wstring message;
 
     // Part 1: what happened.
@@ -61,6 +73,7 @@ namespace dxvk {
       message = L"The RTX Remix Runtime has encountered an unexpected issue. The application will close.\n\n";
       break;
     case CrashPromptKind::CpuNextLaunch:
+    case CrashPromptKind::CpuNextLaunchUnsent:
       message = L"The RTX Remix Runtime crashed last time.\n\n";
       break;
     case CrashPromptKind::GpuImmediate:
@@ -68,8 +81,22 @@ namespace dxvk {
       break;
     }
 
+    if (memoryExhausted) {
+      message +=
+        L"Video memory ran out shortly before the crash. Lowering the resolution, texture quality or upscaler quality, "
+        L"or closing other applications that use the GPU, may avoid it.\n\n";
+    }
+
     // Part 2: upload intent / consent request.
-    if (hasPermission) {
+    if (hasPermission && kind == CrashPromptKind::CpuNextLaunchUnsent && unsentReportCount > 1) {
+      message +=
+        L"Would you like to send the " + std::to_wstring(unsentReportCount) + L" unsent crash reports to help improve Remix? "
+        L"Choosing No deletes them and leaves crash reporting on.\n\n";
+    } else if (hasPermission && kind == CrashPromptKind::CpuNextLaunchUnsent) {
+      message +=
+        L"Would you like to send the crash report to help improve Remix? "
+        L"Choosing No deletes it and leaves crash reporting on.\n\n";
+    } else if (hasPermission) {
       message += L"A crash report will be uploaded to help improve Remix. ";
     } else {
       message += L"Would you like to help improve Remix by granting permission to upload crash data?\n\n";

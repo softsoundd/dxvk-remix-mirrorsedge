@@ -15,6 +15,7 @@
 #include "../util/util_game_patches.h"
 #include "../util/util_math.h"
 #include "d3d9_rtx_utils.h"
+#include "d3d9_rtx_texture_factor_fade.h"
 #include "d3d9_texture.h"
 #include "../dxso/dxso_color_terms.h"
 #include "../dxso/dxso_highlight_tints.h"
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <shared_mutex>
 #include <sstream>
@@ -208,11 +210,9 @@ namespace dxvk {
     o.useBuffersDirectly = RtxOptions::useBuffersDirectlyObject().get();
     o.fogIgnoreSky = RtxOptions::fogIgnoreSkyObject().get();
     o.needsMeshBoundingBox = RtxOptions::needsMeshBoundingBox(); // derived helper, not an RtxOption
-    o.validateCPUIndexData = RtxOptions::validateCPUIndexDataObject().get();
     o.alwaysCopyDecalGeometries = RtxOptions::alwaysCopyDecalGeometriesObject().get();
     o.terrainAsDecalsEnabledIfNoBaker = RtxOptions::terrainAsDecalsEnabledIfNoBakerObject().get();
     o.terrainAsDecalsAllowOverModulate = RtxOptions::terrainAsDecalsAllowOverModulateObject().get();
-    o.enableMultiStageTextureFactorBlending = RtxOptions::enableMultiStageTextureFactorBlendingObject().get();
     o.ignoreAllVertexColorBakedLighting = RtxOptions::ignoreAllVertexColorBakedLightingObject().get();
     o.vertexColorIsBakedLighting = RtxOptions::vertexColorIsBakedLightingObject().get();
     o.logReplacementResolution = RtxOptions::logReplacementResolutionObject().get();
@@ -227,7 +227,6 @@ namespace dxvk {
     o.neverAlbedoTextures = &s.neverAlbedoTextures;
     o.preferredAlbedoTextures = &s.preferredAlbedoTextures;
     o.ue3CompositeMaterialTextures = &s.ue3CompositeMaterialTextures;
-    o.smoothNormalsTextures = &s.smoothNormalsTextures;
     o.ignoreBakedLightingTextures = &s.ignoreBakedLightingTextures;
     o.raytracedRenderTargetTextures = &s.raytracedRenderTargetTextures;
     o.vsTexcoordCaptureOutlierTextures = &s.vsTexcoordCaptureOutlierTextures;
@@ -259,7 +258,6 @@ namespace dxvk {
       { &s.neverAlbedoTextures, &RtxOptions::neverAlbedoTexturesObject().get() },
       { &s.preferredAlbedoTextures, &RtxOptions::preferredAlbedoTexturesObject().get() },
       { &s.ue3CompositeMaterialTextures, &RtxOptions::ue3CompositeMaterialTexturesObject().get() },
-      { &s.smoothNormalsTextures, &RtxOptions::smoothNormalsTexturesObject().get() },
       { &s.ignoreBakedLightingTextures, &RtxOptions::ignoreBakedLightingTexturesObject().get() },
       { &s.raytracedRenderTargetTextures, &RtxOptions::raytracedRenderTargetTexturesObject().get() },
       { &s.vsTexcoordCaptureOutlierTextures, &vsTexcoordCaptureOutlierTexturesObject().get() },
@@ -318,8 +316,8 @@ namespace dxvk {
     ScopedCpuProfileZone();
 
     const uint32_t indexStride = sizeof(T);
-    const size_t numIndexBytes = indexCount * indexStride;
-    const size_t indexOffset = indexStride * startIndex;
+    const size_t numIndexBytes = size_t(indexCount) * indexStride;
+    const size_t indexOffset = size_t(indexStride) * startIndex;
 
     auto processing = [this, &indexCtx, indexCount](const size_t offset, const size_t size) -> D3D9CommonBuffer::RemixIndexBufferMemoizationData {
       D3D9CommonBuffer::RemixIndexBufferMemoizationData result;
@@ -460,7 +458,7 @@ namespace dxvk {
 
     // Known stride for vertex capture buffers
     const uint32_t stride = sizeof(CapturedVertex);
-    const size_t vertexCaptureDataSize = align(geoData.vertexCount * stride, CACHE_LINE_SIZE);
+    const size_t vertexCaptureDataSize = align(size_t(geoData.vertexCount) * stride, CACHE_LINE_SIZE);
 
     DxvkBufferSlice slice = allocVertexCaptureBuffer(vertexCaptureDataSize, allowPooledBuffer);
 
@@ -529,18 +527,116 @@ namespace dxvk {
     return true;
   }
 
-  void D3D9Rtx::processVertices(const VertexContext vertexContext[caps::MaxStreams], int vertexIndexOffset, RasterGeometry& geoData) {
-    // One zone per draw, not per vertex element: with UE3's ~9 elements per declaration a
-    // per-element zone emits tens of thousands of Tracy events per frame whose begin/end
-    // overhead lands in the enclosing internalPrepareDraw zone and distorts captures.
-    ScopedCpuProfileZoneN("Process Vertices");
-    DxvkBufferSlice streamCopies[caps::MaxStreams] {};
+  RasterBuffer* D3D9Rtx::getTargetBuffer(const D3DVERTEXELEMENT9& element, RasterGeometry& geoData) const {
+    // An instance-data stream advances once per instance, so indexing it by vertex reads an
+    // unrelated instance's record (and walks off the end of a short instance buffer).
+    if (element.Stream < caps::MaxStreams &&
+        (m_currentUe3Instancing.instanceDataStreamMask & (1u << element.Stream)) != 0) {
+      return nullptr;
+    }
 
     // FParticleInstancedMeshVertexFactory hands the mesh's TangentZ to the BINORMAL semantic
     // rather than NORMAL (see classifyUe3VertexFactory), so this is the one factory whose surface
     // normal has to be read from there.
     const bool normalFromBinormal =
       m_currentUe3VertexFactory == Ue3VertexFactoryType::ParticleInstancedMesh;
+
+    // TODO: Simplify this by refactoring RasterGeometry to contain an array of RasterBuffer's
+    RasterBuffer* targetBuffer = nullptr;
+    switch (element.Usage) {
+    case D3DDECLUSAGE_POSITIONT:
+    case D3DDECLUSAGE_POSITION:
+      if (element.UsageIndex == 0) {
+        targetBuffer = &geoData.positionBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_BLENDWEIGHT:
+      if (element.UsageIndex == 0) {
+        targetBuffer = &geoData.blendWeightBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_BLENDINDICES:
+      if (element.UsageIndex == 0) {
+        targetBuffer = &geoData.blendIndicesBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_NORMAL:
+      if (element.UsageIndex == 0 && !normalFromBinormal) {
+        targetBuffer = &geoData.normalBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_BINORMAL:
+      if (element.UsageIndex == 0 && normalFromBinormal) {
+        targetBuffer = &geoData.normalBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_TEXCOORD:
+      // A D3DCOLOR-typed TEXCOORD under UE3 is a vertex lightmap coefficient stream, never a
+      // coordinate (see resolveIaTexcoordIndex).
+      if (m_iaTexcoordIndex <= MAXD3DDECLUSAGEINDEX && element.UsageIndex == m_iaTexcoordIndex &&
+          !(m_frameOptions.ue3EngineMode && element.Type == D3DDECLTYPE_D3DCOLOR)) {
+        targetBuffer = &geoData.texcoordBuffer;
+      }
+      break;
+    case D3DDECLUSAGE_COLOR:
+      if (element.UsageIndex == 0 &&
+          !m_frameOptions.ignoreAllVertexColorBakedLighting && !m_frameOptions.ue3EngineMode &&
+          !lookupHash(*m_frameOptions.ignoreBakedLightingTextures, m_activeDrawCallState.materialData.colorTextures[0].getImageHash())) {
+        // only treat COLOR0 as a packed 8-bit UNORM color, UE3 can use COLOR semantics for non-color data which the rtx interleaver does not interpret as vertex color
+        const VkFormat fmt = DecodeDecltype(D3DDECLTYPE(element.Type));
+        if (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+          targetBuffer = &geoData.color0Buffer;
+        }
+      }
+      break;
+    }
+    return targetBuffer;
+  }
+
+  bool D3D9Rtx::validateVertexRange(const VertexContext vertexContext[caps::MaxStreams], int64_t firstVertex, uint32_t vertexCount) {
+    if (firstVertex < std::numeric_limits<int32_t>::min() || firstVertex > std::numeric_limits<int32_t>::max()) {
+      ONCE(Logger::info("[RTX-Compatibility-Info] Skipped invalid drawcall for ray tracing, the first vertex index does not fit in 32 bits."));
+      return false;
+    }
+
+    const bool validateAllElements = RtxOptions::validateCPUIndexData();
+    RasterGeometry& geoData = m_activeDrawCallState.geometryData;
+    bool isRangeBounded = false;
+    for (const auto& element : d3d9State().vertexDecl->GetElements()) {
+      const VertexContext& ctx = vertexContext[element.Stream];
+      if (ctx.mappedSlice.handle == VK_NULL_HANDLE) {
+        continue;
+      }
+
+      // By default only elements that processVertices copies are checked.
+      // A per-instance stream, or one bound only for unused elements, can hold fewer entries than the vertex range.
+      if (!validateAllElements && getTargetBuffer(element, geoData) == nullptr) {
+        continue;
+      }
+
+      const int64_t start = int64_t(ctx.offset) + int64_t(ctx.stride) * firstVertex;
+      const uint64_t size = uint64_t(ctx.stride) * vertexCount;
+      if (start < 0 || size > ctx.mappedSlice.length || uint64_t(start) > ctx.mappedSlice.length - size) {
+        ONCE(Logger::info("[RTX-Compatibility-Info] Skipped invalid drawcall for ray tracing, the vertex range exceeds a bound vertex buffer."));
+        return false;
+      }
+      isRangeBounded |= ctx.stride > 0;
+    }
+
+    // Without a checked stream that has a stride, nothing limits the vertex count or the allocations sized by it.
+    if (!isRangeBounded) {
+      ONCE(Logger::info("[RTX-Compatibility-Info] Skipped invalid drawcall for ray tracing, no bound vertex stream with a stride limits the vertex range."));
+      return false;
+    }
+    return true;
+  }
+
+  void D3D9Rtx::processVertices(const VertexContext vertexContext[caps::MaxStreams], int vertexIndexOffset, RasterGeometry& geoData) {
+    // One zone per draw, not per vertex element: with UE3's ~9 elements per declaration a
+    // per-element zone emits tens of thousands of Tracy events per frame whose begin/end
+    // overhead lands in the enclosing internalPrepareDraw zone and distorts captures.
+    ScopedCpuProfileZoneN("Process Vertices");
+    DxvkBufferSlice streamCopies[caps::MaxStreams] {};
 
     m_ue3FlowSecondaryTexcoords = RasterBuffer();
 
@@ -558,62 +654,16 @@ namespace dxvk {
           (m_currentUe3Instancing.instanceDataStreamMask & (1u << element.Stream)) != 0)
         continue;
 
-      const int32_t vertexOffset = ctx.offset + ctx.stride * vertexIndexOffset;
-      const uint32_t numVertexBytes = ctx.stride * geoData.vertexCount;
+      // validateVertexRange has checked this range against the mapped slice for every element copied below.
+      const int64_t streamStart = int64_t(ctx.offset) + int64_t(ctx.stride) * vertexIndexOffset;
+      const size_t vertexOffset = size_t(streamStart);
+      const size_t numVertexBytes = size_t(ctx.stride) * geoData.vertexCount;
 
-      // Validating index data here, vertexCount and vertexIndexOffset accounts for the min/max indices
-      if (m_frameOptions.validateCPUIndexData) {
-        if (ctx.mappedSlice.length < vertexOffset + numVertexBytes) {
-          throw DxvkError("Invalid draw call");
-        }
-      }
-
-      // TODO: Simplify this by refactoring RasterGeometry to contain an array of RasterBuffer's
-      RasterBuffer* targetBuffer = nullptr;
-      switch (element.Usage) {
-      case D3DDECLUSAGE_POSITIONT:
-      case D3DDECLUSAGE_POSITION:
-        if (element.UsageIndex == 0) {
-          targetBuffer = &geoData.positionBuffer;
-          // Capture source vertex buffer for instance matching.
-          geoData.sourceVertexBufferAddress = (ctx.pVBO != nullptr)
-            ? ctx.pVBO->GetBuffer<D3D9_COMMON_BUFFER_TYPE_MAPPING>().ptr() : nullptr;
-        }
-        break;
-      case D3DDECLUSAGE_BLENDWEIGHT:
-        if (element.UsageIndex == 0)
-          targetBuffer = &geoData.blendWeightBuffer;
-        break;
-      case D3DDECLUSAGE_BLENDINDICES:
-        if (element.UsageIndex == 0)
-          targetBuffer = &geoData.blendIndicesBuffer;
-        break;
-      case D3DDECLUSAGE_NORMAL:
-        if (element.UsageIndex == 0 && !normalFromBinormal)
-          targetBuffer = &geoData.normalBuffer;
-        break;
-      case D3DDECLUSAGE_BINORMAL:
-        if (element.UsageIndex == 0 && normalFromBinormal)
-          targetBuffer = &geoData.normalBuffer;
-        break;
-      case D3DDECLUSAGE_TEXCOORD:
-        // A D3DCOLOR-typed TEXCOORD under UE3 is a vertex lightmap coefficient stream, never a
-        // coordinate (see resolveIaTexcoordIndex).
-        if (m_iaTexcoordIndex <= MAXD3DDECLUSAGEINDEX && element.UsageIndex == m_iaTexcoordIndex &&
-            !(m_frameOptions.ue3EngineMode && element.Type == D3DDECLTYPE_D3DCOLOR))
-          targetBuffer = &geoData.texcoordBuffer;
-        break;
-      case D3DDECLUSAGE_COLOR:
-        if (element.UsageIndex == 0 &&
-            !m_frameOptions.ignoreAllVertexColorBakedLighting && !m_frameOptions.ue3EngineMode &&
-            !lookupHash(*m_frameOptions.ignoreBakedLightingTextures, m_activeDrawCallState.materialData.colorTextures[0].getImageHash())) {
-          // only treat COLOR0 as a packed 8-bit UNORM color, UE3 can use COLOR semantics for non-color data which the rtx interleaver does not interpret as vertex color
-          const VkFormat fmt = DecodeDecltype(D3DDECLTYPE(element.Type));
-          if (fmt == VK_FORMAT_B8G8R8A8_UNORM || fmt == VK_FORMAT_R8G8B8A8_UNORM) {
-            targetBuffer = &geoData.color0Buffer;
-          }
-        }
-        break;
+      RasterBuffer* targetBuffer = getTargetBuffer(element, geoData);
+      if (targetBuffer == &geoData.positionBuffer) {
+        // Capture source vertex buffer for instance matching.
+        geoData.sourceVertexBufferAddress = (ctx.pVBO != nullptr)
+          ? ctx.pVBO->GetBuffer<D3D9_COMMON_BUFFER_TYPE_MAPPING>().ptr() : nullptr;
       }
 
       // Only do once for each stream
@@ -650,8 +700,10 @@ namespace dxvk {
       };
 
       // Keeps a flow layer's second UV set as half2 in a 32 bit element, which is how the geometry's color0 slot carries it.
+      // validateVertexRange skips this element, since getTargetBuffer does not select it, so its range is checked here.
       if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == m_ue3FlowSecondaryTexcoordSet &&
-          element.Type != D3DDECLTYPE_D3DCOLOR && !m_ue3FlowSecondaryTexcoords.defined()) {
+          element.Type != D3DDECLTYPE_D3DCOLOR && !m_ue3FlowSecondaryTexcoords.defined() &&
+          streamStart >= 0 && uint64_t(streamStart) + numVertexBytes <= ctx.mappedSlice.length) {
         const VkFormat format = DecodeDecltype(D3DDECLTYPE(element.Type));
         const bool halves = format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT;
         const bool floats = format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32G32B32_SFLOAT ||
@@ -659,8 +711,7 @@ namespace dxvk {
         // The color0 slot is read a 32 bit word at a time.
         if (halves && (vertexOffset + element.Offset) % 4 == 0 && ctx.stride % 4 == 0) {
           m_ue3FlowSecondaryTexcoords = RasterBuffer(ensureStreamCopy(), element.Offset, ctx.stride, VK_FORMAT_B8G8R8A8_UNORM);
-        } else if ((halves || floats) && ctx.mappedSlice.mapPtr != nullptr && vertexOffset >= 0 &&
-                   ctx.mappedSlice.length >= VkDeviceSize(vertexOffset) + numVertexBytes) {
+        } else if ((halves || floats) && ctx.mappedSlice.mapPtr != nullptr) {
           DxvkBufferSlice packed = m_rtStagingData.alloc(CACHE_LINE_SIZE, geoData.vertexCount * sizeof(uint32_t));
           packed.buffer()->acquire(DxvkAccess::Read);
           const uint8_t* source = static_cast<const uint8_t*>(ctx.mappedSlice.mapPtr) + vertexOffset + element.Offset;
@@ -1349,12 +1400,18 @@ namespace dxvk {
     geoData.topology = DecodeInputAssemblyState(drawContext.PrimitiveType).primitiveTopology;
 
     // This can be negative!!
-    int vertexIndexOffset = drawContext.BaseVertexIndex;
+    int64_t firstVertex = drawContext.BaseVertexIndex;
 
     // Process index buffer
     uint32_t minIndex = 0, maxIndex = 0;
     if (indexContext.indexType != VK_INDEX_TYPE_NONE_KHR) {
       geoData.indexCount = GetVertexCount(drawContext.PrimitiveType, drawContext.PrimitiveCount);
+
+      const size_t indexStride = (indexContext.indexType == VK_INDEX_TYPE_UINT16) ? 2 : 4;
+      if ((size_t(drawContext.StartIndex) + geoData.indexCount) * indexStride > indexContext.indexBuffer.length) {
+        ONCE(Logger::info("[RTX-Compatibility-Info] Skipped invalid drawcall for ray tracing, the index range exceeds the bound index buffer."));
+        return finishPrepare(PrepareDrawFlag::PreserveDrawCallAndItsState);
+      }
 
       if (indexContext.indexType == VK_INDEX_TYPE_UINT16)
         geoData.indexBuffer = RasterBuffer(processIndexBuffer<uint16_t>(geoData.indexCount, drawContext.StartIndex, indexContext, minIndex, maxIndex), 0, 2, indexContext.indexType);
@@ -1368,7 +1425,7 @@ namespace dxvk {
       }
 
       geoData.vertexCount = maxIndex - minIndex + 1;
-      vertexIndexOffset += minIndex;
+      firstVertex += minIndex;
     } else {
       geoData.vertexCount = GetVertexCount(drawContext.PrimitiveType, drawContext.PrimitiveCount);
     }
@@ -1423,6 +1480,14 @@ namespace dxvk {
 
     // Max offseted index value within a buffer slice that geoData contains
     const uint32_t maxOffsetedIndex = maxIndex - minIndex;
+
+    // The vertex range comes from untrusted draw parameters and index data,
+    // so it is checked before any vertex copy, hash or allocation.
+    // The rasterizer still issues the original draw.
+    if (!validateVertexRange(vertexContext, firstVertex, geoData.vertexCount)) {
+      return finishPrepare(PrepareDrawFlag::PreserveDrawCallAndItsState);
+    }
+    const int vertexIndexOffset = static_cast<int>(firstVertex);
 
     // Copy all the vertices into a staging buffer.  Assign fields of the geoData structure.
     processVertices(vertexContext, vertexIndexOffset, geoData);
@@ -1775,6 +1840,12 @@ namespace dxvk {
     const uint8_t kInvalidStage = 0xFF;
     uint8_t texcoordIndexToStage[NumTexcoordBins];
     if constexpr (FixedFunction) {
+      // The stage loop looks up hash sets under one lock of the option mutex.
+      // Other options are read before it, since the mutex is not recursive.
+      const bool enableMultiStageTextureFactorBlending = RtxOptions::enableMultiStageTextureFactorBlending();
+      const bool allowCubemapTextures = allowCubemaps();
+      std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
+
       memset(&texcoordIndexToStage[0], kInvalidStage, sizeof(texcoordIndexToStage));
       for (uint32_t stage = 0; stage < caps::TextureStageCount; stage++) {
         auto isTextureFactorBlendingEnabled = [&](const auto& tss) -> bool {
@@ -1819,7 +1890,7 @@ namespace dxvk {
         // Note: If the tFactor is disabled for current texture (useStageTextureFactorBlending) then we should ignore the multiple stage tFactor blendings.
         bool isCurrentStageTextureFactorBlendingEnabled = false;
         if (useStageTextureFactorBlending &&
-            m_frameOptions.enableMultiStageTextureFactorBlending &&
+            enableMultiStageTextureFactorBlending &&
             stage != 0 &&
             isTextureFactorBlendingEnabled(d3d9State().textureStages[stage])) {
           isCurrentStageTextureFactorBlendingEnabled = true;
@@ -1851,14 +1922,14 @@ namespace dxvk {
         D3D9CommonTexture* texture = GetCommonTexture(d3d9State().textures[stage]);
 
         // Remix can only handle 2D textures - no volumes.
-        if (texture->GetType() != D3DRTYPE_TEXTURE && (!m_frameOptions.allowCubemaps || texture->GetType() != D3DRTYPE_CUBETEXTURE)) {
+        if (texture->GetType() != D3DRTYPE_TEXTURE && (!allowCubemapTextures || texture->GetType() != D3DRTYPE_CUBETEXTURE)) {
           continue;
         }
 
         const XXH64_hash_t texHash = texture->GetSampleView(true)->image()->getHash();
 
         // Currently we only support regular textures, skip lightmaps.
-        if (isLightmapTexture(texHash)) {
+        if (lookupHash(RtxOptions::lightmapTextures.getValueNoLock(), texHash) || isAutoDetectedLightmapTexture(texHash)) {
           continue;
         }
 
@@ -1878,9 +1949,35 @@ namespace dxvk {
 
         // Check if texture factor blending is enabled
         if (isCurrentStageTextureFactorBlendingEnabled &&
-            lookupHash(*m_frameOptions.ignoreBakedLightingTextures, texHash)) {
+            lookupHash(RtxOptions::ignoreBakedLightingTextures.getValueNoLock(), texHash)) {
           useStageTextureFactorBlending = false;
           useMultipleStageTextureFactorBlending = false;
+        }
+      }
+
+      // Rays teleport to a screen-space camera without texcoords.
+      uint8_t* pCameraStage = nullptr;
+      uint32_t stageCount = 0;
+      for (uint8_t& stage : texcoordIndexToStage) {
+        if (stage == kInvalidStage) {
+          continue;
+        }
+        const auto& data = d3d9State().textureStages[stage];
+        const bool isCameraSpaceTexgen = (data[DXVK_TSS_TEXCOORDINDEX] & TCIMask) == D3DTSS_TCI_CAMERASPACEPOSITION;
+        const bool isProjected = (data[DXVK_TSS_TEXTURETRANSFORMFLAGS] & D3DTTFF_PROJECTED) != 0;
+        const D3D9CommonTexture* pTexture = GetCommonTexture(d3d9State().textures[stage]);
+        const bool isCameraTexture = pTexture->GetImage() == m_activeDrawCallState.raytracedRenderTargetImage;
+        if (isCameraSpaceTexgen && isProjected && isCameraTexture) {
+          pCameraStage = &stage;
+        }
+        ++stageCount;
+      }
+      if (pCameraStage != nullptr) {
+        m_activeDrawCallState.isRaytracedRenderTargetScreenSpace = true;
+        // A camera that is the only texture stays texture 0, for replacement lookup, capture and raster fallback.
+        if (stageCount > 1) {
+          // Empty the camera's slot. The loop below skips it, so the next texture, such as a mask, becomes texture 0.
+          *pCameraStage = kInvalidStage;
         }
       }
     }
@@ -1965,6 +2062,11 @@ namespace dxvk {
 
     setTextureStageState(d3d9State(), stageStateIdx, useStageTextureFactorBlending, useMultipleStageTextureFactorBlending,
                          m_activeDrawCallState.materialData, m_activeDrawCallState.transformData);
+    // rtx.enableAlphaBlendDissolve converts only the texture factor fades of getTextureFactorFade, matched while Remix emulates stage 0.
+    // rtx.ignoreBakedLightingTextures disables it like other texture factor use.
+    m_activeDrawCallState.materialData.textureFactorFade = FixedFunction && useStageTextureFactorBlending && firstStage == 0
+      ? getTextureFactorFade(d3d9State().textureStages)
+      : TextureFactorFade::None;
 
     if constexpr (!FixedFunction) {
       if (m_frameOptions.ue3EngineMode) {
@@ -2005,8 +2107,6 @@ namespace dxvk {
       const XXH64_hash_t materialHash = m_activeDrawCallState.materialData.getHash();
       markUe3MovieTextureMaterial(ue3, materialHash, textureHash);
 
-      // Flag smooth normals category at the d3d9 layer
-      m_activeDrawCallState.setCategory(InstanceCategories::SmoothNormals, lookupHash(*m_frameOptions.smoothNormalsTextures, textureHash) || lookupHash(*m_frameOptions.smoothNormalsTextures, materialHash));
       if (materialHash != kEmptyHash && SceneManager::s_hashUsageTrackingWanted.load(std::memory_order_relaxed)) {
         // batched into a single CS command in EndFrame (see m_pendingReplacementMaterialHashes)
         m_pendingReplacementMaterialHashes.push_back(materialHash);

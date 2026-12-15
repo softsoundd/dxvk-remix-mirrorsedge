@@ -81,6 +81,10 @@ struct Handle {
 using MaterialHandle = Handle<remixapi_MaterialHandle>;
 using MeshHandle = Handle<remixapi_MeshHandle>;
 using LightHandle = Handle<remixapi_LightHandle>;
+using SceneInstanceHandle = Handle<remixapi_SceneInstanceHandle>;
+using SceneLightHandle = Handle<remixapi_SceneLightHandle>;
+using TextureHandle = Handle<remixapi_TextureHandle>;
+using ConfigLayerHandle = Handle<remixapi_ConfigLayerHandle>;
 
 struct AnyInfoPrototype {
   remixapi_StructType sType;
@@ -129,6 +133,7 @@ template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoParticleObj
 template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoParticleSystemEXT  > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SYSTEM_EXT;
 template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoParticleSpawnDistributionEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_DISTRIBUTION_EXT;
 template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoParticleScreenSizeEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SCREEN_SIZE_EXT;
+template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoParticleSpawnMaskEXT > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_MASK_EXT;
 template<> constexpr auto ToRemixApiStructEnum< remixapi_InstanceInfoGpuInstancingEXT   > = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT;
 template<> constexpr auto ToRemixApiStructEnum< remixapi_CameraInfo                     > = REMIXAPI_STRUCT_TYPE_CAMERA_INFO;
 template<> constexpr auto ToRemixApiStructEnum< remixapi_CameraInfoParameterizedEXT     > = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
@@ -156,6 +161,7 @@ using InstanceInfoBlend = bridge_util::Serializable<remixapi_InstanceInfoBlendEX
 using InstanceInfoTransforms = bridge_util::Serializable<remixapi_InstanceInfoBoneTransformsEXT,false>;
 using InstanceInfoParticleSystem = bridge_util::Serializable<remixapi_InstanceInfoParticleSystemEXT, false>;
 using InstanceInfoParticleSpawnDistribution = bridge_util::Serializable<remixapi_InstanceInfoParticleSpawnDistributionEXT, true>;
+using InstanceInfoParticleSpawnMask = bridge_util::Serializable<remixapi_InstanceInfoParticleSpawnMaskEXT, true>;
 using InstanceInfoGpuInstancing = bridge_util::Serializable<remixapi_InstanceInfoGpuInstancingEXT, false>;
 
 // Light Info
@@ -169,6 +175,10 @@ using LightInfoDome = bridge_util::Serializable<remixapi_LightInfoDomeEXT,false>
 using LightInfoUSD = bridge_util::Serializable<remixapi_LightInfoUSDEXT,false>;
 
 }
+
+// Returns the serialized size of the mesh info without its size prefix.
+// Surfaces can share vertex arrays, so the size can exceed the address space of a 32-bit client.
+uint64_t calcMeshInfoSize(const remixapi_MeshInfo& info);
 
 }
 

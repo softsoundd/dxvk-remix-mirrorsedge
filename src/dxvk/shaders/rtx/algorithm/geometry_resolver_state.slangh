@@ -28,6 +28,27 @@
 #include "rtx/algorithm/rtxdi/rtxdi_reservoir_pages.slangh"
 #include "rtxdi/RtxdiHelpers.slangh"
 
+// Selects the lean pass. See geometry_resolver.slangh.
+#ifndef GBUFFER_FEATURE_LEAN
+#define GBUFFER_FEATURE_LEAN 0
+#endif
+
+#if GBUFFER_FEATURE_LEAN
+// Holds the pixel this lean thread samples. The lean launch covers a quarter of the screen, so its dispatch index is not a pixel.
+// See leanTracePixelCoordinate.
+static u16vec2 g_leanPixelCoordinate;
+#endif
+
+// Returns the pixel that the resolver states belong to.
+u16vec2 geometryResolverPixelCoordinate()
+{
+#if GBUFFER_FEATURE_LEAN
+  return g_leanPixelCoordinate;
+#else
+  return u16vec2(getDispatchRaysIndex().xy);
+#endif
+}
+
 struct GeometryResolverState : IBasePayloadState
 {
   // Note: These ray properties are passed into the function with the state of the
@@ -49,17 +70,20 @@ struct GeometryResolverState : IBasePayloadState
   
   f16vec3 _direction;
   f16vec3 attenuation;
-  uint8_t _rayMask;
+  // Transmission of the sky behind the resolved segments, which additive layers do not attenuate.
+  f16vec3 skyAttenuation;
   u16vec2 _compactedCoordinate;
-  float _waterSurfaceDistance;
+  uint8_t _rayMask;
   uint8_t _waterFlags;
+  float _waterSurfaceDistance;
+  uint8_t _resolveFlags;
 
   // Property to get pixel coordinate
   property u16vec2 pixelCoordinate
   {
     get
     {
-      return u16vec2(getDispatchRaysIndex().xy);
+      return geometryResolverPixelCoordinate();
     }
   }
 
@@ -81,6 +105,12 @@ struct GeometryResolverState : IBasePayloadState
   {
     get { return packedFlagGet(_waterFlags, 1 << 1); }
     set { _waterFlags = packedFlagAssign(_waterFlags, 1 << 1, newValue); }
+  }
+
+  property bool continueAlongRay
+  {
+    get { return packedFlagGet(_resolveFlags, 1 << 0); }
+    set { _resolveFlags = packedFlagAssign(_resolveFlags, 1 << 0, newValue); }
   }
 
   // Holds the compacted GBuffer slot that this pixel stores to. See loadGBufferStoreCoordinate.
@@ -271,6 +301,8 @@ struct GeometryPSRResolverState : IBasePayloadState
   float3 renderTargetDirection;
   float renderTargetPathStartDistance;
   float renderTargetScreenDistance;
+  // A render target's camera replaces the camera's pixel spread with its own.
+  float coneSpreadAngle;
   // Note: These ray properties are passed into the function with the state of the
   // ray being cast as an input, and then set to the new state of the sampled ray
   // (if applicable) as an output.
@@ -298,7 +330,7 @@ struct GeometryPSRResolverState : IBasePayloadState
   {
     get
     {
-      return u16vec2(getDispatchRaysIndex().xy);
+      return geometryResolverPixelCoordinate();
     }
   }
 
@@ -439,6 +471,12 @@ struct GeometryPSRResolverState : IBasePayloadState
     set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 12, newValue); }
   }
 
+  property bool continueAlongRay
+  {
+    get { return packedFlagGet(_encodedFlags, 1 << 13); }
+    set { _encodedFlags = packedFlagAssign(_encodedFlags, 1 << 13, newValue); }
+  }
+
   // Water silhouettes are only tested in the primary pass.
   property float waterSurfaceDistance
   {
@@ -500,13 +538,15 @@ struct GbufferPSRData
 // Bits 0..26 contain the medium index, portal space and dynamic object mask.
 static const uint kRenderTargetPSRData = 1u << 27;
 
-GbufferPSRData packRenderTargetPSRData(GbufferPSRData data, RayInteraction screenHit, vec4 screenRotation)
+GbufferPSRData packRenderTargetPSRData(GbufferPSRData data, RayInteraction screenHit, vec4 screenRotation, float spreadAngle)
 {
   // The new origin is the render-target camera and its initial rotation is identity, so those
   // fields can carry the screen triangle, barycentrics and rotation before the camera jump.
   data.origin = uint3(screenHit.barycentricCoordinates, packFloat4x16(screenRotation));
   data.encodedAccumulatedRotation = uint2(screenHit.surfaceIndex, screenHit.primitiveIndex);
-  data.mediumMaterialIndexAndGeometryFlags |= kRenderTargetPSRData;
+  // The camera ray starts outside any medium, so the medium index bits carry the camera's spread angle.
+  data.mediumMaterialIndexAndGeometryFlags =
+    (data.mediumMaterialIndexAndGeometryFlags & ~uint(SURFACE_INDEX_MAX_VALUE)) | f32tof16(spreadAngle) | kRenderTargetPSRData;
   return data;
 }
 
@@ -543,12 +583,14 @@ void unpackPSRData(GbufferPSRData psrData, inout GeometryPSRResolverState geomet
   geometryPSRResolverState.attenuation = unpackAttenuation(psrData.attenuation);
   // NV-DXVK end
   geometryPSRResolverState.accumulatedRotation = unpackFloat4x16(psrData.encodedAccumulatedRotation);
+  geometryPSRResolverState.mediumMaterialIndex = psrData.mediumMaterialIndexAndGeometryFlags & SURFACE_INDEX_MAX_VALUE;
   if ((psrData.mediumMaterialIndexAndGeometryFlags & kRenderTargetPSRData) != 0)
   {
     geometryPSRResolverState.origin = transpose(cb.renderTargetCamera.viewToWorld)[3].xyz;
     geometryPSRResolverState.accumulatedRotation = getIdentityQuaternion();
+    geometryPSRResolverState.coneSpreadAngle = f16tof32(geometryPSRResolverState.mediumMaterialIndex);
+    geometryPSRResolverState.mediumMaterialIndex = SURFACE_INDEX_INVALID;
   }
-  geometryPSRResolverState.mediumMaterialIndex = psrData.mediumMaterialIndexAndGeometryFlags & SURFACE_INDEX_MAX_VALUE;
   geometryPSRResolverState.insideMedium = geometryPSRResolverState.mediumMaterialIndex != SURFACE_INDEX_INVALID;
 
   // Reconstruct portalSpace and objectMask from the compressed geometry flag bits
@@ -594,7 +636,8 @@ GbufferPSRData loadReflectionPSRData(uint2 pixelCoordinate)
 // transmission PSR pass, both of which run before RTXDI initial sampling first writes that page.
 int transmissionPSRDataPointer(uint2 pixelCoordinate)
 {
-  return RTXDI_ReservoirPositionToPointer(int2(pixelCoordinate), cb.camera.resolution, rtxdiScratchPage());
+  return int(rtxdiReservoirPageOffset(rtxdiScratchPage())) +
+    RTXDI_ReservoirPositionToPointer(int2(pixelCoordinate), cb.camera.resolution, 0);
 }
 
 void storeTransmissionPSRData(GbufferPSRData psrData, uint2 pixelCoordinate)

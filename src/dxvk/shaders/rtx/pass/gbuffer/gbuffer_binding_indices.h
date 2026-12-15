@@ -33,6 +33,8 @@
 #define GBUFFER_BINDING_SKYMATTE                                                39
 #define GBUFFER_BINDING_VOLUME_FILTERED_RADIANCE_Y_INPUT                        40
 #define GBUFFER_BINDING_VOLUME_FILTERED_RADIANCE_CO_CG_INPUT                    41
+// Holds last frame's linear view Z of RR's guide surface, which sparse rendering tests disocclusions against.
+#define GBUFFER_BINDING_SPARSE_PREVIOUS_LINEAR_VIEW_Z_INPUT                     42
 // Maps a pixel to its slot in the compacted GBuffer, if the pixel has one.
 #define GBUFFER_BINDING_COMPACTED_PIXEL_INDICES_INPUT                           51
 // The GBuffer seeds radiance cache update paths from this resolved query-pixel map.
@@ -95,6 +97,7 @@
 #define GBUFFER_BINDING_SHARED_SURFACE_INDEX_OUTPUT                            110
 #define GBUFFER_BINDING_SHARED_SUBSURFACE_DATA_OUTPUT                          111
 #define GBUFFER_BINDING_SHARED_SUBSURFACE_DIFFUSION_PROFILE_DATA_OUTPUT        112
+#define GBUFFER_BINDING_SHARED_TEXTURE_COORD_BOUNDS_OUTPUT                     117
 
 #define GBUFFER_BINDING_ALIASED_DATA_0                                         113
 #define GBUFFER_BINDING_PRIMARY_WORLD_POSITION_OUTPUT   (GBUFFER_BINDING_ALIASED_DATA_0 + 0)
@@ -129,6 +132,8 @@
 #define GBUFFER_BINDING_RADIANCE_CACHE_UPDATE_GBUFFER_SURFACE_RADIANCE_B_OUTPUT  141
 
 #define GBUFFER_BINDING_PRIMARY_OBJECT_PICKING_OUTPUT                           150
+// Holds the surface index of each pixel's first hit, so a readback can name the exact instance there.
+#define GBUFFER_BINDING_PRIMARY_FIRST_HIT_SURFACE_INDEX_OUTPUT                  151
 
 // Holds the dense copy of the flags, which only the compacted GBuffer uses.
 #define GBUFFER_BINDING_SHARED_FLAGS_DENSE_OUTPUT                               152
@@ -144,8 +149,24 @@
 #define GBUFFER_BINDING_PRIMARY_WORLD_SHADING_NORMAL_DENSE_OUTPUT               156
 
 #define GBUFFER_BINDING_WATER_SIM_HEIGHT                                        157
+#define GBUFFER_BINDING_PRIMARY_SKY_ATTENUATION_OUTPUT                          158
+#define GBUFFER_BINDING_VIEW_DISTANCE_FOREGROUND_OUTPUT                         159
 
-#define GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT                            158
+// These hold the motion vector and depth that frame generation reads. They only exist while frame generation is on.
+#define GBUFFER_BINDING_DLFG_SCREEN_SPACE_MOTION_OUTPUT                         160
+#define GBUFFER_BINDING_DLFG_DEPTH_OUTPUT                                       161
+
+// Holds the disocclusion mask of sparse rendering's Importance mode.
+// The lean pass writes a quarter resolution one, and the full pass a full resolution one.
+#define GBUFFER_BINDING_SPARSE_DISOCCLUSION_OUTPUT                              162
+// Holds this frame's linear view Z of RR's guide surface, which next frame's disocclusion tests read.
+#define GBUFFER_BINDING_SPARSE_GUIDE_LINEAR_VIEW_Z_OUTPUT                       163
+// Holds the transmittance of the layers in front of the primary surface, which the temporal variance map strips from the RR output.
+#define GBUFFER_BINDING_SPARSE_LAYER_TRANSMITTANCE_OUTPUT                       164
+#define GBUFFER_BINDING_SPARSE_PSR_TRANSMITTANCE_OUTPUT                         165
+
+// Kept clear of the slots above, which grow one at a time.
+#define GBUFFER_BINDING_CLOUD_MISS_FOREGROUND_OUTPUT                            190
 
 #define GBUFFER_MIN_BINDING                         GBUFFER_BINDING_LINEAR_WRAP_SAMPLER
 

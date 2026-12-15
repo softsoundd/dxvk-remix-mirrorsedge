@@ -98,6 +98,8 @@ namespace dxvk {
         RW_TEXTURE2D_READONLY(COMPOSITE_SHARED_FLAGS_INPUT)
         TEXTURE2D(COMPOSITE_SHARED_RADIANCE_RG_INPUT)
         TEXTURE2D(COMPOSITE_SHARED_RADIANCE_B_INPUT)
+        TEXTURE2D(COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT)
+        TEXTURE2D(COMPOSITE_VIEW_DISTANCE_FOREGROUND_INPUT)
         RW_TEXTURE2D_READONLY(COMPOSITE_PRIMARY_ATTENUATION_INPUT)
         TEXTURE2D(COMPOSITE_PRIMARY_SPECULAR_ALBEDO_INPUT)
         TEXTURE2D(COMPOSITE_PRIMARY_LINEAR_VIEW_Z_INPUT)
@@ -151,6 +153,7 @@ namespace dxvk {
         RW_TEXTURE2D(COMPOSITE_RAY_RECONSTRUCTION_HIT_DISTANCE_OUTPUT)
         RW_TEXTURE2D(COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT)
         RW_TEXTURE2D(COMPOSITE_PRIMARY_COVERAGE_OUTPUT)
+        RW_TEXTURE2D(COMPOSITE_NOISELESS_LUMINANCE_OUTPUT)
       END_PARAMETER()
     };
 
@@ -336,6 +339,8 @@ namespace dxvk {
     ctx->bindResourceView(COMPOSITE_SHARED_FLAGS_INPUT, rtOutput.m_sharedFlags.view, nullptr);
     ctx->bindResourceView(COMPOSITE_SHARED_RADIANCE_RG_INPUT, rtOutput.m_sharedRadianceRG.view, nullptr);
     ctx->bindResourceView(COMPOSITE_SHARED_RADIANCE_B_INPUT, rtOutput.m_sharedRadianceB.view, nullptr);
+    ctx->bindResourceView(COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT, rtOutput.m_primarySkyAttenuation.view, nullptr);
+    ctx->bindResourceView(COMPOSITE_VIEW_DISTANCE_FOREGROUND_INPUT, rtOutput.m_viewDistanceForeground.view, nullptr);
     
     ctx->bindResourceView(COMPOSITE_PRIMARY_ATTENUATION_INPUT, rtOutput.m_primaryAttenuation.view, nullptr);
     
@@ -408,16 +413,10 @@ namespace dxvk {
     ctx->bindResourceView(COMPOSITE_RAY_RECONSTRUCTION_HIT_DISTANCE_OUTPUT,
       ctx->useRayReconstruction() ? rtOutput.m_rayReconstructionHitDistance.view(Resources::AccessType::Write) : nullptr, nullptr);
     ctx->bindResourceView(COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT, rtOutput.m_controlMask.view, nullptr);
-    const DomeLightArgs& domeLightArgs = sceneManager.getLightManager().getDomeLightArgs();
+    // Composite writes it only while useNoiselessShare is set, which is when it exists.
+    ctx->bindResourceView(COMPOSITE_NOISELESS_LUMINANCE_OUTPUT, rtOutput.m_sparseRenderingNoiselessLuminance.view, nullptr);
     ctx->bindResourceSampler(COMPOSITE_SKY_LIGHT_TEXTURE, linearSampler);
-    if (domeLightArgs.active && domeLightArgs.textureIndex != BINDING_INDEX_INVALID) {
-      RtxTextureManager& texManager = ctx->getCommonObjects()->getTextureManager();
-      const TextureRef& domeLightTex = texManager.getTextureTable()[domeLightArgs.textureIndex];
-      
-      ctx->bindResourceView(COMPOSITE_SKY_LIGHT_TEXTURE, domeLightTex.getImageView(), nullptr);
-    } else {
-      ctx->bindResourceView(COMPOSITE_SKY_LIGHT_TEXTURE, ctx->getResourceManager().getSkyMatte(ctx).view, nullptr);
-    }
+    ctx->bindResourceView(COMPOSITE_SKY_LIGHT_TEXTURE, ctx->getResourceManager().getSkyMatte(ctx).view, nullptr);
     ctx->bindResourceView(COMPOSITE_SKY_PROBE_TEXTURE, ctx->getResourceManager().getSkyProbe(ctx).view, nullptr);
     ctx->bindResourceSampler(COMPOSITE_SKY_PROBE_TEXTURE, linearSampler);
     // Null outside of Physical Atmosphere, where the shader also skips sampling it.
@@ -561,7 +560,6 @@ namespace dxvk {
     memcpy(&compositeArgs.rayPortalHitInfos[0], &portalData.rayPortalHitInfos, sizeof(portalData.rayPortalHitInfos));
     memcpy(&compositeArgs.rayPortalHitInfos[maxRayPortalCount], &portalData.previousRayPortalHitInfos, sizeof(portalData.previousRayPortalHitInfos));
 
-    compositeArgs.domeLightArgs = domeLightArgs;
     compositeArgs.skyBrightness = RtxOptions::skyBrightness();
     compositeArgs.skyUseProbeForPrimaryRays = skyUseProbeForPrimaryRays();
 

@@ -71,7 +71,7 @@ namespace dxvk {
     m_lazyAlloc = m_physSliceCount > 1;
 
     // NV-DXVK start: Implement memory profiler
-    m_tracker.finalize(m_physSliceStride, (m_buffer.memory.propertyFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0, (m_buffer.memory.propertyFlags() != memFlags));
+    m_tracker.finalize(m_physSliceStride, (m_buffer.memory.propertyFlags() & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0, m_buffer.memory.wasDemoted());
 
     // NV-DXVK start: add debug names to buffer objects
     if (device->vkd()->vkSetDebugUtilsObjectNameEXT) {
@@ -231,14 +231,19 @@ namespace dxvk {
     if (DxvkBarrierSet::getAccessTypes(m_info.access) == DxvkAccess::Read)
       hints.set(DxvkMemoryFlag::Transient);
 
-    // Ask driver whether we should be using a dedicated allocation
-    handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements,
-      dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, hints, category);
-    
-    if (vkd->vkBindBufferMemory(vkd->device(), handle.buffer,
-        handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS)
-      throw DxvkError("DxvkBuffer: Failed to bind device memory");
-    
+    // NV-DXVK start: Destroy the buffer when its memory cannot be allocated
+    try {
+      handle.memory = m_memAlloc->alloc(&memReq.memoryRequirements, dedicatedRequirements, dedMemoryAllocInfo, m_memFlags, hints, category);
+
+      if (vkd->vkBindBufferMemory(vkd->device(), handle.buffer, handle.memory.memory(), handle.memory.offset()) != VK_SUCCESS) {
+        throw DxvkError("DxvkBuffer: Failed to bind device memory");
+      }
+    } catch (...) {
+      vkd->vkDestroyBuffer(vkd->device(), handle.buffer, nullptr);
+      throw;
+    }
+    // NV-DXVK end
+
     return handle;
   }
 
@@ -343,14 +348,18 @@ namespace dxvk {
     
     VkBufferView result = VK_NULL_HANDLE;
 
-    if (m_vkd->vkCreateBufferView(m_vkd->device(),
-          &viewInfo, nullptr, &result) != VK_SUCCESS) {
+    // NV-DXVK start: Report the result of a failed buffer view creation
+    const VkResult status = m_vkd->vkCreateBufferView(m_vkd->device(),
+          &viewInfo, nullptr, &result);
+
+    if (status != VK_SUCCESS) {
       throw DxvkError(str::format(
-        "DxvkBufferView: Failed to create buffer view:",
+        "DxvkBufferView: Failed to create buffer view: ", status,
         "\n  Offset: ", viewInfo.offset,
         "\n  Range:  ", viewInfo.range,
         "\n  Format: ", viewInfo.format));
     }
+    // NV-DXVK end
 
     return result;
   }

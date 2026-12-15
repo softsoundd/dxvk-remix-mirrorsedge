@@ -1,5 +1,8 @@
 #include "dxvk_device.h"
 #include "dxvk_meta_blit.h"
+// NV-DXVK start: Metric to track shader compile times
+#include "../util/log/metrics.h"
+// NV-DXVK end
 
 #include <dxvk_fullscreen_geom.h>
 #include <dxvk_fullscreen_vert.h>
@@ -211,6 +214,11 @@ namespace dxvk {
   : m_vkd         (device->vkd()),
     m_samplerCopy (createSampler(VK_FILTER_NEAREST)),
     m_samplerBlit (createSampler(VK_FILTER_LINEAR)),
+    // NV-DXVK start: max-reduction sampler for heightmap mip generation, which needs samplerFilterMinmax
+    m_samplerMax  (device->features().vulkan12Features.samplerFilterMinmax
+      ? createSampler(VK_FILTER_LINEAR, VK_SAMPLER_REDUCTION_MODE_MAX)
+      : VK_NULL_HANDLE),
+    // NV-DXVK end
     m_shaderFrag1D(createShaderModule(dxvk_blit_frag_1d)),
     m_shaderFrag2D(createShaderModule(dxvk_blit_frag_2d)),
     m_shaderFrag3D(createShaderModule(dxvk_blit_frag_3d)) {
@@ -241,6 +249,9 @@ namespace dxvk {
     
     m_vkd->vkDestroySampler(m_vkd->device(), m_samplerBlit, nullptr);
     m_vkd->vkDestroySampler(m_vkd->device(), m_samplerCopy, nullptr);
+    // NV-DXVK start: max-reduction sampler for heightmap mip generation
+    m_vkd->vkDestroySampler(m_vkd->device(), m_samplerMax, nullptr);
+    // NV-DXVK end
   }
   
   
@@ -265,11 +276,16 @@ namespace dxvk {
   }
   
   
-  VkSampler DxvkMetaBlitObjects::getSampler(VkFilter filter) {
+  // NV-DXVK start: sampler reduction mode support
+  VkSampler DxvkMetaBlitObjects::getSampler(VkFilter filter, VkSamplerReductionMode reductionMode) {
+    if (reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX) {
+      return m_samplerMax;
+    }
     return filter == VK_FILTER_NEAREST
       ? m_samplerCopy
       : m_samplerBlit;
   }
+  // NV-DXVK end
   
   
   VkRenderPass DxvkMetaBlitObjects::getRenderPass(
@@ -289,10 +305,17 @@ namespace dxvk {
   }
   
   
-  VkSampler DxvkMetaBlitObjects::createSampler(VkFilter filter) const {
+  // NV-DXVK start: sampler reduction mode support
+  VkSampler DxvkMetaBlitObjects::createSampler(VkFilter filter, VkSamplerReductionMode reductionMode) const {
+    VkSamplerReductionModeCreateInfo reductionInfo;
+    reductionInfo.sType         = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+    reductionInfo.pNext         = nullptr;
+    reductionInfo.reductionMode = reductionMode;
+
     VkSamplerCreateInfo info;
     info.sType                  = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    info.pNext                  = nullptr;
+    info.pNext                  = (reductionMode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) ? &reductionInfo : nullptr;
+    // NV-DXVK end
     info.flags                  = 0;
     info.magFilter              = filter;
     info.minFilter              = filter;
@@ -337,6 +360,9 @@ namespace dxvk {
     DxvkMetaBlitPipeline pipe;
     pipe.dsetLayout = this->createDescriptorSetLayout(key.viewType);
     pipe.pipeLayout = this->createPipelineLayout(pipe.dsetLayout);
+    // NV-DXVK start: Metric to track shader compile times
+    Metrics::ShaderCompileScope compileScope(str::format("meta blit ", key.viewType, " ", key.viewFormat, " ", uint32_t(key.samples), "x"));
+    // NV-DXVK end
     pipe.pipeHandle = this->createPipeline(key.viewType, pipe.pipeLayout,
       this->getRenderPass(key.viewFormat, key.samples), key.samples);
     return pipe;

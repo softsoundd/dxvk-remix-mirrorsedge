@@ -27,6 +27,7 @@
 #include "rtx_option.h"
 #include "rtx_common_object.h"
 #include "rtx_staging.h"
+#include <atomic>
 #include <vector>
 #include <list>
 #include <unordered_map>
@@ -45,11 +46,6 @@ namespace dxvk {
     RTX_OPTION("rtx.opacityMicromap", bool, showAdvancedOptions, false, "Shows advanced options.");
 
     RTX_OPTION("rtx.opacityMicromap", bool, enableBinding, true, "Enables binding of built Opacity Micromaps to bottom level acceleration structures.");
-    RTX_OPTION("rtx.opacityMicromap", bool, bindSharedBlas, true,
-               "Per-geometry BLASes shared by several instances (meshes above rtx.minPrimsInDynamicBLAS drawn more than once,\n"
-               "e.g. repeated fences, grates and foliage) bind an opacity micromap when every instance requests the same\n"
-               "4-state one: same OMM source hash (material, alpha state, texture stage ops, texture transform, geometry) and\n"
-               "the same tFactor and colour flags. Off: only single-instance BLASes bind micromaps.");
     RTX_OPTION("rtx.opacityMicromap", bool, enableBakingArrays, true, "Enables baking of opacity textures into Opacity Micromap arrays per triangle.");
     RTX_OPTION("rtx.opacityMicromap", bool, enableBuilding, true, "Enables building of Opacity Micromap arrays.");
     RTX_OPTION("rtx.opacityMicromap", bool, enableResetEveryFrame, false, "Debug: resets Opacity Micromap runtime data every frame. ");
@@ -191,8 +187,12 @@ namespace dxvk {
     Rc<DxvkBuffer> opacityMicromapTriangleIndexBuffer;
     Rc<DxvkBuffer> opacityMicromapBuffer;
     VkMicromapEXT opacityMicromap = VK_NULL_HANDLE;      // Built micromap handle
+    const XXH64_hash_t sourceHash;                       // Source hash of the cache item these buffers were built for
 
-    explicit DxvkOpacityMicromap(DxvkDevice& device);
+    // Counts the BLASes built with this micromap, which keep it alive until they are rebuilt or destroyed.
+    std::atomic<uint32_t> blasPinCount { 0 };
+
+    DxvkOpacityMicromap(DxvkDevice& device, XXH64_hash_t sourceHash);
     ~DxvkOpacityMicromap();
 
   private:
@@ -223,6 +223,9 @@ namespace dxvk {
     RtTextureArgSource textureAlphaArg1Source = RtTextureArgSource::None;
     RtTextureArgSource textureAlphaArg2Source = RtTextureArgSource::None;
     DxvkRtTextureOperation textureAlphaOperation = DxvkRtTextureOperation::Disable;
+    // Baked from the texture alone (RtSurface::hasAnimatedVertexOpacity)
+    uint8_t ignoresVertexOpacity = 0;
+    uint8_t pad8[6] = {};
 
     XXH64_hash_t materialHash = kEmptyHash;
     XXH64_hash_t texCoordHash = kEmptyHash;
@@ -234,14 +237,11 @@ namespace dxvk {
 
     VkOpacityMicromapFormatEXT ommFormat = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;         // 4B
     uint32_t numTriangles = 0;
-    // Baked from the texture alone (RtSurface::hasAnimatedVertexOpacity)
-    uint32_t ignoresVertexOpacity = 0;
-    uint32_t pad32 = 0;
   };
 
   // Static validation to detect any changes that require OmmHashData alignment re-check
   static_assert(sizeof(OpacityMicromapHashSourceData) == 128);
-  static_assert(sizeof(RtSurface::AlphaState) == 9);
+  static_assert(sizeof(RtSurface::AlphaState) == 10);
 
   class OmmRequest {
   public:
@@ -397,8 +397,16 @@ namespace dxvk {
     // it binds it as well updates VK instance flags in the instance.
     // Returns bound opacity micromap source hash
     // Returns kEmptyHash otherwise
+    // If outBoundBuffer is non-null, it is set to a strong reference to the bound OMM's buffers
+    // on success, or cleared to nullptr otherwise. The caller must keep that reference alive for
+    // as long as the BLAS built from targetGeometry is alive.
     XXH64_hash_t tryBindOpacityMicromap(Rc<DxvkContext> ctx, const RtInstance& instance, uint32_t billboardIndex, 
-                                        VkAccelerationStructureGeometryKHR& targetGeometry, const InstanceManager& instanceManager);
+                                        VkAccelerationStructureGeometryKHR& targetGeometry, const InstanceManager& instanceManager,
+                                        Rc<DxvkOpacityMicromap>* outBoundBuffer = nullptr);
+
+    // Marks the cache items of the given bound micromaps as used this frame.
+    // A BLAS reused without rebinding calls this, so that LRU eviction does not treat its micromaps as unused.
+    void markUsed(const std::vector<Rc<DxvkOpacityMicromap>>& boundOmms);
 
     // Called once per frame to build pending Opacity Micromap items in Opacity Micromap Manager
     void buildOpacityMicromaps(Rc<DxvkContext> ctx, const std::vector<TextureRef>& textures, uint32_t lastCameraCutFrameId);
@@ -442,21 +450,6 @@ namespace dxvk {
     static bool useStagingNumTexelsPerMicroTriangleObject(const RtInstance& instance);
     static XXH64_hash_t getOpacityMicromapHash(const RtInstance& instance);
 
-    // rtx.opacityMicromap.bindSharedBlas: whether one micromap is valid for every instance of a shared
-    // per-geometry BLAS. The micromap is baked into the BLAS, so this is only the same result as a
-    // per-instance micromap when every instance would request the very same one, and only 4-state ones
-    // are accepted (unknown micro-triangles keep the exact alpha test). Builds a fresh OmmRequest per
-    // instance, since the cached per-instance hash can lag a state change by a frame; callers pre-filter
-    // on the cached hashes agreeing.
-    enum class SharedBlasOmm : uint8_t {
-      NoUsers,      // no instance uses micromaps (or micromaps unavailable): nothing to bind
-      Compatible,   // all instances request the same 4-state micromap
-      MixedUsers,   // some instances use micromaps, others do not
-      HashMismatch, // instances request different micromaps
-      TwoState      // same micromap, but 2-state: not bound (it would drop unknown texels from the alpha test)
-    };
-    SharedBlasOmm checkSharedBlasOmm(const std::vector<RtInstance*>& instances, const InstanceManager& instanceManager) const;
-
     // Internal use only
     void onInstanceUnlinked(const RtInstance& instance);
 
@@ -469,12 +462,9 @@ namespace dxvk {
     // meaning affected BLASes should be rebuilt to bind them.
     bool hasNewlyBuiltOmms() const { return m_hasNewlyBuiltOmms; }
 
-    // Marks the OMMs a BLAS was built with as used this frame, for a BLAS that is reused without rebinding them.
-    // The BLAS references them on the GPU until it is rebuilt, so they must stay alive and must not be evicted.
-    void markOmmsUsed(Rc<DxvkContext> ctx, const std::vector<XXH64_hash_t>& ommSrcHashes);
-
-    // Returns true if OMM option changes require all BLASes to be rebuilt
-    // (e.g. binding or building options toggled).  Cleared after reading.
+    // Returns true if all BLASes need to be rebuilt, because OMM options changed
+    // or because cache items that BLASes may be built with were destroyed.
+    // Clears the flag.
     bool consumeNeedsBlasRebuild() {
       bool val = m_needsBlasRebuild;
       m_needsBlasRebuild = false;
@@ -514,7 +504,8 @@ namespace dxvk {
     };
     friend class CachedSourceData;
 
-    XXH64_hash_t bindOpacityMicromap(Rc<DxvkContext> ctx, const RtInstance& instance, uint32_t billboardIndex, VkAccelerationStructureGeometryKHR& targetGeometry, const InstanceManager& instanceManager);
+    XXH64_hash_t bindOpacityMicromap(Rc<DxvkContext> ctx, const RtInstance& instance, uint32_t billboardIndex, VkAccelerationStructureGeometryKHR& targetGeometry, const InstanceManager& instanceManager,
+                                     Rc<DxvkOpacityMicromap>* outBoundBuffer = nullptr);
 
     void generateInstanceOmmRequests(RtInstance& instance, const InstanceManager& instanceManager, std::vector<OmmRequest>& ommRequests);
 
@@ -594,12 +585,25 @@ namespace dxvk {
 
     std::unordered_set<XXH64_hash_t> m_blackListedList;// Contains OMM surface hashes that failed to get baked or built (in time)
                                                  // and helps avoid wasting resources for such cases
-    
-    // Tracks statistics for OMM build requests to be able to filter less frequest requests out
+
+    // Tracks statistics for OMM build requests to be able to filter less frequest requests out.
+    // An OMM source waits here until it is requested often enough (minNumRequests) for long enough (minNumFramesRequested).
+    // Its entry is erased when it passes, or by clear().
     struct OMMBuildRequestStatistics {
-      uint16_t numFramesRequested = 0;
       uint16_t numTimesRequested = 0;
-      uint32_t lastRequestFrameId = kInvalidFrameIndex;
+      uint32_t firstRequestFrameId = 0;
+
+      void countRequest(uint32_t frameId) {
+        if (numTimesRequested == 0) {
+          firstRequestFrameId = frameId;
+        }
+        numTimesRequested = 1 + std::min<uint16_t>(UINT16_MAX - 1, numTimesRequested);
+      }
+
+      // Frames from the first request to frameId, both included
+      uint32_t numFramesRequested(uint32_t frameId) const {
+        return frameId - firstRequestFrameId + 1;
+      }
     };
 
     uint32_t m_numMicroTrianglesBaked = 0;    // Per frame
@@ -643,7 +647,8 @@ namespace dxvk {
     // the newly-built OMMs get bound to BLASes.
     bool m_hasNewlyBuiltOmms = false;
 
-    // Set when OMM option changes require all BLASes to be rebuilt.
+    // Set when OMM option changes require all BLASes to be rebuilt,
+    // or when a cache item that has been bound is destroyed, so BLASes release its micromap.
     bool m_needsBlasRebuild = false;
 
     // Generation counter incremented on clear().  Invalidates stale

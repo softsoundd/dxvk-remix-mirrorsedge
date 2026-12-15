@@ -27,10 +27,20 @@ Step-by-step workflows for common tasks are in `.agents/skills/`:
 | `build-remix` | Build the project (first-time setup, incremental builds, reconfigure) |
 | `deploy-and-test-game` | Deploy to a game target, launch, and debug |
 | `run-unit-tests` | Build and run unit tests |
+| `package-mod` | Package a mod |
 
 Some additional image/capture test instructions are in `tests/rtx/dxvk_rt_testing/AGENTS.md` (private NVIDIA GitLab only).
 
+Instructions for internal workflows, such as creating merge requests, are in `nv-private/AGENTS.md` (private NVIDIA GitLab only).
+
 For exact current build/test command lines and build-dir names, prefer `tools/ci/gitlab/*.yml`; for example, unit-test CI currently uses `_CompUnitTest_x64`.
+
+## Approach
+
+- Solve a problem the way the codebase already solves similar ones, as closely as is reasonable. Depart from that only for a strong reason, and state it.
+- Derive new values from the existing constants they depend on, so they follow changes.
+- When several places must agree on a rule, prefer implementing it once and having them all call it, rather than duplicating it with a comment saying the copies must match. Keep the duplicate when sharing it would take a disproportionate refactor.
+- Do not replace a simple convention with a search, tuned value or bespoke scheme unless its benefit has been shown to matter.
 
 ## C++ Coding Standards
 
@@ -46,13 +56,16 @@ Full guide: `documentation/CONTRIBUTING-style-guide.md`
   - Pointers: `p` prefix (e.g. `pInput`, `m_pPointer`)
   - Variables and functions: `camelCase`
   - Functions: Prefer short verb + object names aligned with the subsystem; avoid encoding implementation steps in the identifier (see `documentation/CONTRIBUTING-style-guide.md`, Naming Conventions).
+  - Getters: Prefix a function that only returns a stored value, a constant, or one of several constants chosen by a flag with `get`. Use `calculate` only for functions that compute their result with more than a simple return.
   - Constants: `k` prefix and camelCase, i.e. `kConstantName`
   - Macros and defines: `UPPER_CASE`
   - Classes and structs: `PascalCase`
+- **Struct member ordering**: Place embedded struct members at the top of the containing struct, before scalar and vector fields, to make alignment and padding easier to manage. Follow the pattern in `RaytraceArgs`.
 - **Conditions**: 
   - Prefer direct comparisons and positive predicates when they make a condition easier to read. For example, prefer `any(uv < 0.0f)` over `!all(uv >= 0.0f)` when equivalent. Preserve floating-point edge-case handling, including explicit NaN rejection when needed.
-  - Test an integer flag by referencing the variable on its own, `if (flag)`, not `if (flag != 0)`. Applies to C++ and Slang, including `uint` flags in constant buffers. Bit tests like `(flags & kSomeBit) != 0` are unaffected.
-  - When setting a `uint` flag in a shader constant buffer argument struct from a `bool`, assign it directly, `args.flag = enable;`, not `args.flag = enable ? 1u : 0u;`.
+  - Test an integer flag by referencing the variable on its own, `if (flag)`, not `if (flag != 0)` or `if (bool(flag))`. This applies to every condition, including ternaries, in C++ and Slang, including `uint` flags in constant buffers. Bit tests like `(flags & kSomeBit) != 0` are unaffected.
+  - In C++, convert a `bool` to an integer of 1 or 0 implicitly, in assignments, initializations and return values alike: `args.flag = enable;` and `return a && b;`, not `enable ? 1u : 0u` or `a && b ? 1u : 0u`. This includes `uint` flags in shader constant buffer argument structs.
+  - Represent a setting with several named values as an `enum class`, and compare it against the enumerators, never against integer literals. When shaders read it, declare the enum in the shared C++/Slang header, as `SparseRenderingMode` is.
   - Put subjects first. Good: `if (pData == nullptr)`, Bad: `if (nullptr == pData)`.
   - Break long or complex ternaries after the condition, with `? A` and `: B` on the two following lines, each indented one level. Keep short ones on one line.
 - **Includes**: Place them at the start of the file, after the copyright header, never partway through the code. Standard library first, then third-party, then local. Separate groups with blank lines.
@@ -61,6 +74,7 @@ Full guide: `documentation/CONTRIBUTING-style-guide.md`
 - **Comments**:
   - Be as concise as you reasonably can. Most comments should fit into a single line.
   - Write proper sentences, even when that costs a few words. Do not join clauses with semicolons, and do not use noun-phrase fragments or shorthand that leaves the reader to guess what is meant, such as "Flags at every pixel." or "omitted, it is looked up".
+  - Keep each sentence simple enough to read in one pass. One simple condition or subordinate clause is fine. When a sentence stacks several conditions, qualifiers or clauses, or its one clause is itself complex, split it into shorter sentences.
   - A comment directly above or next to the function, variable or member it describes may leave that subject implied: "Returns the tile's active count.", not "This function returns the tile's active count."
   - When a comment lists alternate results or cases, give each its own sentence on its own line, like a list: "Returns the slot.", then "Returns the sentinel when the pixel is inactive." on the next line.
   - When a comment describes a group of declarations or statements inside a longer run of code, put an empty line above the comment and below the group, so the comment's scope is visible.
@@ -83,6 +97,8 @@ Use NV-DXVK start/end blocks for changes to upstream-derived DXVK code, based on
 
 Remix-owned files do not use these blocks. Reuse an enclosing block without nesting. Extend an adjacent block for the same divergence. Use a separate block for an unrelated change.
 
+Keep copyright and license notices in upstream-derived and vendored code exactly as written, including any contact details in them.
+
 See [the full rule](documentation/CONTRIBUTING-style-guide.md#changes-to-upstream-derived-dxvk-code) for provenance checks, scoped profiling and application-defaults exceptions, and vendored-library conventions.
 
 ```cpp
@@ -99,9 +115,8 @@ See [the full rule](documentation/CONTRIBUTING-style-guide.md#changes-to-upstrea
 
 ### Adding New Exports
 
-- Always use REMIXAPI macro for Remix exported functions, do NOT use DLLEXPORT macro.
-- Always use REMIXAPI_CALL macro for calling convention for exported function.
-- Always add new export function shims to d3d9_rtx_shim.cpp for correct shimming on WoA.
+- Declare exported Remix functions with the `REMIXAPI` macro, not `DLLEXPORT`, and give them the `REMIXAPI_CALL` calling convention.
+- Add a shim for each new export to `src/d3d9/d3d9_rtx_shim.cpp`, so it is shimmed correctly on WoA.
 
 ### Changing the Remix API
 
@@ -112,8 +127,9 @@ See [the full rule](documentation/CONTRIBUTING-style-guide.md#changes-to-upstrea
 - Add new options in the relevant feature class, not in `rtx_options.h`.
 - Prefer `RTX_OPTION` / `RTX_OPTION_ENV` in the owning feature class or option struct.
 - Use categorized string names: `RTX_OPTION("rtx.category", type, name, default, "Description.")`.
-- Use `RTX_ENV_VAR` (not `DXVK_ENV_VAR`) for RTX-related environment variables.
+- Name RTX-related environment variables with an `RTX_` prefix, not `DXVK_`, as in `RTX_OPTION_ENV("rtx.bloom", bool, enable, true, "RTX_BLOOM_ENABLE", ...)`.
 - Enumerate enum values in descriptions: `0: First, 1: Second, ...`.
+- Write descriptions so that modders and game developers can understand them. Start with what the option does and what it changes for the user, such as quality, performance, memory or stutters. Technical details that engine engineers need may follow, but keep them brief. Internal implementation details belong in code comments.
 - Regenerate `RtxOptions.md` by running with `DXVK_DOCUMENTATION_WRITE_RTX_OPTIONS_MD=1`.
 
 ## Shader Code
@@ -171,6 +187,8 @@ When modifying shared headers, ensure both C++ and Slang code paths remain consi
 
 - Squash into a single commit before submitting.
 - Limit changes to those required for the PR goal — no drive-by style fixes.
+- Do not add AI-tool attribution to commit messages, MR descriptions or code comments, including `Co-Authored-By` trailers naming AI tools.
+- Do not put email addresses or other personal information, such as names or usernames of non-contributors, local paths containing user names or machine names, in commit messages, MR descriptions, code or comments. This includes `Co-authored-by` trailers. Give only the co-author's name in them.
 - Credit contributors in `src/dxvk/imgui/dxvk_imgui_about.cpp` under the appropriate category (A-Z by last name). NVIDIA employees belong in their respective category, such as "Engineering", "Art", or "Production", not "Github Contributors". Check existing credits before adding a name to avoid duplicates.
 
 

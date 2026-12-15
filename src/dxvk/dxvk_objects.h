@@ -90,6 +90,7 @@ namespace dxvk {
   class OpacityMicromapManager;
   class ImGUI;
   class RtxTextureManager;
+  class GeometryInitializer;
   class NeuralRadianceCache;
   class DxvkXeSS;
   class SpatiallyHashedRadianceCache;
@@ -328,7 +329,9 @@ namespace dxvk {
     }
 
     RtxTextureManager& getTextureManager();
-    
+
+    GeometryInitializer& getGeometryInitializer();
+
     ImGUI& getImgui() {
       return m_imgui;
     }
@@ -402,6 +405,7 @@ namespace dxvk {
     Resources          m_rtResources;
     RtxInitializer     m_rtInitializer;
     std::unique_ptr<RtxTextureManager> m_textureManager;
+    std::unique_ptr<GeometryInitializer> m_geometryInitializer;
     ImGUI              m_imgui;
     Rc<GameCapturer>   m_capturer;
 

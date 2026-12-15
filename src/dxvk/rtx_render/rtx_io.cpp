@@ -19,12 +19,17 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include <list>
+#include <utility>
 #include "rtx_io.h"
 #include "../../util/log/log.h"
 
 #ifdef WITH_RTXIO
 
 #include <rtxio/rtxioVulkan.h>
+
+// Hidden debug flag to disable BAR memory
+#define RTXIO_DISABLE_BAR 0x2000000
 
 namespace dxvk {
   RtxIoExtensionProvider RtxIoExtensionProvider::s_instance;
@@ -240,6 +245,10 @@ namespace dxvk {
     instanceDesc.queueCapacity = 2048;
     instanceDesc.shareDevice = &vkDevice;
 
+    if (disableBAR()) {
+      instanceDesc.flags |= RTXIO_DISABLE_BAR;
+    }
+
     if (forceCpuDecoding()) {
       Logger::info("Forcing RTX IO decoding on CPU.");
       instanceDesc.flags |= RTXIO_FORCE_CPU;
@@ -267,11 +276,20 @@ namespace dxvk {
       return;
     }
 
-    if (auto result = rtxioRelease(m_rtxio)) {
+    flush(false);
+
+    std::lock_guard<dxvk::mutex> _(m_flushMutex);
+
+    m_device->waitForIdle();
+
+    auto rtxio = std::exchange(m_rtxio, nullptr);
+
+    if (auto result = rtxioRelease(rtxio)) {
       Logger::err(str::format("RTX IO release failed with: ", result));
     }
 
-    m_rtxio = nullptr;
+    m_resourceTracking.clear();
+
     updateMemoryStats(-static_cast<int64_t>(memoryBudgetMB()));
 
     m_device = nullptr;
@@ -351,17 +369,113 @@ namespace dxvk {
       return 0;
     }
 
-    uint64_t currentTopPt;
-    rtxioGetTimelineValue(m_rtxio, RTXIO_PIPELINE_STAGE_TOP, &currentTopPt);
+    m_sizeInFlight += sizeWithSlack;
+
+    const uint64_t syncpoint = queryNextSyncpt();
+    m_resourceTracking[syncpoint].push_back(dst.image);
+    return syncpoint;
+  }
+
+  uint64_t RtxIo::enqueueRead(const BufferDest& dst, const FileSource& src) {
+    assert(dst.buffer != nullptr && "Buffer is a nullptr");
+    assert(dst.buffer->getSliceHandle().handle != VK_NULL_HANDLE && "Buffer handle is null");
+
+    RTXIOUpdateRequest req;
+
+    req.source.type = RTXIO_SRC_FILE;
+    req.source.compression = src.isCompressed ?
+      RTXIO_COMPRESSION_GDEFLATE_1_0 : RTXIO_COMPRESSION_NONE;
+    req.source.flags = 0;
+    req.source.encryptionContext = 0;
+    req.source.file = src.file;
+    req.source.offset = src.offset;
+    req.source.size = src.size;
+
+    // Add slack to account for disk sector overread and alignment
+    const size_t sizeWithSlack = src.size + 4096 + kRtxIoDataAlignment;
+
+    RTXIOVkBuffer vkBuffer;
+    vkBuffer.buffer = dst.buffer->getSliceHandle().handle;
+    vkBuffer.size = dst.buffer->info().size;
+
+    if (dst.offset + dst.size > vkBuffer.size) {
+      Logger::err("RTX IO destination buffer region overrun.");
+      return 0;
+    }
+
+    req.destination.type = RTXIO_DST_LINEAR_REGION;
+    req.destination.flags = RTXIO_DST_STATE_READ_OPTIMAL;
+    req.destination.resource = &vkBuffer;
+    req.destination.linearRegion.offset = dst.offset + dst.buffer->getSliceHandle().offset;
+    req.destination.linearRegion.size = dst.size;
+
+    // Although RTXIO enqueue API is thread-safe, it may interfere
+    // with RTXIO flushes which at the moment are not guaranteed to happen
+    // serially with the enqueues. Hold flush lock.
+    std::lock_guard<dxvk::mutex> _(m_flushMutex);
+
+    if (auto result = rtxioEnqueueUpdateRequests(m_rtxio, 0, 1, &req)) {
+      Logger::err(str::format("RTX IO request enqueue failed with ", result));
+      return 0;
+    }
 
     m_sizeInFlight += sizeWithSlack;
+
+    const uint64_t syncpoint = queryNextSyncpt();
+    m_resourceTracking[syncpoint].push_back(dst.buffer);
+    return syncpoint;
+  }
+
+  uint64_t RtxIo::queryNextSyncpt() const {
+    uint64_t currentTopPt = 0;
+    if (auto result = rtxioGetTimelineValue(m_rtxio, RTXIO_PIPELINE_STAGE_TOP, &currentTopPt)) {
+      ONCE(Logger::err(str::format("RTX IO top timeline query failed with ", result)));
+      return kUnknownSyncpt;
+    }
 
     return currentTopPt + 1;
   }
 
+  void RtxIo::sweep() {
+    uint64_t currentBottomPt = 0;
+    if (auto result = rtxioGetTimelineValue(m_rtxio, RTXIO_PIPELINE_STAGE_BOTTOM, &currentBottomPt)) {
+      ONCE(Logger::err(str::format("RTX IO bottom timeline query failed with ", result)));
+      return;
+    }
+
+    std::list<std::vector<Rc<DxvkResource>>> evicted;
+    {
+      std::unique_lock<dxvk::mutex> lock(m_flushMutex, std::defer_lock);
+
+      if (!lock.try_lock()) {
+        return;
+      }
+
+      for (auto it = m_resourceTracking.begin(); it != m_resourceTracking.end();) {
+        if (currentBottomPt >= it->first) {
+          evicted.emplace_back(std::move(it->second));
+          it = m_resourceTracking.erase(it);
+          continue;
+        }
+        break;
+      }
+    }
+
+    evicted.clear();
+  }
+
   bool RtxIo::isComplete(uint64_t syncpt) const {
-    uint64_t currentBottomPt;
-    rtxioGetTimelineValue(m_rtxio, RTXIO_PIPELINE_STAGE_BOTTOM, &currentBottomPt);
+    if (syncpt == kUnknownSyncpt) {
+      return false;
+    }
+
+    // A failed query treats the timeline as not advanced, so nothing waiting on it is released early.
+    uint64_t currentBottomPt = 0;
+    if (auto result = rtxioGetTimelineValue(m_rtxio, RTXIO_PIPELINE_STAGE_BOTTOM, &currentBottomPt)) {
+      ONCE(Logger::err(str::format("RTX IO bottom timeline query failed with ", result)));
+      return false;
+    }
+
     return currentBottomPt >= syncpt;
   }
 
@@ -377,24 +491,41 @@ namespace dxvk {
   bool RtxIo::flush(bool async) {
     ScopedCpuProfileZone();
 
+    // The texture manager's RTX IO thread can still flush during teardown, after release().
+    if (m_device == nullptr) {
+      return false;
+    }
+
+    if (async) {
+      sweep();
+    }
+
+    // RTXIO flush is not thread-safe and may happen from multiple
+    // locations in dxvk environment. Hold a lock.
+    std::unique_lock<dxvk::mutex> lock(m_flushMutex, std::defer_lock);
+
+    // Do not mix the async and sync flushes
+    if (async) {
+      if (!lock.try_lock()) {
+        return false;
+      }
+    } else {
+      lock.lock();
+    }
+
+    if (async && m_sizeInFlight == 0) {
+      return true;
+    }
+
     if (async) {
       const uint32_t framesSinceFlush = m_device->getCurrentFrameId() -
         m_lastFlushFrame;
 
       // Check if there's too little data and we're
       // dispatching it too fast.
-      if (m_sizeInFlight == 0 || (m_sizeInFlight < kSmallBatchSize &&
-          framesSinceFlush < kSmallBatchPeriod)) {
+      if (m_sizeInFlight < kSmallBatchSize && framesSinceFlush < kSmallBatchPeriod) {
         return false;
       }
-    }
-
-    // RTXIO flush is not thread-safe and may happen from multiple
-    // locations in dxvk environment. Hold a lock.
-    std::lock_guard<dxvk::mutex> _(m_flushMutex);
-
-    if (m_sizeInFlight == 0) {
-      return true;
     }
 
     if (auto result = rtxioFlush(m_rtxio, !async)) {
@@ -412,6 +543,11 @@ namespace dxvk {
 #ifdef DEBUG
     dumpStats();
 #endif
+
+    if (!async) {
+      // Sweep all
+      m_resourceTracking.clear();
+    }
 
     return true;
   }

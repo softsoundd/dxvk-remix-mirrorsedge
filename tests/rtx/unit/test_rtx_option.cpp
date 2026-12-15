@@ -35,6 +35,8 @@
 #include <sstream>
 #include <string>
 #include <filesystem>
+#include <atomic>
+#include <thread>
 
 namespace dxvk {
   // Logger needed by some shared code used in this Unit Test.
@@ -1778,6 +1780,90 @@ namespace rtx_option_test {
   }
 
   // ============================================================================
+  // Test: Saving a layer keeps hand-authored NoSave values
+  // NoSave values typed into a layer's file must survive a save of that layer,
+  // while runtime edits to NoSave options must still never reach the file.
+  // ============================================================================
+
+  void test_saveKeepsHandAuthoredNoSaveValues() {
+    std::cout << "  Running test_saveKeepsHandAuthoredNoSaveValues..." << std::endl;
+
+    const std::string tempConfigPath = "test_rtx_option_nosave.conf";
+    {
+      std::ofstream file(tempConfigPath, std::ios::trunc);
+      file << "rtx.test.testIntNoSave = 7\n";
+      file << "rtx.test.testInt = 555\n";
+    }
+
+    RtxOptionLayer* fileLayer = RtxOptionManager::acquireLayer(
+      tempConfigPath, RtxOptionLayerKey{28000, "NoSaveFileTestLayer"}, 1.0f, 0.1f, false, nullptr);
+    TEST_ASSERT(fileLayer != nullptr, "Failed to create NoSave file test layer");
+    RtxOptionManager::applyPendingValues(nullptr, false);
+
+    RtxOptionImpl& noSaveOption = TestOptions::testIntNoSaveObject();
+    TEST_ASSERT(noSaveOption.hasValueInLayer(fileLayer), "Hand-authored NoSave value should be loaded into the file layer");
+    TEST_ASSERT(TestOptions::testIntNoSave() == 7, "Hand-authored NoSave value should be applied");
+
+    // Runtime edits are routed to the Derived layer, so the file layer keeps its value.
+    const RtxOptionLayer* derivedLayer = RtxOptionLayer::getDerivedLayer();
+    TEST_ASSERT(derivedLayer != nullptr, "Derived layer should exist");
+    TestOptions::testIntNoSave.setDeferred(9, fileLayer);
+    TestOptions::testInt.setDeferred(556, fileLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    TEST_ASSERT(noSaveOption.hasValueInLayer(derivedLayer), "Runtime NoSave edit should go to the Derived layer");
+    TEST_ASSERT(noSaveOption.getGenericValue(fileLayer)->i == 7, "Runtime NoSave edit should not change the file layer");
+
+    TEST_ASSERT(fileLayer->save(), "Saving the file layer should succeed");
+    Config savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.findOption("rtx.test.testIntNoSave"), "Save should keep the hand-authored NoSave line");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7,
+                "Save should keep the hand-authored NoSave value, not the runtime value");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testInt", 0) == 556, "Save should write the regular option's layer value");
+    fileLayer->onLayerValueChanged();
+    TEST_ASSERT(!fileLayer->hasUnsavedChanges(), "Layer should have no unsaved changes after saving");
+
+    // The value must survive a reload from disk and a second save.
+    TEST_ASSERT(fileLayer->reload(), "Reloading the file layer should succeed");
+    TEST_ASSERT(noSaveOption.hasValueInLayer(fileLayer), "NoSave value should be read back after reload");
+    TEST_ASSERT(fileLayer->save(), "Second save should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7, "Second save should keep the NoSave value");
+
+    // remixapi_SetConfigVariable writes compile-time options straight into the user layer with readOption,
+    // bypassing NoSave routing. Such values must not be saved, whether or not the file has the key.
+    Config apiConfig;
+    apiConfig.setOption("rtx.test.testIntNoSave", 11);
+    apiConfig.setOption("rtx.test.testIntEnvAndFlags", 12);
+    noSaveOption.readOption(apiConfig, fileLayer);
+    TestOptions::testIntEnvAndFlagsObject().readOption(apiConfig, fileLayer);
+    TEST_ASSERT(noSaveOption.getGenericValue(fileLayer)->i == 11, "Direct layer write should change the file layer value");
+    TEST_ASSERT(fileLayer->save(), "Save after direct layer write should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testIntNoSave", 0) == 7,
+                "Save should keep the file's NoSave value, not a value written directly into the layer");
+    TEST_ASSERT(!savedConfig.findOption("rtx.test.testIntEnvAndFlags"),
+                "Save should not write a NoSave value that is not in the file");
+
+    // A NoSave value that was removed from the layer stays removed on save.
+    noSaveOption.disableLayerValue(fileLayer);
+    TEST_ASSERT(fileLayer->save(), "Save after removal should succeed");
+    savedConfig = Config::getOptionLayerConfig(tempConfigPath);
+    TEST_ASSERT(!savedConfig.findOption("rtx.test.testIntNoSave"), "Removed NoSave value should not be saved");
+    TEST_ASSERT(savedConfig.getOption<int>("rtx.test.testInt", 0) == 556, "Regular value should still be saved");
+
+    // Clean up.
+    noSaveOption.disableLayerValue(derivedLayer);
+    RtxOptionManager::releaseLayer(fileLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    std::filesystem::remove(tempConfigPath);
+
+    TEST_ASSERT(TestOptions::testIntNoSave() == 42, "testIntNoSave should return to default (42) after cleanup");
+    verifyOptionsAtDefaults();
+
+    std::cout << "    PASSED" << std::endl;
+  }
+
+  // ============================================================================
   // Test: HashSetLayer Direct Operations
   // Tests HashSetLayer class operations directly
   // ============================================================================
@@ -2353,7 +2439,62 @@ namespace rtx_option_test {
     
     // Verify options returned to defaults after test layer release
     verifyOptionsAtDefaults();
-    
+
+    std::cout << "    PASSED" << std::endl;
+  }
+
+  // ============================================================================
+  // Test: Concurrent Reads During Resolution
+  // Getters copy trivially copyable values without the mutex while another thread resolves them.
+  // A copy must be one of the resolved values, never a mix of two.
+  // ============================================================================
+
+  void test_concurrentReadsDuringResolution() {
+    std::cout << "  Running test_concurrentReadsDuringResolution..." << std::endl;
+
+    Config emptyConfig;
+    const RtxOptionLayer* testLayer = RtxOptionManager::acquireLayer("",
+      RtxOptionLayerKey{19500, "ConcurrentReadLayer"}, 1.0f, 0.1f, false, &emptyConfig);
+    TEST_ASSERT(testLayer != nullptr, "Failed to create test layer");
+
+    const Vector3 vectorA(1.0f, 2.0f, 3.0f);
+    const Vector3 vectorB(-10.0f, -20.0f, -30.0f);
+    std::atomic<bool> writerDone = false;
+
+    // The writer alternates whole values, through immediate sets and deferred resolution.
+    std::thread writer([&]() {
+      for (uint32_t i = 0; i < 20000; ++i) {
+        const Vector3& vector = (i & 1) ? vectorB : vectorA;
+        const int32_t number = 100 + int32_t(i & 1);
+        if (i & 2) {
+          TestOptions::testVector3.setDeferred(vector, testLayer);
+          TestOptions::testInt.setDeferred(number, testLayer);
+          RtxOptionManager::applyPendingValues(nullptr, false);
+        } else {
+          TestOptions::testVector3.setImmediately(vector, testLayer);
+          TestOptions::testInt.setImmediately(number, testLayer);
+        }
+      }
+      writerDone = true;
+    });
+
+    uint64_t mixedReads = 0;
+    while (!writerDone) {
+      const Vector3 vector = TestOptions::testVector3();
+      const int32_t number = TestOptions::testInt();
+      if ((vector != vectorA && vector != vectorB) || (number != 100 && number != 101)) {
+        ++mixedReads;
+      }
+    }
+    writer.join();
+
+    TEST_ASSERT(mixedReads == 0, "Getters returned " << mixedReads << " values that were never resolved");
+
+    // Clean up
+    RtxOptionManager::releaseLayer(testLayer);
+    RtxOptionManager::applyPendingValues(nullptr, false);
+    verifyOptionsAtDefaults();
+
     std::cout << "    PASSED" << std::endl;
   }
 
@@ -2361,7 +2502,7 @@ namespace rtx_option_test {
   // Test: Dynamic Min/Max Setting
   // Tests setMinValue and setMaxValue methods
   // ============================================================================
-  
+
   void test_dynamicMinMax() {
     std::cout << "  Running test_dynamicMinMax..." << std::endl;
     
@@ -3045,6 +3186,7 @@ namespace rtx_option_test {
     // Blending tests
     test_floatBlending();
     test_vectorBlending();
+    test_concurrentReadsDuringResolution();
     test_blendThreshold();
     test_blendStrengthRequest();
     test_blendThresholdRequest();
@@ -3058,6 +3200,7 @@ namespace rtx_option_test {
     // Serialization tests
     test_configSerialization();
     test_configFileIO();
+    test_saveKeepsHandAuthoredNoSaveValues();
     test_configParsing();
     test_configScalarToVectorPromotion();
     

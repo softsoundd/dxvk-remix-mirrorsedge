@@ -29,6 +29,14 @@
 
 namespace dxvk {
 
+// The default legacy material is rebuilt after an option it reads changed.
+// as() and the options' change callbacks both run on the CS thread.
+static bool s_defaultLegacyOpaqueMaterialChanged = true;
+
+void LegacyMaterialDefaults::onDefaultChanged(DxvkDevice*) {
+  s_defaultLegacyOpaqueMaterialChanged = true;
+}
+
 XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   // Only fields consumed by determineMaterialData(), mergeLegacyMaterial(), and
   // InstanceManager surface alpha/blend setup. D3DMATERIAL9 constants, color-source
@@ -62,10 +70,11 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
     uint8_t textureAlphaArg2Source;
     uint8_t textureAlphaOperation;
     uint8_t isTextureFactorBlend;
+    uint8_t textureFactorFade;
     uint8_t isVertexColorBakedLighting;
     uint8_t highlightGlowTextureIsSrgb;
     uint8_t highlightGlowTextureChannel;
-    uint8_t padding[5];
+    uint8_t padding[4];
   };
 
   // Streaming-stable image hashes are equal across a texture's streamed mip variants, so the preserve
@@ -124,6 +133,7 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   data.textureAlphaArg2Source = static_cast<uint8_t>(textureAlphaArg2Source);
   data.textureAlphaOperation = static_cast<uint8_t>(textureAlphaOperation);
   data.isTextureFactorBlend = isTextureFactorBlend ? 1u : 0u;
+  data.textureFactorFade = static_cast<uint8_t>(textureFactorFade);
   data.isVertexColorBakedLighting = isVertexColorBakedLighting ? 1u : 0u;
   data.highlightGlowTextureIsSrgb = ue3HighlightGlowTextureIsSrgb ? 1u : 0u;
   data.highlightGlowTextureChannel = ue3HighlightGlowTextureChannel;
@@ -157,6 +167,7 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
       &LegacyMaterialIdentityHashData::textureAlphaArg2Source,
       &LegacyMaterialIdentityHashData::textureAlphaOperation,
       &LegacyMaterialIdentityHashData::isTextureFactorBlend,
+      &LegacyMaterialIdentityHashData::textureFactorFade,
       &LegacyMaterialIdentityHashData::isVertexColorBakedLighting,
       &LegacyMaterialIdentityHashData::highlightGlowTextureIsSrgb,
       &LegacyMaterialIdentityHashData::highlightGlowTextureChannel,
@@ -204,11 +215,16 @@ dxvk::OpaqueMaterialData LegacyMaterialData::createDefault() {
 }
 
 template<> OpaqueMaterialData LegacyMaterialData::as() const {
-  // Legacy materials have parameters that can directly carry over onto the opaque material:
-  // start from the defaults and make dynamic adjustments for the remaining params from this legacy material.
-  OpaqueMaterialData opaqueMat;
+  // Legacy materials have parameters that can directly carry over onto the opaque material.
+  // createDefault() rehashes the material in each of its setters, so it runs only after one of its options changed
+  static OpaqueMaterialData defaultLegacyOpaqueMaterial;
+  if (s_defaultLegacyOpaqueMaterialChanged) {
+    s_defaultLegacyOpaqueMaterialChanged = false;
+    defaultLegacyOpaqueMaterial = createDefault();
+  }
+  // Copy off the defaults, and make dynamic adjustments for the remaining params from this legacy material
+  OpaqueMaterialData opaqueMat(defaultLegacyOpaqueMaterial);
   opaqueMat.batchSet([this](OpaqueMaterialData& mat) {
-    setLegacyMaterialDefaults(mat);
     if (LegacyMaterialDefaults::useAlbedoTextureIfPresent()) {
       mat.setAlbedoOpacityTexture(ue3CompositeAlbedo.isValid() ? ue3CompositeAlbedo : getColorTexture());
     }

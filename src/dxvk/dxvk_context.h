@@ -95,6 +95,17 @@ namespace dxvk {
      */
     Rc<DxvkCommandList> endRecording();
 
+    // NV-DXVK start: Discard a partially recorded command list
+    /**
+     * \brief Discards the active command list
+     *
+     * Drops the active command list and all pending barriers without
+     * submitting them. Use this after an exception interrupts recording,
+     * since pending barriers can reference resources that no longer exist.
+     */
+    void discardRecording();
+    // NV-DXVK end
+
     /**
      * \brief Flushes command buffer
      * 
@@ -759,17 +770,21 @@ namespace dxvk {
      */
     void emitRenderTargetReadbackBarrier();
 
+    // NV-DXVK start: sampler reduction mode support for mip generation
     /**
      * \brief Generates mip maps
-     * 
+     *
      * Uses blitting to generate lower mip levels from
      * the top-most mip level passed to this method.
      * \param [in] imageView The image to generate mips for
      * \param [in] filter The filter to use for generation
+     * \param [in] reductionMode How the filter combines texels, such as max reduction for heightmaps
      */
     void generateMipmaps(
       const Rc<DxvkImageView>&        imageView,
-            VkFilter                  filter);
+            VkFilter                  filter,
+            VkSamplerReductionMode    reductionMode = VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
+    // NV-DXVK end
     
     /**
      * \brief Initializes or invalidates an image

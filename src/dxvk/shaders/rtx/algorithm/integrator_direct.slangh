@@ -37,6 +37,7 @@
 #include "rtx/algorithm/visibility.slangh"
 #include "rtx/algorithm/rtxcr/rtxcr_material.slangh"
 #include "rtx/algorithm/cloud_lighting_helpers.slangh"
+#include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "integrator.slangh"
 
 // From 'Predictable and Targeted Softening of the Shadow Terminator'.
@@ -170,10 +171,17 @@ void evalNEEPrimary(
   const bool needsPomVisibilityInputs = isValidLightSample && pomOpaqueSurfaceEncountered && cb.pomMode != DisplacementMode::Off;
 
   float2 textureCoordinates = float2(0.0f, 0.0f);
+  float4 texcoordBounds = 0..xxxx;
   if (needsPomVisibilityInputs)
   {
     textureCoordinates = SharedTextureCoord[compactedCoordinate];
+    if (cb.enableUvBoundsLooping)
+    {
+      texcoordBounds = SharedTextureCoordBounds[compactedCoordinate];
+    }
   }
+
+  const bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays;
 
   if (isValidLightSample)
   {
@@ -191,7 +199,9 @@ void evalNEEPrimary(
       minimalRayInteraction.coneRadius, viewRay.spreadAngle, 1.0, geometryFlags.isViewModel, false,
       sharedSurfaceIndex, textureCoordinates,
       isThinOpaqueSubsurface,
-      opaqueSurfaceMaterialInteraction.shadingNormal);
+      opaqueSurfaceMaterialInteraction.shadingNormal, true,
+      texcoordBounds,
+      allowThinOpaqueSecondaryRays);
   }
 
   const bool hasNonSssOpaqueHit = visibility.hasOpaqueHit;
@@ -265,10 +275,10 @@ void calculateRussianRouletteOnFirstBounce(
   // paths which contribute little to the final image to be shorter while paths which are more important
   // are allowed to be longer.
 
-  const float continueProbability =
-    clamp(calcBt709Luminance(throughput), 
+  const float continueProbability = calculateBlueNoisePassProbability(
+    clamp(calcBt709Luminance(throughput),
           cb.russianRoulette1stBounceMinContinueProbability,
-          cb.russianRoulette1stBounceMaxContinueProbability);
+          cb.russianRoulette1stBounceMaxContinueProbability));
   const float continueSample = getNextSampleBlueNoise(randomState);
   
   // Note: <= used to ensure path never continues if the probability is 0 (and to avoid NaNs in the
@@ -301,6 +311,7 @@ void sampleIndirectRayForFirstBounce(
   MinimalRayInteraction primaryMinimalRayInteraction, 
   MinimalSurfaceInteraction primaryMinimalSurfaceInteraction,
   PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction,
+  bool disableThinOpaque,
   inout uint mediumMaterialIndex,
   inout bool insideMedium,
   out bool mediumChanged,
@@ -314,6 +325,11 @@ void sampleIndirectRayForFirstBounce(
 {
   // Construct RNG as it is not carried in the path state
   RNG randomState = createRNG(pixelCoordinate, cb.frameIdx, PathState::calculateRNGOffsetOnFirstBounce(kRNGOffsetSampleFirstBounceDirection));
+
+  PolymorphicSurfaceMaterialInteraction indirectSurfaceMaterialInteraction =
+    disableThinOpaque
+      ? polymorphicSurfaceMaterialInteractionWithoutThinOpaque(primaryPolymorphicSurfaceMaterialInteraction)
+      : primaryPolymorphicSurfaceMaterialInteraction;
 
   // Note: Set the perceptual roughness only in the case of a material actually having roughness 
   // (which for now is only opaque, but may change in the future).
@@ -342,18 +358,18 @@ void sampleIndirectRayForFirstBounce(
   // not have this dispatch rays on otherwise invalid direction samples.
   sampledRay = sampleDirection(randomState, insideMedium, throughput,
                                primaryRay, primaryMinimalRayInteraction, primaryMinimalSurfaceInteraction,
-                               primaryPolymorphicSurfaceMaterialInteraction,
+                               indirectSurfaceMaterialInteraction,
                                firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf,
                                true);
 
   // Set the material medium index if a medium was entered or exited
-  mediumChanged = evalMediumChange(oldInsideMedium, insideMedium, primaryPolymorphicSurfaceMaterialInteraction, mediumMaterialIndex);
+  mediumChanged = evalMediumChange(oldInsideMedium, insideMedium, indirectSurfaceMaterialInteraction, mediumMaterialIndex);
   
   // Set the first sampled lobe type
 
   firstSampledLobeIsSpecular = true;
 
-  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(indirectSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
   {
     // Note: Opacity on opaque objects treated as a specular lobe as it should be filtered like a reflection (not blurred).
     firstSampledLobeIsSpecular = firstRayPathSampledLobe != opaqueLobeTypeDiffuseReflection;
@@ -386,11 +402,15 @@ void sampleAndStoreIndirectRayPathSample(
   float firstSampledLobePdf;
   bool firstSampledLobeIsSpecular;
 
+  // SHaRC and NRC primary-query paths share this sample, so it must retain the full training BSDF.
+  bool disableThinOpaque = cb.sssArgs.disableThinOpaqueInSecondaryRays && !cb.enableSharc && !cb.nrcArgs.queryForThinOpaquePrimaryView;
+
   // Sample an indirect ray
   sampleIndirectRayForFirstBounce(pixelCoordinate, primaryRay, integrationSurfacePdf,
                                   primaryMinimalRayInteraction, 
                                   primarySurfaceInteraction,
                                   primaryPolymorphicSurfaceMaterialInteraction,
+                                  disableThinOpaque,
                                   mediumMaterialIndex, insideMedium, 
                                   mediumChanged, sampledRay, throughput, perceptualRoughness, 
                                   firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular);
@@ -550,6 +570,27 @@ void integrateDirectPath(
     if (cb.rtxdiIlluminanceAllocated)
     {
       PrimaryRtxdiIlluminance[pixelCoordinate] = illuminance;
+    }
+
+    if (cb.sparseRenderingArgs.shadowEdgeUsesReflectedLight)
+    {
+      // Multiplying by the PDF removes the integration surface selection's 1/pdf, so this matches the post-RR luminance that the shadow edge visibility compares it with.
+      const vec3 reflectedRadiance = (diffuseLobeRadiance + specularLobeRadiance) * integrationSurfacePdf;
+      float reflectedLuminance = calcBt709Luminance(reflectedRadiance);
+
+      // The shadow edge visibility compares this with the post-RR luminance, which a PSR path's attenuation dims.
+      // That luminance has the layers in front of the primary hit divided out, so only the rest of the attenuation applies here.
+      if (geometryFlags.performedAnyPSR())
+      {
+        const vec3 attenuation = unpackAttenuation(PrimaryAttenuation[compactedCoordinate]);
+        reflectedLuminance = calcBt709Luminance(reflectedRadiance * attenuation);
+        if (cb.sparseRenderingArgs.importanceArgs.useNoiselessShare)
+        {
+          reflectedLuminance /= max(SparseLayerTransmittance[pixelCoordinate], kMinLayerTransmittance);
+        }
+      }
+
+      SparseDirectReflectedLuminance[pixelCoordinate] = reflectedLuminance;
     }
   }
   else

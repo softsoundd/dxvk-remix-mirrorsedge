@@ -169,15 +169,16 @@ static const float kReflectionHistoryBlend = 0.1f;
 // take opposite corners.
 static const uint kQuarterRateOrder[4] = { 0u, 3u, 1u, 2u };
 
-// Where the cloud at distanceKm along a pixel's unjittered ray was a frame ago, in world units: the clouds move
-// by the wind, and their detail drifts on it by the convective rise and, growing with height, the shear.
-vec3 cloudPreviousWorldPosition(vec3 pixelDirectionWorld, float distanceKm, CloudArgs cloud, AtmosphereArgs atmosphere) {
+// Where the cloud at distanceKm along a pixel's unjittered ray was a frame ago, in world units relative to the camera
+// (translated world space): the clouds move by the wind, and their detail drifts on it by the convective rise and,
+// growing with height, the shear.
+vec3 cloudPreviousTranslatedPosition(vec3 pixelDirectionWorld, float distanceKm, CloudArgs cloud, AtmosphereArgs atmosphere) {
   const bool isZUp = atmosphere.isZUp != 0;
   const float heightFraction = cloudHeightFraction(
     cloudRayAltitudeKm(normalize(cloudWorldToYUp(pixelDirectionWorld, isZUp)), distanceKm, cloud, atmosphere.planetRadius), cloud);
   const vec3 stepYUp = vec3(cloud.windStepKm.x, cloud.riseStepKm, cloud.windStepKm.y)
     + vec3(cloud.windDirection.x, 0.0f, cloud.windDirection.y) * (cloud.shearStepKm * heightFraction);
-  return cameraGetWorldPosition(cb.camera) + (pixelDirectionWorld * distanceKm - cloudWorldToYUp(stepYUp, isZUp)) * cloud.worldUnitsPerKm;
+  return (pixelDirectionWorld * distanceKm - cloudWorldToYUp(stepYUp, isZUp)) * cloud.worldUnitsPerKm;
 }
 
 void writeDebugView(
@@ -274,7 +275,7 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   const float linearViewZ = PrimaryLinearViewZ[pixel];
   const bool performedPsr = geometryFlags.performedAnyPSR() && !geometryFlags.secondarySurfaceMask;
   const bool primaryMiss = linearViewZ == cb.primaryDirectMissLinearViewZ && !geometryFlags.performedAnyPSR();
-  const bool perPixelPsr = (cloud.flags & CLOUD_FLAG_PSR_REFLECTIONS) != 0 && !cb.domeLightArgs.active;
+  const bool perPixelPsr = (cloud.flags & CLOUD_FLAG_PSR_REFLECTIONS) != 0;
   const bool transmittedSky = perPixelPsr && geometryFlags.performPSTR && linearViewZ == cb.primaryDirectMissLinearViewZ;
   const float kmPerWorldUnit = 1.0f / max(cloud.worldUnitsPerKm, 1e-6f);
   uvec2 psrCoordinate;
@@ -363,8 +364,8 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   if (rests) {
     // The history is reprojected at the marching neighbours' cloud depth.
     const float reprojectionKm = min(neighbourhoodDepthKm, sceneDistanceKm);
-    const vec3 worldPosition = cloudPreviousWorldPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
-    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraWorldPosToPrevNDC(cb.camera, worldPosition));
+    const vec3 previousPosition = cloudPreviousTranslatedPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
+    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, previousPosition, vec3(0.0f)));
     float footprint = 0.0f;
     float historyAge = 0.0f;
     const vec4 history = sampleHistory(CloudLayerHistory, true, previousUv, footprint, historyAge);
@@ -386,8 +387,8 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   if (!rests && historyEnabled && reachedClouds) {
     // The pixel's centre, without this frame's jitter, at the cloud's depth, back where the cloud was a frame ago.
     const float reprojectionKm = min(result.meanDepthKm > 0.0f ? result.meanDepthKm : kReprojectionFallbackKm, sceneDistanceKm);
-    const vec3 worldPosition = cloudPreviousWorldPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
-    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraWorldPosToPrevNDC(cb.camera, worldPosition));
+    const vec3 previousPosition = cloudPreviousTranslatedPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
+    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, previousPosition, vec3(0.0f)));
     float footprint = 0.0f;
     float historyAge = 0.0f;
     const vec4 history = sampleHistory(CloudLayerHistory, true, previousUv, footprint, historyAge);
@@ -452,8 +453,8 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   // its history is where that ray's direction looked a frame ago, as for the open sky.
   vec4 filteredReflection = reflection;
   if (reflectsSky && (cloud.flags & CLOUD_FLAG_HISTORY_VALID) != 0) {
-    const vec3 virtualPosition = cameraGetWorldPosition(cb.camera) + pixelDirection * (reflectionDepthKm * cloud.worldUnitsPerKm);
-    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraWorldPosToPrevNDC(cb.camera, virtualPosition));
+    const vec3 virtualPosition = pixelDirection * (reflectionDepthKm * cloud.worldUnitsPerKm);
+    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, virtualPosition, vec3(0.0f)));
     float footprint = 0.0f;
     float unusedAge = 0.0f;
     const vec4 history = sampleHistory(CloudReflectionHistory, false, previousUv, footprint, unusedAge);
@@ -477,8 +478,8 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   // cloud each sample met, which a thin edge's own sample often misses; faded in over the first tenth of cover.
   const float motionWeight = smoothstep(0.0f, 0.1f, 1.0f - saturate(filtered.a));
   if ((primaryMiss || transmittedSky) && motionWeight > 0.0f) {
-    const vec3 previousPosition = cloudPreviousWorldPosition(pixelDirection, neighbourhoodDepthKm, cloud, atmosphere);
-    const vec2 previousNdc = cameraWorldPosToPrevNDC(cb.camera, previousPosition);
+    const vec3 previousPosition = cloudPreviousTranslatedPosition(pixelDirection, neighbourhoodDepthKm, cloud, atmosphere);
+    const vec2 previousNdc = cameraTranslatedWorldPosToPrevNDC(cb.camera, previousPosition, vec3(0.0f));
     const vec2 cloudMotion = cameraCalcMotionVectorPixel(cb.camera, cameraPixelCoordinateToNDC(cb.camera, ivec2(pixel)), previousNdc);
     PrimaryScreenSpaceMotionVector[pixel] = lerp(PrimaryScreenSpaceMotionVector[pixel], cloudMotion, motionWeight);
     PrimaryScreenSpaceMotionVectorDLSSRR[pixel] = lerp(PrimaryScreenSpaceMotionVectorDLSSRR[pixel], cloudMotion, motionWeight);

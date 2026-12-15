@@ -65,6 +65,10 @@ template<>
 static void populateVal(remixapi_LightHandle& val) {
   populateVal((uint32_t&)(uintptr_t&)val);
 }
+template<>
+static void populateVal(remixapi_TextureHandle& val) {
+  populateVal((uint32_t&)(uintptr_t&)val);
+}
 
 template <typename... Types>
 static void populateVals(Types&... args) {
@@ -450,6 +454,8 @@ void MeshInfo::init() {
     }
     surface.material = nullptr;
     populateVal((uint32_t&)(uintptr_t&)surface.material);
+    populateVal(surface.flags);
+    populateVal(surface.reserved);
   }
   surfaces_values = pSurfaces;
 }
@@ -498,6 +504,8 @@ bool MeshInfo::compare(const RemixApiT& me, const RemixApiT& other) const {
       PTR_COMPARE(meSkinning, otherSkinning, blendIndices_values, numBlendWeights * sizeof(uint32_t));
     }
     SIMPLE_COMPARE(meSurface, otherSurface, material);
+    SIMPLE_COMPARE(meSurface, otherSurface, flags);
+    SIMPLE_COMPARE(meSurface, otherSurface, reserved);
   }
   return true;
 }
@@ -567,6 +575,20 @@ void InstanceInfoParticleScreenSize::init() {
 }
 bool InstanceInfoParticleScreenSize::compare(const RemixApiT& me, const RemixApiT& other) const {
   return compareVals(me, other, sType, minScreenSize, maxScreenSize, screenSizeCoverage);
+}
+
+using InstanceInfoParticleSpawnMask = Expected<remixapi_InstanceInfoParticleSpawnMaskEXT>;
+static_assert(remixapi::util::ToRemixApiStructEnum<remixapi_InstanceInfoParticleSpawnMaskEXT> ==
+              REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_MASK_EXT);
+void InstanceInfoParticleSpawnMask::init() {
+  sType = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_PARTICLE_SPAWN_MASK_EXT;
+  pNext = nullptr;
+  maskSource = REMIXAPI_PARTICLE_SPAWN_MASK_SOURCE_OFF;
+  maskResponse = REMIXAPI_PARTICLE_SPAWN_MASK_RESPONSE_GRAYSCALE;
+  maskThreshold = 0.5f;
+}
+bool InstanceInfoParticleSpawnMask::compare(const RemixApiT& me, const RemixApiT& other) const {
+  return compareVals(me, other, sType, maskSource, maskResponse, maskThreshold);
 }
 
 #define InstanceInfoBlendVars alphaTestEnabled, \
@@ -755,7 +777,9 @@ bool LightInfoDistant::compare(const RemixApiT& me, const RemixApiT& other) cons
 
 
 #define LightInfoDomeVars transform, \
-                          colorTexture
+                          colorTexture, \
+                          opacity, \
+                          blendType
 using LightInfoDome = Expected<remixapi_LightInfoDomeEXT>;
 void LightInfoDome::init() {
   sType = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT;
@@ -941,6 +965,27 @@ InstanceInfoParticleScreenSize instParticleScreenSizeFixed = [] {
   value.minScreenSize = 0.9f;
   value.maxScreenSize = 0.9f;
   value.screenSizeCoverage = 0.5f;
+  return value;
+}();
+InstanceInfoParticleSpawnMask instParticleMask;
+InstanceInfoParticleSpawnMask instParticleMaskAlpha = [] {
+  InstanceInfoParticleSpawnMask value;
+  value.maskSource = REMIXAPI_PARTICLE_SPAWN_MASK_SOURCE_ALPHA;
+  value.maskThreshold = 0.f;
+  return value;
+}();
+InstanceInfoParticleSpawnMask instParticleMaskLuminance = [] {
+  InstanceInfoParticleSpawnMask value;
+  value.maskSource = REMIXAPI_PARTICLE_SPAWN_MASK_SOURCE_LUMINANCE;
+  value.maskResponse = REMIXAPI_PARTICLE_SPAWN_MASK_RESPONSE_CUTOUT;
+  value.maskThreshold = 1.f;
+  return value;
+}();
+InstanceInfoParticleSpawnMask instParticleMaskCombined = [] {
+  InstanceInfoParticleSpawnMask value;
+  value.maskSource = REMIXAPI_PARTICLE_SPAWN_MASK_SOURCE_ALPHA_TIMES_LUMINANCE;
+  value.maskResponse = REMIXAPI_PARTICLE_SPAWN_MASK_RESPONSE_CUTOUT;
+  value.maskThreshold = 0.375f;
   return value;
 }();
 

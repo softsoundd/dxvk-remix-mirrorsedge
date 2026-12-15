@@ -37,6 +37,7 @@
 #include "../util/util_hashtable.h"
 
 #include "rtx_globals.h"
+#include "rtx_gpu_resident_scene.h"
 #include "rtx_retained_buffer_table.h"
 #include "rtx_types.h"
 #include "rtx_common_object.h"
@@ -54,6 +55,7 @@
 #include "rtx_mod_manager.h"
 #include "graph/rtx_graph_manager.h"
 #include "rtx_particle_system.h"
+#include "rtx_visible_set_exporter.h"
 #include <d3d9types.h>
 
 namespace dxvk 
@@ -65,6 +67,7 @@ struct AssetReplacer;
 class OpacityMicromapManager;
 class TerrainBaker;
 class Ue3CompositeBaker;
+class RtxSkyCompositor;
 
 // The resource cache can be *searched* by other users
 class ResourceCache {
@@ -126,6 +129,21 @@ struct ExternalDrawState {
 // BLAS entries in raytracing terminology.
 class SceneManager : public CommonDeviceObject, public ResourceCache {
 public:
+  RTX_OPTION("rtx", bool, gpuResidentScene, false,
+             "Experimental. Keeps Remix API materials, meshes and instances resident on the GPU and uploads only what changed each frame.\n"
+             "D3D9 geometry is not ray traced while it is enabled, so it is meant for applications that render only through the Remix API.\n"
+             "Requires an application restart to change. See documentation/GpuResidentScene.md.");
+  RTX_OPTION_ARGS("rtx", uint32_t, gpuResidentSceneMaxSurfaceCount, 65535,
+                  "Number of instance surface slots that the GPU-resident scene allocates up front. Each instance takes one slot for every surface of its mesh.\n"
+                  "Each slot takes roughly 460 bytes of GPU memory and about twice that in system memory, whether it is used or not.\n"
+                  "Requires an application restart to change. See documentation/GpuResidentScene.md.",
+                  args.minValue = 1, args.maxValue = 2097151);
+  RTX_OPTION_ARGS("rtx", uint32_t, gpuResidentSceneMaxMaterialCount, 65535,
+                  "Number of material slots that the GPU-resident scene allocates up front.\n"
+                  "Each slot takes 128 bytes of GPU memory and more than that in system memory, whether it is used or not.\n"
+                  "Requires an application restart to change. See documentation/GpuResidentScene.md.",
+                  args.minValue = 1, args.maxValue = 2097151);
+
   SceneManager(SceneManager const&) = delete;
   SceneManager& operator=(SceneManager const&) = delete;
 
@@ -136,6 +154,16 @@ public:
   void logStatistics();
 
   void onDestroy();
+
+  // Returns nullptr unless rtx.gpuResidentScene was enabled when the scene manager was created.
+  GpuResidentScene* tryGpuResidentScene() { return m_gpuResidentScene.get(); }
+
+  // Remix API geometry and materials of the GPU-resident scene live outside the per-frame caches.
+  bool prepareRemixApiGeometry(DxvkContext* ctx, RasterGeometry&& input, RaytraceGeometry& output);
+  void releaseRemixApiGeometry(RaytraceGeometry& geometry);
+  RtSurfaceMaterial createRemixApiSurfaceMaterial(const MaterialData& material,
+                                                  uint32_t subsurfaceMaterialIndex,
+                                                  std::optional<RtSubsurfaceMaterial>& subsurfaceMaterial);
 
   void submitDrawState(Rc<DxvkContext> ctx, const DrawCallState& input, const MaterialData* overrideMaterialData);
   void submitExternalDraw(const Rc<DxvkContext>& ctx, std::unique_ptr<ExternalDrawState> state);
@@ -156,15 +184,18 @@ public:
 
   RtxGlobals& getGlobals() { return m_globals; }
 
-  Rc<DxvkBuffer> getSurfaceMaterialBuffer() { return m_surfaceMaterialBuffer; }
-  Rc<DxvkBuffer> getSurfaceMaterialExtensionBuffer() { return m_surfaceMaterialExtensionBuffer; }
-  Rc<DxvkBuffer> getVolumeMaterialBuffer() { return m_volumeMaterialBuffer; }
-  Rc<DxvkBuffer> getSurfaceBuffer() const { return m_accelManager.getSurfaceBuffer(); }
-  Rc<DxvkBuffer> getSurfaceMappingBuffer() const { return m_accelManager.getSurfaceMappingBuffer(); }
-  Rc<DxvkBuffer> getCurrentFramePrimitiveIDPrefixSumBuffer() const { return m_accelManager.getCurrentFramePrimitiveIDPrefixSumBuffer(); }
-  Rc<DxvkBuffer> getLastFramePrimitiveIDPrefixSumBuffer() const { return m_accelManager.getLastFramePrimitiveIDPrefixSumBuffer(); }
-  Rc<DxvkBuffer> getBillboardsBuffer() const { return m_accelManager.getBillboardsBuffer(); }
-  bool isPreviousFrameSceneAvailable() const { return m_previousFrameSceneAvailable && getSurfaceMappingBuffer().ptr() != nullptr; }
+  Rc<DxvkBuffer> getSurfaceMaterialBuffer() const;
+  Rc<DxvkBuffer> getSurfaceMaterialExtensionBuffer() const;
+  Rc<DxvkBuffer> getVolumeMaterialBuffer() const;
+  Rc<DxvkBuffer> getSurfaceBuffer() const;
+  Rc<DxvkBuffer> getSurfaceMappingBuffer() const;
+  Rc<DxvkBuffer> getEyeDataBuffer() const;
+  Rc<DxvkBuffer> getCurrentFramePrimitiveIDPrefixSumBuffer() const;
+  Rc<DxvkBuffer> getLastFramePrimitiveIDPrefixSumBuffer() const;
+  Rc<DxvkBuffer> getBillboardsBuffer() const;
+  uint32_t getSurfaceCount() const;
+  bool hasRenderableScene() const;
+  bool isPreviousFrameSceneAvailable() const;
 
   const std::vector<Rc<DxvkSampler>>& getSamplerTable() const { return m_samplerCache.getObjectTable(); }
   const std::vector<RaytraceBuffer>& getBufferTable() const { return m_bufferCache.getObjectTable(); }
@@ -189,6 +220,7 @@ public:
   std::unique_ptr<AssetReplacer>& getAssetReplacer() { return m_pReplacer; }
   TerrainBaker& getTerrainBaker() { return *m_terrainBaker.get(); }
   Ue3CompositeBaker& getUe3CompositeBaker() { return *m_ue3CompositeBaker.get(); }
+  RtxSkyCompositor& getSkyCompositor() { return *m_skyCompositor; }
 
   // Scene utility functions
   static Vector3 getSceneUp();
@@ -211,23 +243,33 @@ public:
   FogState& getFogState() { return m_fog; }
   const fast_unordered_cache<FogState>& getFogStates() const { return m_fogStates; }
 
-  uint32_t getStartInMediumMaterialIndex() { return m_startInMediumMaterialIndex; }
+  uint32_t getStartInMediumMaterialIndex() const;
   // Returns the index into the surface materials of the water that sludge opens into, see RtxWaterSim::Sludge.
   // Returns SURFACE_INDEX_INVALID while sludge is off.
   uint32_t getSludgeWaterMaterialIndex() const { return m_sludgeWaterMaterialIndex; }
   
-  uint32_t getActivePOMCount() {return m_activePOMCount;}
+  uint32_t getActivePOMCount() const;
 
   float getTotalMipBias();
   float getCalculatedUpscalingMipBias();
 
   // ISceneManager but not really
   void clear(Rc<DxvkContext> ctx, bool needWfi);
+  // Requests a clear from an option callback.
+  // The ending frame is not submitted yet and still uses the scene, so the clear has to flush it first.
+  void requestClear();
+  // Clears the scene after flushing the context and waiting for the GPU, if a clear was requested.
+  // The context may be null only before anything has been rendered, and then the clear does not wait.
+  void clearIfRequested(const Rc<DxvkContext>& ctx);
+  // Unbinds the resources released by a clear() that had no context, such as the one during initialization.
+  void releaseClearedBindings(DxvkContext& ctx) { m_accelManager.releaseClearedBindings(ctx); }
   // Clears only the ReplacementInstances whose buckets changed; unchanged RIs keep their
   // RtInstances, RtLights and graphs. Every consumer owns what it points at, so nothing
   // global needs clearing.
   void invalidateChangedReplacements(const AssetChanges& changes);
-  void garbageCollection();
+  void garbageCollection(const Rc<DxvkContext>& ctx);
+  // Creates the GPU-resident scene's dirty materials, which must happen before the frame's texture upload.
+  void prepareSceneResources();
   void prepareSceneData(Rc<RtxContext> ctx, class DxvkBarrierSet& execBarriers);
 
   void onFrameEnd(Rc<DxvkContext> ctx, bool raytracedThisFrame);
@@ -241,7 +283,7 @@ public:
   void trackTexture(const TextureRef& inputTexture,
                     uint32_t& textureIndex,
                     bool hasTexcoords,
-                    bool async = true,
+                    bool withFeedback = true,
                     uint16_t* inout_samplerFeedbackStamp = nullptr);
   [[nodiscard]] SamplerIndex trackSampler(Rc<DxvkSampler> sampler);
 
@@ -277,8 +319,8 @@ public:
   void requestVramCompaction();
   void manageTextureVram();
 
-  bool isThinOpaqueMaterialExist() const { return m_thinOpaqueCount > 0; }
-  bool isSssMaterialExist() const { return m_sssCount > 0; }
+  bool isThinOpaqueMaterialExist() const;
+  bool isSssMaterialExist() const;
 
   bool isAntiCullingSupported() const { return m_isAntiCullingSupported; }
 
@@ -302,9 +344,17 @@ private:
                                    RtInstance* existingInstance = nullptr,
                                    const RtxParticleSystemDesc* pParticleSystemDesc = nullptr);
 
-  const RtSurfaceMaterial& createSurfaceMaterial(const MaterialData& renderMaterialData,
-                                                 const DrawCallState& drawCallState,
-                                                 uint32_t* out_indexInCache = nullptr);
+  // With cacheResult false, the material bypasses the per-frame surface material cache.
+  // A non-null pOutSubsurfaceMaterial receives the subsurface material instead of the extension cache,
+  // and the returned material refers to it through subsurfaceMaterialIndexOverride.
+  // With hasTexcoordsOverride, textures are tracked even when the draw call has no texture coordinates.
+  RtSurfaceMaterial createSurfaceMaterial(const MaterialData& renderMaterialData,
+                                          const DrawCallState& drawCallState,
+                                          uint32_t* out_indexInCache = nullptr,
+                                          bool cacheResult = true,
+                                          bool hasTexcoordsOverride = false,
+                                          uint32_t subsurfaceMaterialIndexOverride = SURFACE_INDEX_INVALID,
+                                          std::optional<RtSubsurfaceMaterial>* pOutSubsurfaceMaterial = nullptr);
 
   // Retain / release all resources associated with the surface material at the given cache index:
   // texture ref counts (via RtxTextureManager) and scene-wide feature counts (POM, SSS, thin-opaque).
@@ -316,9 +366,11 @@ private:
                                                                 uint32_t samplerIndex,
                                                                 bool hasTexcoords);
   // Builds an opaque surface's flow layer, the one its Toolkit material authors or else the game's.
+  // Its textures share the material's samplerFeedbackStamp, as the material's other textures do.
   std::optional<RtFlowLayerMaterial> createFlowLayerMaterial(const MaterialData& renderMaterialData,
                                                              const DrawCallState& drawCallState,
-                                                             bool hasTexcoords);
+                                                             bool hasTexcoords,
+                                                             uint16_t& samplerFeedbackStamp);
   Rc<DxvkSampler> getOrCreateExternalSampler();
 
   // Acquire/update stable buffer-cache slots for all geometry buffers in geo.
@@ -357,6 +409,16 @@ private:
   static std::optional<DrawCallState> buildReplacementMeshDrawCallState(
       const DrawCallState& input,
       const AssetReplacement& replacement);
+
+  // A drawn replacement registers its host VB and a BLAS build/refit acquires the VRAM copy of it.
+  // Cached draw state keeps the host geometry, so AssetReplacements::garbageCollect() can demote the replacement.
+  void registerReplacement(const DrawCallState& state, const std::shared_ptr<MeshReplacement>& replacement);
+  // Returns the geometry with its vertex attributes in device local memory.
+  // Returns nullptr when the draw is not a registered replacement or its promotion fails.
+  std::shared_ptr<const RasterGeometry> promoteReplacement(const Rc<DxvkContext>& ctx, const DrawCallState& state);
+  // Keyed by the replacement's geometry, which the replacement draw call state points at.
+  // Cleared at the end of every frame.
+  std::unordered_map<const RasterGeometry*, std::shared_ptr<MeshReplacement>> m_geo2replacement;
 
   // Minimal per-frame work for the preserve path (unchanged / anti-culled draws).
   // When pInput is set (preserve replacement draw path), also runs the ray-portal refresh
@@ -419,9 +481,14 @@ private:
 
   CameraManager m_cameraManager;
 
+  VisibleSetExporter m_visibleSetExporter;
+
   std::unique_ptr<AssetReplacer> m_pReplacer;
 
   std::unique_ptr<TerrainBaker> m_terrainBaker;
+  std::unique_ptr<RtxSkyCompositor> m_skyCompositor;
+
+  std::unique_ptr<GpuResidentScene> m_gpuResidentScene;
 
   std::unique_ptr<Ue3CompositeBaker> m_ue3CompositeBaker;
 
@@ -485,6 +552,7 @@ private:
 
   std::atomic_bool m_forceFreeTextureMemory = false;
   std::atomic_bool m_forceFreeUnusedDxvkAllocatorChunks = false;
+  std::atomic_bool m_clearRequested = false;
 
   uint32_t m_thinOpaqueCount = 0;
   uint32_t m_sssCount = 0;
@@ -505,6 +573,16 @@ private:
   // rtx.trackHashUsageOnlyWhenNeeded
   mutable std::atomic<bool> m_hashUsageConsumerSeen { false };
   uint32_t m_framesSinceHashUsageConsumer = 0;
+
+  // D3D9 lights converted this frame, keyed by a hash of the light
+  struct ConvertedD3DLight {
+    std::optional<RtLight> rtLight; // empty if the light could not be converted
+    std::shared_ptr<const ReplacementBucket> pReplacements;
+    // Per replacement: the merged and transformed light, empty if not a light
+    std::vector<std::optional<RtLight>> replacementLights;
+    AxisAlignedBoundingBox replacementBoundingBox;
+  };
+  fast_unordered_cache<ConvertedD3DLight> m_convertedD3DLights;
 
   DrawCallTracker m_drawCallTracker;
 

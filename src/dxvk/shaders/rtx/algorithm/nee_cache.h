@@ -212,7 +212,10 @@ struct NEECandidate
 
   bool isValid()
   {
-    return m_data.y != 0xffffffff;
+    // setSurfaceID truncates NEE_CACHE_INVALID_ID to the 24-bit surface field.
+    return m_data.y != 0xffffffff &&
+      getSurfaceID() != (NEE_CACHE_INVALID_ID & 0xffffff) &&
+      getPrimitiveID() != NEE_CACHE_INVALID_ID;
   }
 
   [mutating] void setInvalid()
@@ -552,7 +555,7 @@ struct NEECell
 
     // Conditionally use uniform sampling to ensure unbiasedness
     float uniformProbability = totalWeight > 0.0 ? cb.neeCacheArgs.uniformSamplingProbability : 1.0;
-    if (uniformRandomNumber.x <= uniformProbability)
+    if (uniformRandomNumber.x < uniformProbability)
     {
       lightIdx = uniformLightIdx;
       chosenWeight = uniformWeight;
@@ -679,7 +682,7 @@ struct NEECell
       candidate = getCandidate(i);
       pdf = candidate.getSampleProbability();
       cdf += pdf;
-      if (sampleThreshold <= cdf)
+      if (sampleThreshold < cdf)
       {
         return candidate;
       }

@@ -96,21 +96,13 @@ struct NeeCacheArgs {
   uint enableSpatialReuse;
 };
 
-struct DomeLightArgs {
-  mat4 worldToLightTransform;
-
-  vec3 radiance;
-  uint active;
-
-  uint3 pad0;
-  uint textureIndex;
-};
-
 struct SssArgs {
   uint enableThinOpaque;
+  uint disableThinOpaqueInSecondaryRays;
   uint enableDiffusionProfile;
   float diffusionProfileScale;
   u16vec2 diffusionProfileDebuggingPixel;
+  uvec3 padding;
 };
 
 // Linear transforms only: positions are relative to the transported eye origin.
@@ -130,6 +122,10 @@ struct EyeArgs {
   float irisDepthScale;
   float limbalRingScale;
   float roughness;
+
+  float baseReflectivity;
+  uint  enableMotionVectors;
+  uint2 pad0;
 
   // One real viewmodel space and the single supported virtual portal space.
   EyeCorrectionArgs corrections[2];
@@ -179,7 +175,6 @@ struct RaytraceArgs {
 
   TerrainArgs terrainArgs;
   NeeCacheArgs neeCacheArgs;
-  DomeLightArgs domeLightArgs;
   NrcArgs nrcArgs;
   SharcArgs sharcArgs;
   SssArgs sssArgs;
@@ -309,6 +304,7 @@ struct RaytraceArgs {
   uint enablePlayerModelPrimaryShadows;
   uint enablePreviousTLAS;
   uint useIntersectionBillboardsOnPrimaryRays;
+  uint enableUvBoundsLooping;
 
   uint enableRtxdi;
   uint enableRtxdiPermutationSampling;
@@ -416,8 +412,14 @@ struct RaytraceArgs {
   u16vec2 gpuPrintThreadIndex;
   uint gpuPrintElementIndex;
   uint enableObjectPicking;
+  // True only while the PrimaryFirstHitSurfaceIndex image exists, which is for a visible-set request's frame.
+  uint enableFirstHitSurfaceIndex;
   uint rawAovMask;
   uint enableCoverageAov;
+  // True only while the frame generation motion vector and depth images exist this frame.
+  uint enableDlfgMotionOutput;
+  // Keeps the first hit in those images at PSR pixels, see rtx.dlfg.useFirstHitMotionAndDepth.
+  uint enableDlfgFirstHitMotion;
 
   DisplacementMode pomMode;
   uint pomEnableDirectLighting;
@@ -467,6 +469,16 @@ struct RaytraceArgs {
   uint writePrimaryVirtualMotionVector;
 
   uint enableRtxdiBestLightJitter;
+
+  // rtx.alphaBlendDissolvePattern, rtx.alphaBlendDissolvePatternNoiseScale and rtx.alphaBlendDissolvePatternSpatialScale, the
+  // latter per world unit.
+  AlphaBlendDissolvePattern alphaBlendDissolvePattern;
+  float alphaBlendDissolvePatternNoiseScale;
+  float alphaBlendDissolvePatternSpatialScale;
+
+  // Mean linear scale of the view-model correction applied this frame (1 without view models), for distances
+  // authored at the original size, such as subsurface radii.
+  float viewModelDistanceScale;
 
   // Candidate limits of the unordered (particle/decal) resolve loops for primary and secondary rays.
   uint unorderedResolveMaxPrimaryCandidates;

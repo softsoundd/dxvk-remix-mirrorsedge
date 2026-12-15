@@ -293,7 +293,7 @@ bool startPath(uint2 pixel, CloudArgs cloud, AtmosphereArgs atmosphere, inout Re
   const float linearViewZ = PrimaryLinearViewZ[pixel];
   const bool performedPsr = geometryFlags.performedAnyPSR() && !geometryFlags.secondarySurfaceMask;
   const bool primaryMiss = linearViewZ == cb.primaryDirectMissLinearViewZ && !geometryFlags.performedAnyPSR();
-  const bool transmittedSky = (cloud.flags & CLOUD_FLAG_PSR_REFLECTIONS) != 0 && !cb.domeLightArgs.active
+  const bool transmittedSky = (cloud.flags & CLOUD_FLAG_PSR_REFLECTIONS) != 0
     && geometryFlags.performPSTR && linearViewZ == cb.primaryDirectMissLinearViewZ;
   const float kmPerWorldUnit = 1.0f / max(cloud.worldUnitsPerKm, 1e-6f);
   float sceneDistanceKm = 1e9f;

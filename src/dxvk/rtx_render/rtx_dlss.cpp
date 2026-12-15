@@ -162,10 +162,19 @@ namespace dxvk {
     if (!m_dlssContext) {
       m_dlssContext = m_device->getCommon()->metaNGXContext().createDLSSContext();
     }
-    const auto optimalSettings = m_dlssContext->queryOptimalSettings(displaySize, perfQuality);
 
-    mInputSize[0] = outRenderSize[0] = optimalSettings.optimalRenderSize[0];
-    mInputSize[1] = outRenderSize[1] = optimalSettings.optimalRenderSize[1];
+    NGXDLSSContext::OptimalSettings optimalSettings;
+    if (m_dlssContext && m_dlssContext->queryOptimalSettings(displaySize, perfQuality, optimalSettings)) {
+      mInputSize[0] = optimalSettings.optimalRenderSize[0];
+      mInputSize[1] = optimalSettings.optimalRenderSize[1];
+    } else {
+      // The display size is always a valid DLSS input size.
+      mInputSize[0] = displaySize[0];
+      mInputSize[1] = displaySize[1];
+    }
+
+    outRenderSize[0] = mInputSize[0];
+    outRenderSize[1] = mInputSize[1];
 
     mDLSSOutputSize[0] = displaySize[0];
     mDLSSOutputSize[1] = displaySize[1];
@@ -186,6 +195,28 @@ namespace dxvk {
   void DxvkDLSS::getOutputSize(uint32_t& width, uint32_t& height) const {
     width = mDLSSOutputSize[0];
     height = mDLSSOutputSize[1];
+  }
+
+  void DxvkDLSS::handleFeatureFailure(const char* pFeatureName) const {
+    // Ultra Performance needs the least memory, so it is tried before giving up on the upscaler.
+    std::string action;
+
+    if (mActualProfile != DLSSProfile::UltraPerf) {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in ", dlssProfileToString(mActualProfile), " mode. Retrying in Ultra Performance mode."));
+      RtxOptions::qualityDLSS.setDeferred(DLSSProfile::UltraPerf);
+      action = str::format("Remix lowered the DLSS mode from ", dlssProfileToString(mActualProfile), " to Ultra Performance.");
+    } else {
+      Logger::err(str::format("[RTX] ", pFeatureName, " failed in Ultra Performance mode. Switching to TAA-U."));
+      RtxOptions::upscalerType.setDeferred(UpscalerType::TAAU);
+      action = "Remix switched the upscaler to TAA-U.";
+    }
+
+    showNGXFeatureFailure(m_device, str::format(pFeatureName, " failed to start"), action);
+  }
+
+  void DxvkDLSS::writeFallbackOutput(Rc<RtxContext>& ctx, const Resources::RaytracingOutput& rtOutput) {
+    RtxContext::blitImageHelper(ctx.ptr(), rtOutput.m_compositeOutput.image(Resources::AccessType::Read),
+      rtOutput.m_finalOutput.resource(Resources::AccessType::Write).image, VK_FILTER_LINEAR);
   }
 
   bool DxvkDLSS::useDlssAutoExposure() const {
@@ -223,6 +254,12 @@ namespace dxvk {
     {
       // Hack to bypass ownership check for aliased resources
       rtOutput.m_rayReconstructionHitDistance.view(Resources::AccessType::Write);
+    }
+
+    if (!m_dlssContext) {
+      handleFeatureFailure("DLSS");
+      writeFallbackOutput(ctx, rtOutput);
+      return;
     }
 
     {
@@ -308,7 +345,9 @@ namespace dxvk {
       settings.motionVectorScale[0] = motionVectorScale[0];
       settings.motionVectorScale[1] = motionVectorScale[1];
 
-      m_dlssContext->evaluateDLSS(ctx, buffers, settings);
+      if (!m_dlssContext->evaluateDLSS(ctx, buffers, settings)) {
+        handleFeatureFailure("DLSS");
+      }
 
       for (auto output : pOutputs) {
         barriers.accessImage(
@@ -340,6 +379,11 @@ namespace dxvk {
     if (!m_dlssContext) {
       m_dlssContext = m_device->getCommon()->metaNGXContext().createDLSSContext();
     }
+
+    if (!m_dlssContext) {
+      return;
+    }
+
     m_dlssContext->releaseNGXFeature();
 
     // Note: Use "actual profile" here not the set profile as this value should have any auto profiles resolved to an actual DLSS profile which is
@@ -361,6 +405,9 @@ namespace dxvk {
       break;
     }
 
-    m_dlssContext->initialize(renderContext, mInputSize, mDLSSOutputSize, mIsHDR, mInverseDepth, mAutoExposure, false, dlssPreset, perfQuality);
+    // A context without a feature would leave the output unwritten, so it is dropped and dispatch() falls back.
+    if (!m_dlssContext->initialize(renderContext, mInputSize, mDLSSOutputSize, mIsHDR, mInverseDepth, mAutoExposure, false, dlssPreset, perfQuality)) {
+      m_dlssContext = nullptr;
+    }
   }
 }

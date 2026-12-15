@@ -105,14 +105,29 @@ initialiazation, resource registration (meshes, materials, lights), and submitti
 
 ### Resources
 
-The main resource types in the Remix API are: mesh, material, light.
+The main resource types in the Remix API are: texture, mesh, material, light.
 Each needs to be registered to be used in the rendering of a frame.
 
+Texture:
+* To register, call `remixapi_Interface::CreateTextureFromFile` with the path of an image file. It returns a `remixapi_TextureHandle`.
+* Material texture fields and `remixapi_LightInfoDomeEXT::colorTexture` take these handles, so create a texture before the material or light that uses it
+* The handle is the file's asset hash, so every call with the same path string returns the same handle. A path spelled differently, such as `.\tile.dds` instead of `tile.dds`, can return a different handle.
+* `remixapi_Interface::CreateTextureFromFile` fails if the file is missing or the GPU cannot sample its format
+* Calling it again after the file changed on disk reloads the texture under the same handle. Materials and lights look up the handle when they are created or updated.
+* `remixapi_Interface::CreateTextureFromMemory` creates a texture from pixels in memory, and returns `remixapi_TextureFromMemoryInfo::hash` as its handle. `rowPitch` is the number of bytes from the start of one row of `pixelData` to the start of the next. Zero means rows without padding. Remix copies the pixels before the call returns. Each `remixapi_ImageFormat` value equals the matching `VkFormat` value.
+* By default, Remix generates all mip levels. Set `REMIXAPI_TEXTURE_FROM_MEMORY_BIT_NO_MIPMAPS` in `remixapi_TextureFromMemoryInfo::flags` to create only the base level. Normal map conversion still applies.
+* `remixapi_TextureFromMemoryInfo::purpose` sets how the texture is processed. The mips of a `REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP` texture keep the highest value of each 2x2 block. `NORMAL_DX` and `NORMAL_OGL` normal maps are converted to the octahedral encoding, and must be `RGBA8_UNORM` or `RGBA8_SRGB`. A `NORMAL_OTH` normal map needs a format with red and green channels, so `R8_UNORM` and `R32_SFLOAT` are rejected.
+* `remixapi_Interface::CreateTextureFromMemory` fails for a zero hash, width or height, an undefined or unknown format, an unknown purpose, a nonzero `rowPitch` smaller than a row of pixels, and a size or mip count that the GPU does not support for the texture's format and usage. The format must support linear filtering. Mip generation also requires rendering to the format. For `HEIGHTMAP` mips, the GPU must support `samplerFilterMinmax` and max reduction for the format. Converted normal maps are checked as `R8G8_UNORM`.
+* Both create functions return handles from one value space. A call with a hash that is already a handle, such as the asset hash of a loaded file, replaces the texture under that handle.
+* Through the 32-bit Remix Bridge, every call with valid arguments returns success and its own handle, because the bridge does not wait for the runtime's result. Its other create calls work the same way. The bridge checks the arguments of `CreateTextureFromMemory` like the runtime does, except for the GPU's size limit and format support. Only the bridge server's log reports those failures.
+* Each successful `remixapi_Interface::CreateTextureFromFile` or `remixapi_Interface::CreateTextureFromMemory` call needs one `remixapi_Interface::DestroyTexture` call. The texture is removed with the last one. Materials and lights that were created before keep their texture.
+
 Mesh:
-* To register, call `remixapi_Interface::CreateMesh`
+* To register, call `remixapi_Interface::CreateMesh`. It returns a handle that Remix generates, and ignores `remixapi_MeshInfo::hash`.
 * A mesh (`remixapi_MeshInfo`) consists of a set of surfaces (`remixapi_MeshInfoSurfaceTriangles`)
     * Each surface is a set of triangles, defined by vertex/index buffer
 * Each surface can reference a material (i.e. a mesh can consist of different materials)
+* A mesh needs at least one surface
 * *Note: at the time of writing, the structure of a Remix API vertex (`remixapi_HardcodedVertex`) is defined statically, without an option to define the element offsets and types (position, normal, etc). A subject to change.*
 
 Material:
@@ -130,6 +145,10 @@ Light:
     * `remixapi_LightInfoCylinderEXT` -- cylinder
     * `remixapi_LightInfoDistantEXT` -- distant (sun)
     * `remixapi_LightInfoDomeEXT` - dome (sky)
+* Each frame, the dome lights passed to `DrawLightInstance` and the instances with the `Sky` category are drawn into the sky as layers. A dome's `opacity` and `blendType` set how it is drawn over the layers behind it.
+  In a frame with any of them, they replace the sky that a Direct3D 9 game draws.
+    * Without `rtx.gpuResidentScene`, the layers are drawn in the order they were submitted.
+    * With `rtx.gpuResidentScene`, dome lights are drawn in the order they were submitted, and all `Sky` instances are drawn together right after the first dome. To cover the `Sky` instances with a dome, for example with clouds, submit that dome after the base dome.
 * `.hash` should be a unique ID, it is used to identify the light source between the current and previous frame for a more stable denoising / light sampling
 * Since lights are usually changing a lot (they move, their intensity varies, etc), to update a light with the new parameters, recreate it by calling `remixapi_Interface::DestroyLight` + `remixapi_Interface::CreateLight` but with the same `.hash` value as the old one
 
@@ -150,6 +169,8 @@ Push a camera, mesh instances and lights to define a scene for the *current* fra
 * Call `remixapi_Interface::Present` to render a frame and present to the window
 
 *Note: to set `rtx.conf` options at runtime, use `remixapi_Interface::SetConfigVariable`. For keys in dynamic option namespaces, see [Dynamic Option Namespaces](RemixConfig.md#dynamic-option-namespaces).*
+
+*Note: to load a conf file as an option layer and blend it in at runtime, see [Runtime Control Through the Remix API](RemixConfig.md#runtime-control-through-the-remix-api).*
 
 *Note: [remixapi_example_c.c](/tests/rtx/apps/RemixAPI_C/remixapi_example_c.c) contains all the steps listed above, and should draw a triangle.*
 

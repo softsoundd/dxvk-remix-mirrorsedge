@@ -81,27 +81,14 @@ namespace dxvk {
 
     constexpr uint64_t kRuntimeVersion = REMIXAPI_VERSION_MAKE(REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR, REMIXAPI_VERSION_PATCH);
     constexpr size_t kCurrentInterfaceBytes = sizeof(remixapi_Interface);
-    constexpr size_t kOldInterfaceBytes = offsetof(remixapi_Interface, SetCameraMediumMaterial);
-    constexpr size_t kNoWaterInterfaceBytes = offsetof(remixapi_Interface, SetWaterSim);
-
-    // The functions around the slot that 0.6.4 moved must be in their 0.6.3 order.
-    void testInterface063() {
-      remixapi_Interface interf = {};
-      remixapi_version::remixapi_Interface_063 interf063 = {};
-      require(initialize(kRuntimeVersion, &interf) == REMIXAPI_ERROR_CODE_SUCCESS, "current client");
-      require(initialize(REMIXAPI_VERSION_MAKE(0, 6, 3), &interf063) == REMIXAPI_ERROR_CODE_SUCCESS, "0.6.3 client");
-
-      require(interf063.SetupCamera == interf.SetupCamera, "0.6.3 SetupCamera");
-      require(interf063.SetCameraMediumMaterial == interf.SetCameraMediumMaterial, "0.6.3 SetCameraMediumMaterial");
-      require(interf063.DrawInstance == interf.DrawInstance, "0.6.3 DrawInstance");
-      require(interf063.Present == interf.Present, "0.6.3 Present");
-    }
+    constexpr size_t kPreConfigLayerInterfaceBytes = offsetof(remixapi_Interface, AcquireConfigLayer);
+    constexpr size_t kPreTextureFromMemoryInterfaceBytes = offsetof(remixapi_Interface, CreateTextureFromMemory);
 
     void testCompatibilityRule() {
       using remixapi_version::isClientVersionCompatible;
 
-      for (uint64_t clientPatch = 0; clientPatch < 12; ++clientPatch) {
-        for (uint64_t runtimePatch = 0; runtimePatch < 12; ++runtimePatch) {
+      for (uint64_t clientPatch = 0; clientPatch < 13; ++clientPatch) {
+        for (uint64_t runtimePatch = 0; runtimePatch < 13; ++runtimePatch) {
           require(isClientVersionCompatible(REMIXAPI_VERSION_MAKE(0, 6, clientPatch), REMIXAPI_VERSION_MAKE(0, 6, runtimePatch)),
                   "0.6.x clients work with any 0.6.x runtime");
           require(!isClientVersionCompatible(REMIXAPI_VERSION_MAKE(0, 5, clientPatch), REMIXAPI_VERSION_MAKE(0, 6, runtimePatch)),
@@ -121,16 +108,11 @@ namespace dxvk {
     void testClientInterfaceSizes() {
       using remixapi_version::clientInterfaceSize;
 
-      for (uint64_t patch = 0; patch < 12; ++patch) {
-        const uint64_t version = REMIXAPI_VERSION_MAKE(0, 6, patch);
-        size_t expected = kCurrentInterfaceBytes;
-        if (patch < 3) {
-          expected = kOldInterfaceBytes;
-        } else if (patch == 3) {
-          expected = sizeof(remixapi_version::remixapi_Interface_063);
-        } else if (patch < 11) {
-          expected = kNoWaterInterfaceBytes;
-        }
+      for (uint64_t patch = 0; patch <= REMIXAPI_VERSION_PATCH; ++patch) {
+        const uint64_t version = REMIXAPI_VERSION_MAKE(0, 7, patch);
+        const size_t expected = patch < 1 ? kPreConfigLayerInterfaceBytes
+                              : patch < 2 ? kPreTextureFromMemoryInterfaceBytes
+                              : kCurrentInterfaceBytes;
         require(clientInterfaceSize(version) == expected, "clientInterfaceSize matches the client's patch");
       }
     }
@@ -141,19 +123,14 @@ namespace dxvk {
     testCompatibilityRule();
     testClientInterfaceSizes();
 
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 0), kOldInterfaceBytes, "0.6.0 client keeps its canary");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 4), kNoWaterInterfaceBytes, "0.6.4 client");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 5), kNoWaterInterfaceBytes, "0.6.5 client");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 6), kNoWaterInterfaceBytes, "0.6.6 client");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 8), kNoWaterInterfaceBytes, "0.6.8 client");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 10), kNoWaterInterfaceBytes, "0.6.10 client");
+    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 7, 0), kPreConfigLayerInterfaceBytes, "0.7.0 client keeps its canary");
+    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 7, 1), kPreTextureFromMemoryInterfaceBytes, "0.7.1 client keeps its canary");
     testClientInterfaceSize(kRuntimeVersion, kCurrentInterfaceBytes, "client at the runtime's version");
     testClientInterfaceSize(kRuntimeVersion + 1, kCurrentInterfaceBytes, "client with a newer patch");
-    testClientInterfaceSize(REMIXAPI_VERSION_MAKE(0, 6, 3), sizeof(remixapi_version::remixapi_Interface_063), "0.6.3 client keeps its canary");
-    testInterface063();
 
     testRejectedVersion(REMIXAPI_VERSION_MAKE(0, REMIXAPI_VERSION_MINOR + 1, 0), "next minor is rejected");
-    testRejectedVersion(REMIXAPI_VERSION_MAKE(0, 5, 0), "older minor is rejected");
+    testRejectedVersion(REMIXAPI_VERSION_MAKE(0, REMIXAPI_VERSION_MINOR - 1, 0), "older minor is rejected");
+    testRejectedVersion(REMIXAPI_VERSION_MAKE(0, 6, 14), "0.6.x is rejected");
   }
 
 }

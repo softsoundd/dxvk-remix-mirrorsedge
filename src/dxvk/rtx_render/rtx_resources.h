@@ -45,16 +45,22 @@ namespace dxvk
 
     // Event get called when target or downscaled resolution is changed
     using ResizeEvent = std::function<void(Rc<DxvkContext>& ctx, const VkExtent3D&)>;
+    // Called while the GPU is idle, before the resources of the changed resolutions are reallocated.
+    using ResizeReleaseEvent = std::function<void(bool releaseDownscaled, bool releaseTarget)>;
     // Event get called at the beginning of a frame, used for allocate or release resources
     using FrameBeginEvent = std::function<void(Rc<DxvkContext>& ctx, const FrameBeginContext&)>;
 
-    EventHandler(ResizeEvent&& onTargetResize, ResizeEvent&& onDownscaleResize, FrameBeginEvent&& onFrameBeginEvent) {
+    EventHandler(ResizeEvent&& onTargetResize, ResizeEvent&& onDownscaleResize, ResizeReleaseEvent&& onResizeReleaseEvent, FrameBeginEvent&& onFrameBeginEvent) {
       if (onTargetResize) {
         onTargetResolutionResize = std::make_shared<ResizeEvent>(onTargetResize);
       }
 
       if (onDownscaleResize) {
         onDownscaledResolutionResize = std::make_shared<ResizeEvent>(onDownscaleResize);
+      }
+
+      if (onResizeReleaseEvent) {
+        onResizeRelease = std::make_shared<ResizeReleaseEvent>(onResizeReleaseEvent);
       }
 
       if (onFrameBeginEvent) {
@@ -65,6 +71,7 @@ namespace dxvk
   private:
     std::shared_ptr<ResizeEvent> onTargetResolutionResize = nullptr;
     std::shared_ptr<ResizeEvent> onDownscaledResolutionResize = nullptr;
+    std::shared_ptr<ResizeReleaseEvent> onResizeRelease = nullptr;
     std::shared_ptr<FrameBeginEvent> onFrameBegin = nullptr;
   };
 
@@ -245,6 +252,8 @@ namespace dxvk
       AliasedBuffer(AliasedBuffer& other) = delete;   // Prevent shallow copy
       AliasedBuffer& operator=(AliasedBuffer&& other) = default;
 
+      using AliasedResource::reset;
+
       DxvkBufferSlice slice(AccessType accessType, bool isAccessedByGPU = true) const;
     };
 
@@ -275,7 +284,7 @@ namespace dxvk
       Resource m_sharedFlags;
       // Holds every pixel's geometry flags when the GBuffer is compacted, because m_sharedFlags only has slots for active pixels.
       // The PSR and decal passes run at every pixel, and the RTXDI gradients pass reads flags at any pixel.
-      // The DLSS-RR hit distance reuses this texture's memory later in the frame.
+      // The temporal variance map pass reads its PSR flags after DLSS-RR, so nothing may alias it later in the frame.
       AliasedResource m_sharedFlagsDense;
 
       // These textures hold reflection PSR data slots 1 and 2 for every pixel when the GBuffer is compacted,
@@ -289,6 +298,8 @@ namespace dxvk
 
       Resource m_sharedRadianceRG;
       Resource m_sharedRadianceB;
+      Resource m_viewDistanceForeground;
+      Resource m_primarySkyAttenuation;
       AliasedResource m_sharedIntegrationSurfacePdf;
       Resource m_sharedMaterialData0;
       Resource m_sharedMaterialData1;
@@ -307,8 +318,7 @@ namespace dxvk
       Resource m_primaryWorldShadingNormalDense;
       Resource m_primaryPerceptualRoughness;
       Resource m_primaryLinearViewZ;
-      ResourceQueue m_primaryDepthQueue;
-      Resource m_primaryDepth;  // points at a resource from m_primaryDepthQueue
+      Resource m_primaryDepth;
       Resource m_primaryAlbedo;
       AliasedResource m_primaryBaseReflectivity;
       AliasedResource m_primarySpecularAlbedo;
@@ -320,8 +330,13 @@ namespace dxvk
       Resource m_primarySpecularAlbedoDLSSRR;
 
       AliasedResource m_primaryVirtualMotionVector;
-      ResourceQueue m_primaryScreenSpaceMotionVectorQueue;
       Resource m_primaryScreenSpaceMotionVector;
+      // Frame generation reads these one frame late, so they are queued. The queues are empty while frame generation is off.
+      // The PSR pass overwrites them unless rtx.dlfg.useFirstHitMotionAndDepth is on.
+      ResourceQueue m_dlfgScreenSpaceMotionVectorQueue;
+      Resource m_dlfgScreenSpaceMotionVector;  // points at a resource from m_dlfgScreenSpaceMotionVectorQueue
+      ResourceQueue m_dlfgDepthQueue;
+      Resource m_dlfgDepth;  // points at a resource from m_dlfgDepthQueue
       Resource m_primaryVirtualWorldShadingNormalPerceptualRoughness;
       AliasedResource m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising;
       Resource m_primaryHitDistance;
@@ -340,6 +355,9 @@ namespace dxvk
       Resource m_primaryDisocclusionThresholdMix;
       AliasedResource m_primaryDisocclusionMaskForRR;
       Resource m_primaryObjectPicking;
+      // Holds the surface index of each pixel's first hit, and SURFACE_INDEX_INVALID where there is none.
+      // Exists only while a visible-set request waits for it.
+      Resource m_primaryFirstHitSurfaceIndex;
 
       // Unaliased AOV textures survive until the post-render copies.
       Resource m_primaryWorldPositionRaw;   // VK_FORMAT_R32G32B32A32_SFLOAT: xyz world hit + w=1
@@ -377,6 +395,7 @@ namespace dxvk
       // Holds each pixel's compacted index counted from its tile's base.
       // Holds kInvalidCompactedIndex for a pixel that has no slot.
       Resource m_sparseRenderingCompactedPixelIndices;
+      Resource m_sparseRenderingPreviousCompactedPixelIndices;
       // Holds one texel per 256x128 compaction tile.
       // x is the number of active pixels in the tile.
       // y is the compacted index of the tile's first active pixel.
@@ -384,6 +403,11 @@ namespace dxvk
       // whether it is active and where its GBuffer is stored, without a per-pixel lookup.
       // y also lets CompactedPixelIndices count from the tile's start, which keeps that table at 16 bits per pixel.
       Resource m_sparseRenderingTileActiveCounts;
+      Resource m_sparseRenderingPreviousTileActiveCounts;
+
+      // Stores each 8x4 block's global active-list base and retained-pixel Morton mask.
+      Resource m_sparseRenderingBlockRankOffsets;
+      Resource m_sparseRenderingPreviousBlockRankOffsets;
 
       // The first buffer holds the coordinate of every active pixel, indexed by its global compacted index.
       // The second holds the number of active pixels.
@@ -393,6 +417,37 @@ namespace dxvk
       // Ray tracing counts invocations while compute counts groups, so the two launches need separate args.
       Rc<DxvkBuffer> m_sparseRenderingTraceRaysIndirectArgs;
       Rc<DxvkBuffer> m_sparseRenderingDispatchIndirectArgs;
+
+      Resource m_sparseRenderingImportance;
+      Resource m_sparseRenderingCombinedImportance;
+      Resource m_sparseRenderingBlurredImportance;
+      Resource m_sparseRenderingImportanceBlurScratch;
+      Resource m_sparseRenderingImportanceDepth;
+      Resource m_sparseRenderingRevealMask;
+      Resource m_sparseRenderingVarianceAndAverage[2];
+      Resource m_sparseRenderingSignalImportance;
+      // Last frame's shadow edge importance, with the depth it was evaluated at for reprojection.
+      Resource m_sparseRenderingShadowEdge;
+      // Shadow edge importance reprojected to the current frame.
+      Resource m_sparseRenderingShadowEdgeImportance;
+      // Depth of RR's guide surface, which can differ from the primary surface.
+      Resource m_sparseRenderingGuideLinearViewZ[2];
+      Resource m_sparseRenderingFarthestLinearViewZ;
+      Resource m_sparseRenderingPreviousPixelSamplingRate;
+      Resource m_sparseRenderingDisocclusion;
+      Resource m_sparseRenderingDisocclusionDense;
+      // Luminance that composite renders whether or not a pixel is active.
+      Resource m_sparseRenderingNoiselessLuminance;
+      Resource m_sparseRenderingLayerTransmittance;
+      Resource m_sparseRenderingPsrTransmittance;
+      Resource m_sparseRenderingDirectIlluminance[2];
+      Resource m_sparseRenderingDirectReflectedLuminance;
+      Resource m_sparseRenderingAccumulatedDirectReflectedLuminance[2];
+      Resource m_sparseRenderingSurprise[2];
+      // Depth of each half resolution history texel's representative pixel.
+      Resource m_sparseRenderingHistoryLinearViewZ[2];
+      Resource m_sparseRenderingThinGeometryHold;
+      Resource m_sparseRenderingUnstableThinFeatures[2];
 
       AliasedResource m_primaryDirectDiffuseRadiance;
       AliasedResource m_primaryDirectSpecularRadiance;
@@ -446,6 +501,7 @@ namespace dxvk
       Resource m_neeCacheThreadTask;
 
       Resource m_sharedTextureCoord;
+      Resource m_sharedTextureCoordBounds;
     
       Rc<DxvkBuffer> m_gpuPrintBuffer;
 
@@ -463,6 +519,26 @@ namespace dxvk
       const AliasedResource& getPreviousRtxdiConfidence() const { return m_rtxdiConfidence[!m_swapTextures]; }
       const AliasedResource& getCurrentPrimaryWorldPositionWorldTriangleNormal() const { return m_primaryWorldPositionWorldTriangleNormal[m_swapTextures]; }
       const AliasedResource& getPreviousPrimaryWorldPositionWorldTriangleNormal() const { return m_primaryWorldPositionWorldTriangleNormal[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingVarianceAndAverage() const { return m_sparseRenderingVarianceAndAverage[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingVarianceAndAverage() const { return m_sparseRenderingVarianceAndAverage[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingGuideLinearViewZ() const { return m_sparseRenderingGuideLinearViewZ[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingGuideLinearViewZ() const { return m_sparseRenderingGuideLinearViewZ[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingDirectIlluminance() const { return m_sparseRenderingDirectIlluminance[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingDirectIlluminance() const { return m_sparseRenderingDirectIlluminance[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingAccumulatedDirectReflectedLuminance() const { return m_sparseRenderingAccumulatedDirectReflectedLuminance[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingAccumulatedDirectReflectedLuminance() const { return m_sparseRenderingAccumulatedDirectReflectedLuminance[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingSurprise() const { return m_sparseRenderingSurprise[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingSurprise() const { return m_sparseRenderingSurprise[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingHistoryLinearViewZ() const { return m_sparseRenderingHistoryLinearViewZ[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingHistoryLinearViewZ() const { return m_sparseRenderingHistoryLinearViewZ[!m_swapTextures]; }
+      const Resource& getCurrentSparseRenderingUnstableThinFeatures() const { return m_sparseRenderingUnstableThinFeatures[m_swapTextures]; }
+      const Resource& getPreviousSparseRenderingUnstableThinFeatures() const { return m_sparseRenderingUnstableThinFeatures[!m_swapTextures]; }
+      // Returns the importance that the clamping sums, the rate pass and the debug views read.
+      // Returns its blurred copy while the importance blur is on.
+      // The thin geometry hold always reads the unblurred importance.
+      const Resource& getSparseRenderingRateImportance() const {
+        return m_sparseRenderingBlurredImportance.isValid() ? m_sparseRenderingBlurredImportance : m_sparseRenderingImportance;
+      }
       // Returns the world position addressed by compacted coordinate.
       // With sparse rendering off, the compacted coordinate is the pixel itself.
       const AliasedResource& getCompactedPrimaryWorldPositionWorldTriangleNormal() const {
@@ -489,6 +565,10 @@ namespace dxvk
         m_onDownscaleResize.push_back(events.onDownscaledResolutionResize);
       }
 
+      if (events.onResizeRelease) {
+        m_onResizeRelease.push_back(events.onResizeRelease);
+      }
+
       if (events.onFrameBegin) {
         m_onFrameBegin.push_back(events.onFrameBegin);
       }
@@ -508,6 +588,8 @@ namespace dxvk
     Rc<DxvkImageView> getBlueNoiseTexture(Rc<DxvkContext> ctx);
     Rc<DxvkImageView> getValueNoiseLut(Rc<DxvkContext> ctx);
     Rc<DxvkImageView> getWhiteTexture(Rc<DxvkContext> ctx);
+    // A call with a format selects the image that later calls without a format return.
+    // Images of the two most recent formats are kept, because a game sky and a Remix API sky use different formats.
     Resources::Resource getSkyProbe(Rc<DxvkContext> ctx, VkFormat format = VK_FORMAT_UNDEFINED);
     Resources::Resource getSkyMatte(Rc<DxvkContext> ctx, VkFormat format = VK_FORMAT_UNDEFINED);
     Rc<DxvkImageView> getCompatibleViewForView(const Rc<DxvkImageView>& view, VkFormat format);
@@ -584,6 +666,8 @@ namespace dxvk
                                         const VkImageCreateFlags imageCreateFlags = 0, const VkImageUsageFlags extraUsageFlags = VK_IMAGE_USAGE_STORAGE_BIT,
                                         const VkClearColorValue clearValue = { 0.0f, 0.0f, 0.0f, 0.0f }, const uint32_t mipLevels = 1);
 
+    static Resource createObjectPickingImage(Rc<DxvkContext>& ctx, const VkExtent3D& extent);
+
 #ifdef REMIX_DEVELOPMENT
     static std::unordered_map<const DxvkImageView*, std::string> s_resourcesViewMap;
     static std::unordered_set<const DxvkImageView*> s_dynamicAliasingResourcesSet;
@@ -597,7 +681,8 @@ namespace dxvk
     Resources(Resources const&) = delete;
     Resources& operator=(Resources const&) = delete;
 
-    void updateOptionalAovResources(Rc<DxvkContext>& ctx);
+    void updateOptionalResources(Rc<DxvkContext>& ctx);
+    void releaseOptionalResources();
 
     uint32_t m_rawAovRequests = 0;
     bool m_coverageAovRequested = false;
@@ -614,6 +699,8 @@ namespace dxvk
 
     Resources::Resource m_skyProbe;
     Resources::Resource m_skyMatte;
+    Resources::Resource m_previousSkyProbe;
+    Resources::Resource m_previousSkyMatte;
 
     fast_unordered_cache<Rc<DxvkSampler>> m_samplerCache;
     fast_unordered_cache<std::pair<Rc<DxvkImageView>, uint32_t>> m_viewCache;
@@ -631,28 +718,33 @@ namespace dxvk
     bool m_disocclusionMaskForRRAllocated = true;
     bool m_nrdDenoisingGuideResourcesAllocated = false;
     bool m_primaryDenoisingNormalAllocated = false;
-    bool m_dlfgResourceQueueAllocated = false;
     bool m_dlssNeuralRenderingResourcesAllocated = false;
     VkExtent3D m_targetExtent = { 0, 0, 0 };
 
     using ResizeEventList = std::vector<std::weak_ptr<EventHandler::ResizeEvent>>;
+    using ResizeReleaseEventList = std::vector<std::weak_ptr<EventHandler::ResizeReleaseEvent>>;
     using FrameBeginEventList = std::vector<std::weak_ptr<EventHandler::FrameBeginEvent>>;
     ResizeEventList m_onTargetResize;
     ResizeEventList m_onDownscaleResize;
+    ResizeReleaseEventList m_onResizeRelease;
     FrameBeginEventList m_onFrameBegin;
 
     static void executeResizeEventList(ResizeEventList& eventList, Rc<DxvkContext>& ctx, const VkExtent3D& extent);
+    static void executeResizeReleaseEventList(ResizeReleaseEventList& eventList, bool releaseDownscaled, bool releaseTarget);
     static void executeFrameBeginEventList(FrameBeginEventList& eventList, Rc<DxvkContext>& ctx, const FrameBeginContext& frameBeginCtx);
 
-    void createRaytracingOutput(Rc<DxvkContext>& ctx, const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent);
-
     void createTargetResources(Rc<DxvkContext>& ctx);
+    void releaseTargetResources();
 
     void createNeuralRenderingOutput(Rc<DxvkContext>& ctx);
     void updateDlssNeuralRenderingResources(Rc<DxvkContext>& ctx);
 
     void createDownscaledResources(Rc<DxvkContext>& ctx);
+    void releaseDownscaledResources();
     bool areDownscaledResourcesCurrent() const;
+
+    // Returns the running count of frame-buffer allocations placed in system memory.
+    static uint32_t countFrameBufferFallbacks();
   };
 
   // State passed to RtxPass::onFrameBegin() callbacks
@@ -690,6 +782,7 @@ namespace dxvk
     // Event callback functions
     void onTargetResize(Rc<DxvkContext>& ctx, const VkExtent3D& targetExtent);
     void onDownscaledResize(Rc<DxvkContext>& ctx, const VkExtent3D& downscaledExtent);
+    void onResizeRelease(bool releaseDownscaled, bool releaseTarget);
 
     bool m_isActive = false;
     EventHandler m_events;
@@ -712,6 +805,10 @@ namespace dxvk
     virtual void releaseTargetResource() { }
     virtual void createDownscaledResource(Rc<DxvkContext>& ctx, const VkExtent3D& downscaledExtent) { }
     virtual void releaseDownscaledResource() { }
+
+    // Frees state that the GPU may still be using, such as an NGX feature, which is safe only because a resize idles the GPU first.
+    // The deactivation path does not call it, because it runs without waiting for the GPU.
+    virtual void releaseOnResize() { }
   };
 
 } // namespace dxvk

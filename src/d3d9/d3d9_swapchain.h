@@ -228,7 +228,16 @@ namespace dxvk {
     
     void SubmitPresent(const vk::PresenterSync& Sync, uint32_t FrameId, uint32_t imageIndex);
 
+    // NV-DXVK start: DLFG integration
+    void SubmitSkippedFrame();
+    // NV-DXVK end
+
     void SynchronizePresent();
+
+    // NV-DXVK start: Signal the frame latency fence for a skipped present
+    // Without this signal, a later SyncFrameLatency can wait forever.
+    void SignalFrameLatency();
+    // NV-DXVK end
 
     // NV-DXVK start: input-queue liveness ping
     void RunInputQueuePing();
@@ -325,6 +334,10 @@ namespace dxvk {
 
     void runPresentTasks();
 // NV-DXVK end
+
+    // NV-DXVK start: Contain exceptions in the external present
+    void PresentFrame(HWND hDestWindowOverride);
+    // NV-DXVK end
 
   protected:
     int NumFrontBuffers() override { return 0; };

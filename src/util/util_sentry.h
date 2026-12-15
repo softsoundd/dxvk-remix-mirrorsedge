@@ -63,9 +63,13 @@ namespace dxvk {
     // Level: -2=trace, -1=debug, 0=info, 1=warning, 2=error, 3=fatal (Sentry sentry_level_e).
     void addBreadcrumb(const std::string& category, const std::string& message, int level = 0);
 
+    // Add a new runtime tag key to kReservedTagKeys in util_sentry_tags.h so rtx.crashReporting.sentryTags cannot override it.
     // Set a tag on the current scope. Tags are indexed and searchable in Sentry—use for dimensions
     // you want to filter or group by (e.g. gpu_vendor, game, api_level). Keep keys and values short and stable.
     void setTag(const std::string& key, const std::string& value);
+
+    // Remove a tag from the current scope.
+    void removeTag(const std::string& key);
 
     // Set custom context on the current scope. Shown on the event details page but not used as filters—
     // use for debugging payload (longer text, device strings, config). Use setTag when you need to search or group by the value.
@@ -82,7 +86,7 @@ namespace dxvk {
     // crashType ("GPU"/"CPU"/"unknown") is recorded in the crash-upload.log header for diagnostics.
     void runUploadHelper(const char* sentryDatabasePathUtf8, const char* crashType);
 
-    // Finish the "App Startup" transaction that was started during initialize(). Call once when
+    // Sends the "App Startup" transaction when usage tracking is permitted. Call once when
     // the first frame is presented. Measures time from Sentry init to first present. Safe to call
     // multiple times; only the first call has an effect.
     void onFirstFrame();
@@ -93,8 +97,8 @@ namespace dxvk {
 
     // Uploads (or caches) whatever queueGpuCrashReport() left pending. Called from the submission
     // queue thread, since the render thread is typically frozen by then. Terminating the process
-    // afterward is the caller's job.
-    void processPendingGpuCrashReports();
+    // afterward is the caller's job. memoryExhausted adds a line about video memory to the crash dialog.
+    void processPendingGpuCrashReports(bool memoryExhausted = false);
 
   }
 

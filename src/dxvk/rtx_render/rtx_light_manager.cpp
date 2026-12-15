@@ -388,9 +388,9 @@ namespace dxvk {
       ++m_lightTypeRanges[static_cast<uint32_t>(light.getType())].count;
       ++m_currentActiveLightCount;
 
-      // Note: Highest light index reserved for the invalid index sentinel.
-      if (m_currentActiveLightCount == LIGHT_INDEX_INVALID) {
-        ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing support more than 65535 lights currently, skipping some lights for now.")));
+      // Note: The two highest light indices are reserved for the invalid index sentinel and the environment light.
+      if (m_currentActiveLightCount == LIGHT_INDEX_ENVIRONMENT) {
+        ONCE(Logger::info(str::format("[RTX-Compatibility-Info] Raytracing supports at most 65534 lights currently, skipping some lights for now.")));
         break;
       }
     }
@@ -535,29 +535,18 @@ namespace dxvk {
     if (m_currentActiveLightCount == 0)
       clear();
 
-    // Generate a GPU dome light if necessary
-    {
-      // reset state
-      m_gpuDomeLightArgs.active = false;
-      m_gpuDomeLightArgs.radiance = Vector3(0.0f);
-      m_gpuDomeLightArgs.textureIndex = BINDING_INDEX_INVALID;
-      DomeLight activeDomeLight;
-      if (getActiveDomeLight(activeDomeLight)) {
-        // Ensures a texture stays in VidMem
-        SceneManager& sceneManager = device()->getCommon()->getSceneManager();
-        sceneManager.trackTexture(activeDomeLight.texture, m_gpuDomeLightArgs.textureIndex, true, false);
-
-        if (m_gpuDomeLightArgs.textureIndex != BINDING_INDEX_INVALID) {
-          m_gpuDomeLightArgs.active = true;
-          m_gpuDomeLightArgs.radiance = activeDomeLight.radiance;
-          m_gpuDomeLightArgs.worldToLightTransform = activeDomeLight.worldToLight;
-        }
+    // Note: An API light that was not drawn has no slot in this light buffer, which the next frame maps from.
+    for (auto& [handle, light] : m_externalLights) {
+      if (m_externalActiveLightList.count(handle) == 0) {
+        light.setBufferIdx(kNewLightIdx);
       }
     }
 
     // Reset external active light list.
-    m_externalActiveDomeLight = nullptr;
     m_externalActiveLightList.clear();
+
+    // Note: A removed light's buffer index only maps to the buffer that was just replaced.
+    m_removedExternalLights.clear();
   }
 
   static const float kNotSimilar = -1.f;
@@ -792,12 +781,16 @@ namespace dxvk {
   }
 
   void LightManager::addExternalLight(remixapi_LightHandle handle, const RtLight& rtlight) {
+    m_externalLights.insert(m_removedExternalLights.extract(handle));
+
     auto found = m_externalLights.find(handle);
     if (found != m_externalLights.end()) {
       // TODO: warn the user about id collision,
       //       or just overwriting existing one is fine?
+      uint32_t bufferIdx = found->second.getBufferIdx();
       uint32_t stableIdentity = found->second.getStableIdentity();
       found->second = rtlight;
+      found->second.setBufferIdx(bufferIdx);
       found->second.setStableIdentity(stableIdentity);
     } else {
       m_externalLights.emplace(handle, rtlight);
@@ -805,42 +798,25 @@ namespace dxvk {
   }
 
   void LightManager::removeExternalLight(remixapi_LightHandle handle) {
-    m_externalLights.erase(handle);
+    if (!m_lightDebugUILock.owns_lock()) {
+      m_lightDebugUILock.lock();
+    }
+
+    auto removed = m_externalLights.extract(handle);
+
+    // A light without a stable identity was never written to a light buffer, so it has no RTXDI history to keep.
+    // It is still retained while the last linearized light list points to it.
+    if (!removed.empty() &&
+        (removed.mapped().getStableIdentity() != kInvalidLightIdentity ||
+         std::find(m_linearizedLights.begin(), m_linearizedLights.end(), &removed.mapped()) != m_linearizedLights.end())) {
+      m_removedExternalLights.insert(std::move(removed));
+    }
     m_externalDomeLights.erase(handle);
   }
 
-  bool LightManager::getActiveDomeLight(DomeLight& domeLightOut) {
-    if (m_externalActiveDomeLight == nullptr) {
-      return false;
-    }
-
-    if (m_externalDomeLights.size() == 0) {
-      m_externalActiveDomeLight = nullptr;
-      return false;
-    }
-
-    auto found = m_externalDomeLights.find(m_externalActiveDomeLight);
-    if (found == m_externalDomeLights.end()) {
-      // Invalid active dome light, reset it
-      m_externalActiveDomeLight = nullptr;
-      return false;
-    }
-
-    domeLightOut = found->second;
-
-    return true;
-  }
-
-  const DomeLightArgs& LightManager::getDomeLightArgs() {
-    const remixapi_LightHandle activeDomeLightHandle = m_externalActiveDomeLight;
-    DomeLight activeDomeLight;
-    if (!getActiveDomeLight(activeDomeLight) && activeDomeLightHandle != nullptr) {
-      m_gpuDomeLightArgs.active = false;
-      m_gpuDomeLightArgs.radiance = Vector3(0.0f);
-      m_gpuDomeLightArgs.textureIndex = BINDING_INDEX_INVALID;
-    }
-
-    return m_gpuDomeLightArgs;
+  const DomeLight* LightManager::getExternalDomeLight(remixapi_LightHandle handle) const {
+    const auto found = m_externalDomeLights.find(handle);
+    return found != m_externalDomeLights.end() ? &found->second : nullptr;
   }
 
   void LightManager::addExternalDomeLight(remixapi_LightHandle handle, const DomeLight& domeLight) {
@@ -857,8 +833,6 @@ namespace dxvk {
   void LightManager::addExternalLightInstance(remixapi_LightHandle enabledLight) {
     if (m_externalLights.find(enabledLight) != m_externalLights.end()) {
       m_externalActiveLightList.insert(enabledLight);
-    } else if (m_externalDomeLights.find(enabledLight) != m_externalDomeLights.end() && m_externalActiveDomeLight == nullptr) {
-      m_externalActiveDomeLight = enabledLight;
     }
   }
 
