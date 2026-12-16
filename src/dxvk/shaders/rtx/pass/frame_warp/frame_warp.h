@@ -41,6 +41,15 @@ struct FrameWarpMarkerArgs {
   uvec2 pad;
 };
 
+#define FRAME_WARP_SCALE_IMAGE_INPUT_OUTPUT 0
+
+struct FrameWarpScaleArgs {
+  uvec2 resolution;
+  // Multiplies the color channels. The alpha is left as it is.
+  float scale;
+  uint pad;
+};
+
 #define FRAME_WARP_UNRENDERED_MATRICES      0
 #define FRAME_WARP_UNRENDERED_HUDLESS       1
 #define FRAME_WARP_UNRENDERED_WARPED_MARKER 2
@@ -64,5 +73,7 @@ struct FrameWarpUnrenderedArgs {
   float sameColor;
   // The runtime takes a warped pixel from no further than this many pixels from where the turn puts its source, along either axis.
   uint maxSourceMissPixels;
-  uvec2 pad;
+  // Brings the HUD-less picture back to the warped frame's scale while an HDR picture is scaled for the warp.
+  float hudlessScale;
+  uint pad;
 };

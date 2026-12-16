@@ -1574,9 +1574,11 @@ namespace dxvk
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.EvalFlags", 0);
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.UsePremultiplyUIAlpha", 0);
     NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.IsRenderedFrame", 0);
-    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.FrameID", inputs.repeatsFrame ? m_frameId : ++m_frameId);
-    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
-    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
+    NVSDK_NGX_Parameter_SetUI(parameters, "Latewarp.FrameID", inputs.frameId);
+
+    // The runtime samples the no-warp mask more widely while the jitter is not zero.
+    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_X, inputs.jitter[0]);
+    NVSDK_NGX_Parameter_SetF(parameters, NVSDK_NGX_Parameter_Jitter_Offset_Y, inputs.jitter[1]);
 
     const VkCommandBuffer commandBuffer = renderContext->getCommandList()->getCmdBuffer(DxvkCmdBuffer::ExecBuffer);
     const NVSDK_NGX_Result result = NGX_CALL(NVSDK_NGX_VULKAN_EvaluateFeature(commandBuffer, m_feature, parameters));

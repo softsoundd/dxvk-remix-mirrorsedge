@@ -113,7 +113,7 @@ void main(uint2 pixelCoordinate : SV_DispatchThreadID) {
   // The frame's own dither falls on other pixels than the marker's. A pixel of it shows the drawn frame's pixel at its own place,
   // and is given the pixel the runtime warps there.
   const float4 shown = Output[pixelCoordinate];
-  if (all(abs(shown.rgb - Hudless[pixelCoordinate].rgb) <= cb.sameColor)) {
-    Output[pixelCoordinate] = float4(Hudless[source].rgb, shown.a);
+  if (all(abs(shown.rgb - Hudless[pixelCoordinate].rgb * cb.hudlessScale) <= cb.sameColor)) {
+    Output[pixelCoordinate] = float4(Hudless[source].rgb * cb.hudlessScale, shown.a);
   }
 }

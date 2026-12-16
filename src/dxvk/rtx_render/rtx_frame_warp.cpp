@@ -53,6 +53,7 @@
 #include "../util/util_filesys.h"
 
 #include <rtx_shaders/frame_warp_marker.h>
+#include <rtx_shaders/frame_warp_scale.h>
 #include <rtx_shaders/frame_warp_ui_alpha.h>
 #include <rtx_shaders/frame_warp_unrendered.h>
 
@@ -244,6 +245,18 @@ namespace dxvk {
 
     PREWARM_SHADER_PIPELINE(FrameWarpMarkerShader);
 
+    class FrameWarpScaleShader : public ManagedShader {
+      SHADER_SOURCE(FrameWarpScaleShader, VK_SHADER_STAGE_COMPUTE_BIT, frame_warp_scale)
+
+      PUSH_CONSTANTS(FrameWarpScaleArgs)
+
+      BEGIN_PARAMETER()
+        RW_TEXTURE2D(FRAME_WARP_SCALE_IMAGE_INPUT_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(FrameWarpScaleShader);
+
     class FrameWarpUnrenderedShader : public ManagedShader {
       SHADER_SOURCE(FrameWarpUnrenderedShader, VK_SHADER_STAGE_COMPUTE_BIT, frame_warp_unrendered)
 
@@ -266,6 +279,10 @@ namespace dxvk {
     // This is half of an 8-bit step, so any change the UI made to the back buffer counts as UI.
     constexpr float kUiThreshold = 0.5f / 255.0f;
 
+    // The runtime clamps the pixels it moves to 0 to 1, so an HDR picture is scaled down by this for the warp and back up after it.
+    // It is a power of two, so that the scaling is exact. See documentation/FrameWarp.md, "How it works".
+    constexpr float kHdrRangeScale = 16.0f;
+
     // The unrendered areas pass takes a warped pixel for one the runtime filled when it is less than one 8-bit step
     // from the drawn frame's pixel at its place.
     constexpr float kSameColor = 0.75f / 255.0f;
@@ -273,9 +290,8 @@ namespace dxvk {
     // Version 310.7.0.0 strays by 1.65 pixels at most, on a turn of 40 degrees, and by half a pixel on turns under a degree.
     constexpr uint32_t kMaxSourceMissPixels = 2;
 
-    // A frame's turn is M, which maps the target camera's clip space to the drawn camera's, followed by the inverse of M.
-    // The warp reads it from its matrix buffer in this layout.
-    constexpr VkDeviceSize kTurnMatricesSize = 32 * sizeof(float);
+    // The warp reads a frame's turn from its matrix buffer as frameWarp::writeTurnMatrices writes it.
+    constexpr VkDeviceSize kTurnMatricesSize = frameWarp::kTurnMatrixFloats * sizeof(float);
     static_assert(sizeof(FrameWarpMatrices) == kTurnMatricesSize);
 
     // A smaller turn leaves the frame as it was drawn, and the warp is skipped.
@@ -348,18 +364,18 @@ namespace dxvk {
       return double(RtxFrameWarp::steepPitchDegrees()) * kRadiansPerDegree;
     }
 
-    // Stores a matrix as NGX takes it, row-major with row vectors, which is the column-major storage of these column-vector matrices.
-    void toNgxMatrix(float* pOut, const Matrix4d& matrix) {
-      const Matrix4 single(matrix);
-      static_assert(sizeof(single) == 16 * sizeof(float));
-      std::memcpy(pOut, &single, sizeof(single));
-    }
+    // Gives a warp its cameras, as the turn between them in the matrix buffer the warp reads.
+    // The gate thread writes a gated warp's buffer from the host. The CS thread passes its context, which records the write ahead of the warp.
+    // See documentation/FrameWarp.md, "NVIDIA's SDK".
+    void publishCameras(const frameWarp::CameraData& cameras, const Rc<DxvkBuffer>& matrixBuffer, RtxContext* pRecordingCtx) {
+      float matrices[frameWarp::kTurnMatrixFloats];
+      frameWarp::writeTurnMatrices(cameras, matrices);
 
-    // Writes a frame's turn as the warp's matrix buffer holds it, from the camera the frame was drawn with and the camera it is turned to.
-    void writeTurnMatrices(float* pOut, const Matrix4d& viewToClip, const Matrix4d& renderedWorldToView, const Matrix4d& targetWorldToView) {
-      const Matrix4d targetToRendered = viewToClip * renderedWorldToView * inverse(targetWorldToView) * inverse(viewToClip);
-      toNgxMatrix(pOut, targetToRendered);
-      toNgxMatrix(pOut + 16, inverse(targetToRendered));
+      if (pRecordingCtx != nullptr) {
+        pRecordingCtx->updateBuffer(matrixBuffer, 0, sizeof(matrices), matrices);
+      } else {
+        std::memcpy(matrixBuffer->mapPtr(0), matrices, sizeof(matrices));
+      }
     }
 
     // Writes the mouse's cumulative counts the game had taken by one of its reads.
@@ -640,13 +656,15 @@ namespace dxvk {
     }
 
   private:
-    // Each buffer holds a frame's turn, as writeTurnMatrices writes it.
+    // Each buffer holds a frame's turn, as frameWarp::writeTurnMatrices writes it.
     static constexpr VkDeviceSize kMatrixBufferSize = kTurnMatricesSize;
     // A frame whose GPU work runs longer than this gets the camera as it stands then, so a stall cannot hold the GPU forever.
-    static constexpr uint64_t kWatchdogNs = 50'000'000ull;
+    static constexpr uint64_t kWatchdogNs = 100'000'000ull;
 
     void run() {
       env::setThreadName("rtx-frame-warp-gate");
+      // The GPU idles at the gate until this thread wakes, so the game's threads must not keep it waiting.
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
       while (true) {
         Job job;
@@ -688,10 +706,7 @@ namespace dxvk {
 
       const Matrix4d targetWorldToView =
         frameWarp::turnedWorldToView(job.worldToView, job.viewToWorld, job.isLHS, job.worldUp, heading, pitch);
-
-      float matrices[32];
-      writeTurnMatrices(matrices, job.viewToClip, job.worldToView, targetWorldToView);
-      std::memcpy(job.matrixBuffer->mapPtr(0), matrices, sizeof(matrices));
+      publishCameras(frameWarp::makeCameraData(job.worldToView, targetWorldToView, job.viewToClip), job.matrixBuffer, nullptr);
 
       // Opening the gate releases the warp to the GPU, which is the late warp's submission.
       RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::SubmitStart);
@@ -808,12 +823,17 @@ namespace dxvk {
       ? info.format
       : VK_FORMAT_R16G16B16A16_SFLOAT;
 
-    // The copies of the back buffer are only sampled, so their format needs no storage support.
+    // An HDR picture's copies are scaled in place for the warp, so they are storage images, in the output's format.
+    // Any other picture's copies are only sampled, so their format needs no storage support.
+    m_scalesHdr = RtxNgxPassthrough::isHdrColorFormat(info.format);
+    const VkFormat copyFormat = m_scalesHdr ? outputFormat : info.format;
+    const VkImageUsageFlags copyUsage = m_scalesHdr ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+
     Rc<DxvkContext> dxvkCtx = ctx;
-    m_hudless = Resources::createImageResource(dxvkCtx, "Frame Warp HUD-less", m_backbufferExtent, info.format,
-                                               1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, 0);
-    m_backbufferCopy = Resources::createImageResource(dxvkCtx, "Frame Warp back buffer", m_backbufferExtent, info.format,
-                                                      1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, 0);
+    m_hudless = Resources::createImageResource(dxvkCtx, "Frame Warp HUD-less", m_backbufferExtent, copyFormat,
+                                               1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, copyUsage);
+    m_backbufferCopy = Resources::createImageResource(dxvkCtx, "Frame Warp back buffer", m_backbufferExtent, copyFormat,
+                                                      1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, copyUsage);
     m_uiColorAlpha = Resources::createImageResource(dxvkCtx, "Frame Warp UI alpha", m_backbufferExtent, VK_FORMAT_R8G8B8A8_UNORM);
     m_output = Resources::createImageResource(dxvkCtx, "Frame Warp output", m_backbufferExtent, outputFormat);
 
@@ -822,7 +842,10 @@ namespace dxvk {
     m_warpedMarker = Resources::Resource();
 
     Logger::info(str::format("[Frame Warp] Created resources for a ", m_backbufferExtent.width, "x", m_backbufferExtent.height,
-                             " back buffer, output format ", outputFormat, "."));
+                             " back buffer, output format ", outputFormat,
+                             m_scalesHdr
+                               ? ", with the HDR picture scaled into 0 to 1 for the warp."
+                               : "."));
     return true;
   }
 
@@ -890,6 +913,22 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, 1);
   }
 
+  void RtxFrameWarp::dispatchScale(RtxContext* ctx, const Resources::Resource& image, float scale) {
+    ScopedGpuProfileZone(ctx, "Frame Warp HDR Scale");
+
+    FrameWarpScaleArgs args = {};
+    args.resolution.x = m_backbufferExtent.width;
+    args.resolution.y = m_backbufferExtent.height;
+    args.scale = scale;
+
+    ctx->bindResourceView(FRAME_WARP_SCALE_IMAGE_INPUT_OUTPUT, image.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, FrameWarpScaleShader::getShader());
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    const VkExtent3D workgroups = util::computeBlockCount(m_backbufferExtent, VkExtent3D { 16, 16, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, 1);
+  }
+
   void RtxFrameWarp::ensureUnrenderedResources(RtxContext* ctx) {
     if (m_marker.image != nullptr) {
       return;
@@ -928,6 +967,7 @@ namespace dxvk {
     args.maskResolution.y = hasMask ? noWarpMaskExtent.height : 0;
     args.sameColor = kSameColor;
     args.maxSourceMissPixels = kMaxSourceMissPixels;
+    args.hudlessScale = m_scalesHdr ? kHdrRangeScale : 1.0f;
 
     ctx->bindResourceBuffer(FRAME_WARP_UNRENDERED_MATRICES, DxvkBufferSlice(matrices, 0, kTurnMatricesSize));
     ctx->bindResourceView(FRAME_WARP_UNRENDERED_HUDLESS, m_hudless.view, nullptr);
@@ -1142,6 +1182,11 @@ namespace dxvk {
       copyWholeImage(ctx, m_backbufferCopy.image, backbufferImage);
       dispatchUiAlpha(ctx);
 
+      if (m_scalesHdr) {
+        dispatchScale(ctx, m_hudless, 1.0f / kHdrRangeScale);
+        dispatchScale(ctx, m_backbufferCopy, 1.0f / kHdrRangeScale);
+      }
+
       if (showsUnrendered) {
         ensureUnrenderedResources(ctx);
       }
@@ -1150,17 +1195,6 @@ namespace dxvk {
     const Matrix4d& renderedWorldToView = camera.getWorldToView();
     const Matrix4d& viewToClip = camera.getViewToProjection();
 
-    // A gated warp takes its turn from the gate thread's matrix buffer, which the runtime reads in place of this camera.
-    const Matrix4d targetWorldToView =
-      frameWarp::turnedWorldToView(renderedWorldToView, camera.getViewToWorld(), camera.isLHS(), axes.up, heading, pitch);
-
-    float targetWorldToViewData[16];
-    float renderedWorldToViewData[16];
-    float viewToClipData[16];
-    toNgxMatrix(targetWorldToViewData, targetWorldToView);
-    toNgxMatrix(renderedWorldToViewData, renderedWorldToView);
-    toNgxMatrix(viewToClipData, viewToClip);
-
     NGXLatewarpContext::Inputs inputs;
     inputs.hudlessColor = m_hudless.view;
     inputs.backbuffer = m_backbufferCopy.view;
@@ -1168,16 +1202,22 @@ namespace dxvk {
     inputs.depth = scene.depth;
     inputs.depthExtent = scene.renderExtent;
     inputs.depthInverted = scene.depthReversed;
+    camera.getJittering(inputs.jitter);
     if (maskFirstPerson()) {
       inputs.noWarpMask = scene.firstPersonMask;
       inputs.noWarpMaskExtent = scene.renderExtent;
     }
     inputs.output = m_output.view;
-    inputs.targetWorldToView = targetWorldToViewData;
-    inputs.targetViewToClip = viewToClipData;
-    inputs.renderedWorldToView = renderedWorldToViewData;
-    inputs.renderedViewToClip = viewToClipData;
+    inputs.frameId = uint32_t(reflexFrameId);
 
+    // These hand the runtime the cameras themselves when the recorded matrix buffer cannot hold the turn.
+    float targetWorldToViewData[16];
+    float renderedWorldToViewData[16];
+    float viewToClipData[16];
+
+    // The runtime reads the turn from a matrix buffer as the GPU runs the warp.
+    // The gate thread writes a gated warp's turn there. Any other turn is known now, and its write is recorded ahead of the warp.
+    Rc<DxvkBuffer> turnMatrices;
     if (gated) {
       // The frame so far goes to the GPU and tells the gate thread when it is done.
       // The warp waits for the gate thread, which writes the camera into the matrix buffer as late as it can.
@@ -1200,6 +1240,7 @@ namespace dxvk {
       job.debugPitch = debugPitch;
       job.logTurn = logsFrames;
       job.reflexFrameId = reflexFrameId;
+      turnMatrices = job.matrixBuffer;
       inputs.matrixBuffer = job.matrixBuffer;
       m_gate->push(std::move(job));
 
@@ -1207,6 +1248,37 @@ namespace dxvk {
       barriers.accessMemory(VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
       ctx->getCommandList()->trackResource<DxvkAccess::Read>(inputs.matrixBuffer);
+    } else {
+      if (m_recordedMatrices == nullptr) {
+        DxvkBufferCreateInfo info = {};
+        // Writing the whole of a small buffer can move it to new memory.
+        // Writing part of it keeps the turn at the start of the allocation, where the runtime looks for it.
+        info.size = 2 * kTurnMatricesSize;
+        info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        m_recordedMatrices = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                    DxvkMemoryStats::Category::RTXBuffer, "Frame Warp recorded matrices");
+      }
+
+      const Matrix4d targetWorldToView =
+        frameWarp::turnedWorldToView(renderedWorldToView, camera.getViewToWorld(), camera.isLHS(), axes.up, heading, pitch);
+      turnMatrices = m_recordedMatrices;
+      publishCameras(frameWarp::makeCameraData(renderedWorldToView, targetWorldToView, viewToClip), turnMatrices, ctx);
+
+      // The runtime takes the buffer's address from its handle.
+      if (turnMatrices->getSliceHandle().offset == 0) {
+        inputs.matrixBuffer = turnMatrices;
+      } else {
+        ONCE(Logger::warn("[Frame Warp] The recorded matrix buffer does not start its allocation, so the runtime is handed the cameras directly."));
+        frameWarp::toNgxMatrix(targetWorldToViewData, targetWorldToView);
+        frameWarp::toNgxMatrix(renderedWorldToViewData, renderedWorldToView);
+        frameWarp::toNgxMatrix(viewToClipData, viewToClip);
+        inputs.targetWorldToView = targetWorldToViewData;
+        inputs.targetViewToClip = viewToClipData;
+        inputs.renderedWorldToView = renderedWorldToViewData;
+        inputs.renderedViewToClip = viewToClipData;
+      }
     }
 
     // To show the unrendered areas, the runtime also warps the marker picture, as it warps the frame.
@@ -1261,7 +1333,6 @@ namespace dxvk {
         markerInputs.hudlessColor = m_marker.view;
         markerInputs.backbuffer = m_marker.view;
         markerInputs.output = m_warpedMarker.view;
-        markerInputs.repeatsFrame = true;
         evaluated = m_feature->evaluate(ctx, markerInputs);
       }
     }
@@ -1293,6 +1364,13 @@ namespace dxvk {
                            image->info().layout, image->info().stages, image->info().access);
       ctx->getCommandList()->trackResource<DxvkAccess::Write>(image);
     }
+
+    // The next frame's write of a recorded turn has to wait for the runtime's read.
+    if (!gated && inputs.matrixBuffer != nullptr) {
+      barriers.accessBuffer(inputs.matrixBuffer->getSliceHandle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                            inputs.matrixBuffer->info().stages, inputs.matrixBuffer->info().access);
+      ctx->getCommandList()->trackResource<DxvkAccess::Read>(inputs.matrixBuffer);
+    }
     barriers.recordCommands(ctx->getCommandList());
 
     if (!evaluated) {
@@ -1300,28 +1378,13 @@ namespace dxvk {
       return;
     }
 
+    if (m_scalesHdr) {
+      dispatchScale(ctx, m_output, kHdrRangeScale);
+    }
+
     if (showsUnrendered) {
-      // The pass needs the turn the warp ran with. The gate thread wrote a gated warp's into its matrix buffer.
-      // Otherwise the turn is known here, and goes into a buffer of this frame's own.
-      Rc<DxvkBuffer> matrices = inputs.matrixBuffer;
-      if (matrices == nullptr) {
-        if (m_recordedMatrices == nullptr) {
-          DxvkBufferCreateInfo info = {};
-          info.size = kTurnMatricesSize;
-          info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-          info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-          info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-          m_recordedMatrices = m_device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                                                      DxvkMemoryStats::Category::RTXBuffer, "Frame Warp recorded matrices");
-        }
-
-        float turnMatrices[32];
-        writeTurnMatrices(turnMatrices, viewToClip, renderedWorldToView, targetWorldToView);
-        ctx->updateBuffer(m_recordedMatrices, 0, sizeof(turnMatrices), turnMatrices);
-        matrices = m_recordedMatrices;
-      }
-
-      dispatchUnrendered(ctx, matrices, inputs.noWarpMask, inputs.noWarpMaskExtent);
+      // The pass reads the turn the warp ran with from the buffer it was published to.
+      dispatchUnrendered(ctx, turnMatrices, inputs.noWarpMask, inputs.noWarpMaskExtent);
     }
 
     {
@@ -1343,8 +1406,14 @@ namespace dxvk {
 
   void RtxFrameWarp::showImguiUserSettings() {
     ImGui::BeginDisabled(!m_device->getCommon()->metaNGXContext().supportsLatewarp());
-    RemixGui::Checkbox("NVIDIA Reflex Frame Warp", &enableObject());
+    // The option takes its new value after the frame, so a change made now turns it to the opposite of its current value.
+    const bool switchedOn = RemixGui::Checkbox("NVIDIA Reflex Frame Warp", &enableObject()) && !enable();
     ImGui::EndDisabled();
+
+    // Frame Warp keeps Reflex on, so the Reflex setting is turned on with it to show the mode that runs.
+    if (switchedOn && m_device->getCommon()->metaReflex().reflexInitialized() && RtxOptions::reflexMode() == ReflexMode::None) {
+      RtxOptions::reflexMode.setDeferred(ReflexMode::LowLatency);
+    }
   }
 
   void RtxFrameWarp::showImguiSettings() {

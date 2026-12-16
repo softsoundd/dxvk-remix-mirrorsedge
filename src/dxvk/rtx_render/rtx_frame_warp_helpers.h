@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "../../util/util_matrix.h"
@@ -184,6 +185,61 @@ namespace dxvk {
                                 1.0);
 
       return worldToView * inverseTurn;
+    }
+
+    // Holds the cameras of a warp in the order of the four matrices in NVIDIA Streamline's sl::ReflexCameraData.
+    // The first two are the camera the frame is turned to, and the last two the camera it was drawn with.
+    // These matrices multiply column vectors and are stored by column, which is how Streamline's row-vector matrices lie in memory.
+    // See documentation/FrameWarp.md, "NVIDIA's SDK".
+    struct CameraData {
+      Matrix4d worldToView;
+      Matrix4d viewToClip;
+      Matrix4d prevRenderedWorldToView;
+      Matrix4d prevRenderedViewToClip;
+    };
+
+    // Returns the cameras of a warp that turns a frame drawn with renderedWorldToView to targetWorldToView.
+    // A turn keeps the frame's projection.
+    inline CameraData makeCameraData(const Matrix4d& renderedWorldToView, const Matrix4d& targetWorldToView, const Matrix4d& viewToClip) {
+      CameraData cameras;
+      cameras.worldToView = targetWorldToView;
+      cameras.viewToClip = viewToClip;
+      cameras.prevRenderedWorldToView = renderedWorldToView;
+      cameras.prevRenderedViewToClip = viewToClip;
+      return cameras;
+    }
+
+    // Stores a matrix as NGX takes it, row-major with row vectors, which is the column-major storage of these column-vector matrices.
+    inline void toNgxMatrix(float* pOut, const Matrix4d& matrix) {
+      const Matrix4 single(matrix);
+      static_assert(sizeof(single) == 16 * sizeof(float));
+      std::memcpy(pOut, &single, sizeof(single));
+    }
+
+    // The runtime reads a warp's turn from Latewarp.MatrixBuffer as two matrices of 16 floats.
+    // The first, M, takes the clip space of the camera the frame is turned to into that of the camera it was drawn with.
+    // The second is the inverse of M.
+    constexpr uint32_t kTurnMatrixFloats = 32;
+
+    // Writes the turn between the cameras as Latewarp.MatrixBuffer holds it.
+    // The runtime reads the buffer as it is, so a turn that is not finite or has no inverse is written as none.
+    inline void writeTurnMatrices(const CameraData& cameras, float* pOut) {
+      const Matrix4d targetToRendered = cameras.prevRenderedViewToClip * cameras.prevRenderedWorldToView *
+                                        inverse(cameras.worldToView) * inverse(cameras.viewToClip);
+      std::array<float, kTurnMatrixFloats> matrices;
+      bool valid = determinant(targetToRendered) != 0.0;
+      if (valid) {
+        toNgxMatrix(matrices.data(), targetToRendered);
+        toNgxMatrix(matrices.data() + 16, inverse(targetToRendered));
+        valid = std::all_of(matrices.begin(), matrices.end(), [](float value) { return std::isfinite(value); });
+      }
+
+      if (!valid) {
+        toNgxMatrix(matrices.data(), Matrix4d());
+        toNgxMatrix(matrices.data() + 16, Matrix4d());
+      }
+
+      std::memcpy(pOut, matrices.data(), sizeof(matrices));
     }
 
     // Measures how far one mouse count turns the camera about one axis, from the frames the game drew.

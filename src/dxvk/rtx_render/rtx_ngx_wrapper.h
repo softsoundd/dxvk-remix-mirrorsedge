@@ -424,16 +424,21 @@ namespace dxvk {
       // Written as a storage image.
       Rc<DxvkImageView> output;
       bool depthInverted = false;
-      // Each points to 16 floats, row-major with row vectors, as clip = position * worldToView * viewToClip.
+      // Holds the sub-pixel jitter the depth and the no-warp mask were drawn with, in pixels, as DLSS takes it.
+      float jitter[2] = { 0.0f, 0.0f };
+      // Warping another picture by the same turn repeats the frame's ID.
+      uint32_t frameId = 0;
+      // The GPU reads the turn from the first 128 bytes of this buffer as it runs.
+      // The runtime takes the buffer's address from its handle, so the buffer has to start its allocation.
+      Rc<DxvkBuffer> matrixBuffer;
+
+      // These stand in for the buffer when it is not set. Each points to 16 floats, row-major with row vectors,
+      // as clip = position * worldToView * viewToClip.
       // The target camera is the one the picture is turned to, and the rendered camera is the one it was drawn with.
       const float* targetWorldToView = nullptr;
       const float* targetViewToClip = nullptr;
       const float* renderedWorldToView = nullptr;
       const float* renderedViewToClip = nullptr;
-      // When set, the GPU reads both cameras from this 128-byte buffer as it runs, in place of the matrices above.
-      Rc<DxvkBuffer> matrixBuffer;
-      // Set to warp other pictures by the frame that was evaluated last, which keeps that frame's ID.
-      bool repeatsFrame = false;
     };
 
     // Creates the feature for an output of this size, and returns whether that worked.
@@ -465,7 +470,6 @@ namespace dxvk {
   private:
     NVSDK_NGX_Handle* m_feature = nullptr;
     uint32_t m_lastResult = 0;
-    uint32_t m_frameId = 0;
     // NGX copies the cameras from these during the evaluate call.
     float m_matrices[4][16] = {};
   };

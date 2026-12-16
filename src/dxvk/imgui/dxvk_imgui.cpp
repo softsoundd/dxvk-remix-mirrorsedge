@@ -1911,10 +1911,15 @@ namespace dxvk {
     // Display Reflex mode selector
 
     {
-      bool disableReflexUI = ctx->isDLFGEnabled();
+      const bool frameWarpKeepsReflexOn = m_device->getCommon()->metaFrameWarp().isActive();
+      bool disableReflexUI = ctx->isDLFGEnabled() || frameWarpKeepsReflexOn;
       ImGui::BeginDisabled(disableReflexUI);
       reflexModeCombo.getKey(&RtxOptions::reflexModeObject());
       ImGui::EndDisabled();
+
+      if (frameWarpKeepsReflexOn) {
+        ImGui::TextWrapped("Frame Warp keeps Reflex on.");
+      }
     }
 
     // Add a button to toggle the Reflex latency stats Window if requested

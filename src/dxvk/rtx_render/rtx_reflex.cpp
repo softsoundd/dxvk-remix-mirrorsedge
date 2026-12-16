@@ -606,7 +606,13 @@ namespace dxvk {
 
     // Check the current Reflex Mode
 
-    const auto newMode = RtxOptions::reflexMode();
+    ReflexMode newMode = RtxOptions::reflexMode();
+
+    // Frame Warp keeps the low latency mode on. See documentation/FrameWarp.md, "Turning it on".
+    const bool keptOnByFrameWarp = newMode == ReflexMode::None && m_device->getCommon()->metaFrameWarp().isActive();
+    if (keptOnByFrameWarp) {
+      newMode = ReflexMode::LowLatency;
+    }
 
     if (newMode == m_currentReflexMode) {
       return;
@@ -619,6 +625,8 @@ namespace dxvk {
     // Note: No framerate limit.
     sleepParams.minimumIntervalUs = 0;
 
+    const char* modeName = "off";
+
     switch (newMode) {
     case ReflexMode::None:
       sleepParams.bLowLatencyMode = false;
@@ -627,10 +635,12 @@ namespace dxvk {
     case ReflexMode::LowLatency:
       sleepParams.bLowLatencyMode = true;
       sleepParams.bLowLatencyBoost = false;
+      modeName = "on";
       break;
     case ReflexMode::LowLatencyBoost:
       sleepParams.bLowLatencyMode = true;
       sleepParams.bLowLatencyBoost = true;
+      modeName = "on with boost";
       break;
     }
 
@@ -643,6 +653,8 @@ namespace dxvk {
       // again the next time this function is called. This may not be a good idea however if the mode refuses to be set
       // as it will just attempt to be set every frame which may be wasteful, instead just log a warning and allow the user to
       // try to set the mode to something else.
+    } else {
+      Logger::info(str::format("Reflex low latency mode ", modeName, keptOnByFrameWarp ? ", which Frame Warp keeps on." : "."));
     }
 
     m_currentReflexMode = newMode;

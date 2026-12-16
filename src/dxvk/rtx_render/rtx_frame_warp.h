@@ -138,7 +138,7 @@ namespace dxvk {
 
     RTX_OPTION("rtx.frameWarp", bool, enable, false,
                "Turns each finished frame to the latest mouse position just before it is shown, so camera turns reach the screen sooner. Clicks and movement are unchanged.\n"
-               "Needs nvngx_latewarp.dll next to the runtime, and stays off while frame generation is on.");
+               "Keeps Reflex on. Needs nvngx_latewarp.dll next to the runtime, and stays off while frame generation is on.");
     RTX_OPTION("rtx.frameWarp", bool, followMouse, true,
                "Warps by mouse movement the game has not read yet. When disabled, only the debug yaw and pitch apply.");
     RTX_OPTION("rtx.frameWarp", bool, lateCamera, true,
@@ -197,6 +197,8 @@ namespace dxvk {
     // Returns false when NGX refuses it.
     bool ensureFeature(RtxContext* ctx, const VkExtent2D& extent);
     void dispatchUiAlpha(RtxContext* ctx);
+    // Multiplies the color of one of the warp's pictures by the scale, in place.
+    void dispatchScale(RtxContext* ctx, const Resources::Resource& image, float scale);
     // Makes the marker pictures for rtx.frameWarp.debugShowUnrendered, once for each back buffer size.
     void ensureUnrenderedResources(RtxContext* ctx);
     // Paints white the areas of the warped frame that the game never drew, and the pixels the runtime filled in the warped marker.
@@ -227,7 +229,8 @@ namespace dxvk {
     // Set when NGX refused the feature. A new back buffer size tries again.
     bool m_featureFailed = false;
 
-    // These hold the back buffer from before the game drew its UI, and the finished back buffer, both in its format.
+    // These hold the back buffer from before the game drew its UI, and the finished back buffer.
+    // They are in the back buffer's format, or in the output's while an HDR picture is scaled for the warp.
     Resources::Resource m_hudless;
     Resources::Resource m_backbufferCopy;
 
@@ -238,11 +241,14 @@ namespace dxvk {
     // A warped pixel that kept its place is one the runtime filled, and any other tells which pixel the runtime warps there.
     Resources::Resource m_marker;
     Resources::Resource m_warpedMarker;
-    // Holds the turn of a frame warped without the gate, for the pass that shows the unrendered areas.
+    // Holds the turn of a frame warped without the gate, which the runtime and the pass that shows the unrendered areas read.
     // A gated frame's turn is in the gate's matrix buffer.
     Rc<DxvkBuffer> m_recordedMatrices;
     VkFormat m_backbufferFormat = VK_FORMAT_UNDEFINED;
     VkExtent3D m_backbufferExtent = { 0, 0, 0 };
+
+    // Set while the back buffer's format holds HDR values. The warp's pictures are then scaled into 0 to 1 for the runtime.
+    bool m_scalesHdr = false;
 
     // Holds the frame the HUD-less copy was taken on, which the warp checks against its own.
     uint32_t m_hudlessFrameId = kInvalidFrameIndex;

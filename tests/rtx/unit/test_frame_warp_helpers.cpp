@@ -23,8 +23,10 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -271,6 +273,92 @@ namespace {
         expectNear(wrappedAngle(angles.rightHeading - 1.0 - kPi / 2.0), 0.0, 1e-10, "the yaw of a camera that looks straight up");
       }
     }
+  }
+
+  // Returns a perspective projection to clip space with depth from 0 to 1, looking along +Z when left-handed and along -Z otherwise.
+  Matrix4d viewToClipWith(double focalX, double focalY, bool isLHS) {
+    const double nearPlane = 10.0;
+    const double farPlane = 100000.0;
+    const double forward = isLHS ? 1.0 : -1.0;
+    Matrix4d viewToClip(0.0);
+    viewToClip[0][0] = focalX;
+    viewToClip[1][1] = focalY;
+    viewToClip[2][2] = forward * farPlane / (farPlane - nearPlane);
+    viewToClip[2][3] = forward;
+    viewToClip[3][2] = -nearPlane * farPlane / (farPlane - nearPlane);
+    return viewToClip;
+  }
+
+  // Reads one of the matrices writeTurnMatrices writes.
+  Matrix4d turnMatrixAt(const float* pData) {
+    Matrix4 single;
+    std::memcpy(&single, pData, sizeof(single));
+    return Matrix4d(single);
+  }
+
+  void expectIdentity(const Matrix4d& matrix, double tolerance, const std::string& label) {
+    for (uint32_t i = 0; i < 4; i++) {
+      for (uint32_t j = 0; j < 4; j++) {
+        expectNear(matrix[i][j], i == j ? 1.0 : 0.0, tolerance, label);
+      }
+    }
+  }
+
+  // Expects the matrices writeTurnMatrices wrote to hold no turn, with M and its inverse both identity matrices.
+  void expectNoTurn(const float* pMatrices, const std::string& label) {
+    expectIdentity(turnMatrixAt(pMatrices), 1e-6, label);
+    expectIdentity(turnMatrixAt(pMatrices + 16), 1e-6, label);
+  }
+
+  // The warp's matrix buffer holds M, which takes the turned camera's clip space into the drawn camera's, and then the inverse of M.
+  void testTurnMatrices() {
+    std::cout << "  testTurnMatrices" << std::endl;
+
+    const Vector3d position(18913.0, -3713.0, 8420.0);
+    const double focalX = 1.2;
+    const double focalY = 2.1;
+    float matrices[kTurnMatrixFloats];
+
+    for (const bool zUp : { true, false }) {
+      const WorldAxes axes = worldAxes(zUp);
+      for (const bool isLHS : { true, false }) {
+        const Matrix4d viewToWorld = viewToWorldAt(0.7, 0.0, position, axes, isLHS);
+        const Matrix4d worldToView = inverse(viewToWorld);
+        const Matrix4d viewToClip = viewToClipWith(focalX, focalY, isLHS);
+
+        writeTurnMatrices(makeCameraData(worldToView, worldToView, viewToClip), matrices);
+        expectNoTurn(matrices, "the turn from a camera to itself");
+
+        // The centre of the turned camera's picture lands where the drawn camera sees the direction the turned camera looks.
+        const double yaw = 10.0 * kDegrees;
+        const Matrix4d targetWorldToView = turnedWorldToView(worldToView, viewToWorld, isLHS, axes.up, yaw, 0.0);
+        writeTurnMatrices(makeCameraData(worldToView, targetWorldToView, viewToClip), matrices);
+        const Matrix4d targetToRendered = turnMatrixAt(matrices);
+        const Matrix4d renderedToTarget = turnMatrixAt(matrices + 16);
+
+        const double distance = 500.0;
+        const Vector3d lookedAt = position + cameraForward(inverse(targetWorldToView), isLHS) * distance;
+        const Vector4d seen = viewToClip * worldToView * Vector4d(lookedAt, 1.0);
+        const Vector4d centre = targetToRendered * (viewToClip * Vector4d(0.0, 0.0, isLHS ? distance : -distance, 1.0));
+        expectNear(centre.x / centre.w, seen.x / seen.w, 1e-5, "where across the drawn picture the turned camera's centre lands");
+        expectNear(centre.y / centre.w, seen.y / seen.w, 1e-5, "where up the drawn picture the turned camera's centre lands");
+        expectNear(std::abs(centre.x / centre.w), focalX * std::tan(yaw), 1e-5, "how far a yaw moves the turned camera's centre");
+        expectNear(centre.y / centre.w, 0.0, 1e-5, "how far a yaw moves the turned camera's centre up or down");
+
+        expectIdentity(renderedToTarget * targetToRendered, 1e-5, "the second matrix times the first");
+      }
+    }
+
+    // The runtime reads the buffer as it is, so a turn that is not finite or has no inverse is written as none.
+    const WorldAxes axes = worldAxes(true);
+    const Matrix4d worldToView = inverse(viewToWorldAt(0.7, 0.0, position, axes, true));
+    Matrix4d brokenWorldToView = worldToView;
+    brokenWorldToView[3][0] = std::numeric_limits<double>::quiet_NaN();
+    writeTurnMatrices(makeCameraData(worldToView, brokenWorldToView, viewToClipWith(focalX, focalY, true)), matrices);
+    expectNoTurn(matrices, "a turn to a camera that is not finite");
+
+    writeTurnMatrices(makeCameraData(worldToView, worldToView, Matrix4d(0.0)), matrices);
+    expectNoTurn(matrices, "a turn through a projection without an inverse");
   }
 
   void testAxisMeasure() {
@@ -1736,6 +1824,7 @@ int main() {
     testWorldAxes();
     testCameraAngles();
     testTurnedWorldToView();
+    testTurnMatrices();
     testAxisMeasure();
     testAxisMeasureAgreement();
     testStillCamera();

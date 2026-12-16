@@ -33,7 +33,7 @@ rtx.frameWarp.enable = True
 
 In the developer menu, the status line under the checkbox says what Frame Warp is doing, and the line below it says how much sooner camera turns reach the screen, as [What to expect](#what-to-expect) describes. When the checkbox is greyed out, the developer menu gives the reason below it, such as the runtime not being found or NGX not supporting the feature.
 
-Keep Reflex on. Frame Warp only makes up for the delay of camera turns, and Reflex still shortens the delay of everything else. Reflex also keeps each frame younger when it is shown, so the warps are smaller.
+Frame Warp keeps Reflex on, as NVIDIA's own integration of it does. Turning Frame Warp on in the menu sets Reflex to Enabled if it was Disabled, and the Reflex setting is greyed out while Frame Warp is on. If Reflex is set to Disabled some other way, such as in `rtx.conf` or by the DLSS preset Off, it runs as Enabled while Frame Warp is on. Frame Warp only makes up for the delay of camera turns, and Reflex still shortens the delay of everything else. Reflex also keeps each frame younger when it is shown, so the warps are smaller.
 
 Frame Warp does not run with DLSS Frame Generation or AMD FSR Frame Generation. While either is on, Frame Warp stays off and its status says so.
 
@@ -45,7 +45,7 @@ Mirror's Edge turns the camera sideways 0.4 times as far once it is pitched more
 
 A turn reveals a strip at the edge of the screen that the frame never drew. NVIDIA's runtime fills it from the frame as it was drawn, which shows as a dithered seam on the side you turn toward. The strip is wider for faster turns and lower frame rates. Input Delay narrows it, for less of a latency gain. To see how much of each frame is filled this way, turn on "Show Unrendered Areas in White" under Frame Warp Diagnostics, which paints the filled pixels white.
 
-The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on.
+The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on. With HDR output, the warped frame keeps the highlights brighter than the game's white.
 
 These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the game's 62 fps cap with Reflex on. Each is the time from an injected mouse movement to the first change on screen, over 120 movements, or 240 for the default.
 
@@ -56,7 +56,7 @@ These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the g
 | On, reading the mouse when the GPU reaches the warp, the default | 9.5 ms | 10.1 ms |
 | On, the default with an Input Delay of 5 ms | 14.5 ms | 14.7 ms |
 
-At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more.
+At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more. With HDR output, scaling the picture for the warp, as [How it works](#how-it-works) describes, adds about 0.13 ms.
 
 Turns also step more evenly with Frame Warp on. The game draws each frame with the mouse reports it had taken by its read, and the time from that read to the screen varies a little from frame to frame, so the steps of a steady pan do too. The warp turns each frame to where the mouse is as the GPU reaches the warp, placed between its reports. In the same setup, over injected pans at 400 to 6000 counts a second from mice reporting 125 to 8000 times a second, the steps of a pan were uneven by 5.7% of a step with Frame Warp off and by 1.5% with it on, as a root mean square. [The frame log](#the-frame-log) holds what that is measured from.
 
@@ -110,7 +110,11 @@ The warp runs once a frame, from `D3D9Rtx::EndFrame`, after Remix has finished t
 
 The runtime writes a storage image in the back buffer's format, or in RGBA16F when that format cannot be a storage image, and Remix copies it back into the back buffer.
 
-NGX takes its matrices as Direct3D does, row-major and multiplying row vectors. Remix's matrices are column-major and multiply column vectors, which gives the same layout in memory, so they are copied as they are.
+With the back buffer among its inputs, as Remix gives it, the runtime clamps every pixel it moves to the range 0 to 1. With HDR output, the back buffer holds the picture in 16-bit float with the game's white at 1 and the highlights above it, so the clamp would hold every highlight at the game's white. For a back buffer in a float format, `frame_warp_scale.comp.slang` divides both copies by 16 before the warp, after the UI alpha is made, and multiplies the warped frame by 16 after it. A power of two scales a float exactly. With 16, a highlight stays below 1 up to about 35,000 nits, even at the lowest game white of 80 nits.
+
+The runtime reads each frame's turn from `Latewarp.MatrixBuffer` as the GPU runs the warp, as NVIDIA's own integration has it. The buffer holds M, which takes the clip space of the camera the frame is turned to into that of the camera it was drawn with, and then the inverse of M: 128 bytes in all. `frameWarp::writeTurnMatrices` writes it from the two cameras, which `frameWarp::CameraData` holds in the order of Streamline's `sl::ReflexCameraData`. A turn that is not finite or has no inverse is written as none. The runtime does the same with a turn that is not finite when it is handed the cameras directly. NGX takes its matrices as Direct3D does, row-major and multiplying row vectors. Remix's matrices are column-major and multiply column vectors, which gives the same layout in memory, so they are copied as they are.
+
+Remix also passes the frame's sub-pixel jitter, as DLSS gets it, and the Reflex frame ID as `Latewarp.FrameID`. The depth and the first person mask are drawn with the jitter, and while the jitter is not zero the runtime samples the no-warp mask more widely.
 
 ### Following the mouse
 
@@ -150,11 +154,13 @@ The frame on screen shows its camera plus its turn. For a steady pan, fit a stra
 The CS thread records the warp before the GPU has drawn the frame, so the mouse keeps moving for several milliseconds before the warp runs. With `rtx.frameWarp.lateCamera` on, the mouse is read when the GPU reaches the warp instead.
 
 1. `RtxFrameWarp::apply` records the copies of the back buffer and the UI alpha pass. It then submits the command list with a signal of the "inputs ready" timeline semaphore to a new value, N.
-2. The NGX evaluation and the copy back go into the next command list, which waits for the gate semaphore to reach N. The evaluation reads its matrices from `Latewarp.MatrixBuffer` rather than from host parameters. The buffer is 128 bytes of host-visible memory, one of a ring of four. A barrier from host writes to compute reads makes the gate thread's write visible.
-3. `RtxFrameWarpGate` runs a thread that waits for "inputs ready" to reach N, reads the mouse and turns the camera. It writes M, which takes the target camera's clip space to the drawn camera's, and the inverse of M into the buffer. It then signals the gate from the host, and the GPU runs the warp.
-4. When the GPU has not reached the warp 50 ms after the gate thread started waiting for it, the watchdog writes the camera as it stands and opens the gate, so a stalled frame cannot hold the GPU. When Remix shuts down, the thread opens every gate still pending.
+2. The NGX evaluation and the copy back go into the next command list, which waits for the gate semaphore to reach N. The evaluation's matrix buffer is 128 bytes of host-visible memory, one of a ring of four. A barrier from host writes to compute reads makes the gate thread's write visible.
+3. `RtxFrameWarpGate` runs a thread that waits for "inputs ready" to reach N, reads the mouse and turns the camera. It writes the turn into the buffer through `publishCameras`, then signals the gate from the host, and the GPU runs the warp. The thread runs at high priority, because the GPU idles at the gate until it wakes.
+4. When the GPU has not reached the warp 100 ms after the gate thread started waiting for it, the watchdog writes the camera as it stands and opens the gate, so a stalled frame cannot hold the GPU. NVIDIA's own integration opens its gate after the same time without a camera. When Remix shuts down, the thread opens every gate still pending.
 
-In Mirror's Edge at 62 fps, this took 1.5 ms off the mean latency, compared with reading the mouse when the frame is recorded. It left the GPU idle for about 0.1 ms a frame.
+Without the late camera, the CS thread knows the turn when it records the warp. It records the turn's write into a buffer of its own, ahead of the warp, through the same `publishCameras`. The runtime reads the turn from a buffer either way, so both give the same picture for the same turn.
+
+In Mirror's Edge at 62 fps, the late camera took 1.5 ms off the mean latency, compared with reading the mouse when the frame is recorded. It left the GPU idle for about 0.1 ms a frame.
 
 ### The unrendered areas
 
@@ -165,7 +171,7 @@ The runtime moves the drawn frame's pixels whole, without blending them. Along a
 Version 310.7.0.0 of the runtime has no parameter that turns the fill off, and it draws its dither afresh on every run: two runs with the same inputs fill different pixels beside the same areas. With `rtx.frameWarp.debugShowUnrendered` on, Remix therefore has the runtime mark its own fill, and paints that white:
 
 1. After the frame, the runtime warps a second picture, the marker, by the same turn and with the same depth, UI alpha and first person mask. The marker stands in for both the HUD-less color and the back buffer. `frame_warp_marker.comp.slang` draws it once for each back buffer size, with every pixel colored by its own place: the low 12 bits of its x and of its y, spread over three 8-bit channels. A pixel of the warped marker therefore tells which pixel the runtime put there. The second run repeats the frame's `Latewarp.FrameID`.
-2. `frame_warp_unrendered.comp.slang` then runs on the warped frame. It reads the turn the warp ran with, M, from the matrix buffer the gate thread wrote. Without the late camera, `RtxFrameWarp::apply` writes the same matrices into a buffer of its own when it records the warp. M takes a pixel to the place it came from in the drawn frame. The turn keeps the camera's position, so that place is the same at any depth, and the pass needs no depth.
+2. `frame_warp_unrendered.comp.slang` then runs on the warped frame. It reads the turn the warp ran with, M, from the warp's own matrix buffer. M takes a pixel to the place it came from in the drawn frame. The turn keeps the camera's position, so that place is the same at any depth, and the pass needs no depth.
 3. A pixel that came from outside the drawn frame is painted white. So is a pixel that came from a place the first person mask covers.
 4. Elsewhere, a marker pixel that kept its own place is one the runtime filled, and the frame's pixel there is painted white. This is the white dither, which is the runtime's own draw of it for the marker.
 5. The frame's own dither falls on other pixels. Such a pixel equals the drawn frame's pixel at its place, and the pass replaces it with the HUD-less color of the pixel that the marker shows the runtime warps there.
@@ -185,3 +191,15 @@ PC latency tools time a frame from its simulation to its display through PCL Sta
 Without the late camera, the camera constructed and late warp submit markers come from the CS thread, around recording the warp. The markers go to PCL Stats only, through `RtxReflex::setLateWarpMarker`, because the driver's Vulkan Reflex markers have no late warp. Their values come from NVIDIA's newer PCL Stats header, which the one in `external/reflex` predates.
 
 The PresentMon in FrameView SDK 2.0, which the NVIDIA app's overlay uses, reads only the late warp present markers. It ties them to a DXGI present made on the thread that sent them, and measures that frame from the simulation start of the frame they name, which then replaces the frame's PC latency. Remix presents through Vulkan, so its frames are not counted. Layering on DXGI does not change that. With the Vulkan/OpenGL present method set to Prefer layered on DXGI Swapchain for `NvRemixBridge.exe`, and its flags set to Treat DXVK as Native in NVIDIA Profile Inspector, PresentMon still saw Remix's presents as Other, and latency rose by 1.5 to 3 ms. Naming a newer frame would not help at a 62 fps cap either, because the next frame's simulation starts about 10 ms after Frame Warp reads the mouse.
+
+### NVIDIA's SDK
+
+NVIDIA has not published an SDK for Frame Warp yet. Streamline 2.14.16, which is public, already has the feature, `kFeatureLatewarp`, and the call that hands it cameras: `slReflexSetCameraData` takes a frame's `sl::ReflexCameraData`, which holds the camera to turn to and the camera the frame was drawn with. NVIDIA describes its integration as warping each finished frame to the camera the game has already worked out for the next frame, from the latest input.
+
+Remix follows the same interface, so moving to the SDK changes how Remix calls the runtime and keeps the rest:
+
+- The runtime's inputs become Streamline's tagged resources and constants: the HUD-less color, the back buffer, the UI alpha, the depth and the no-warp mask, with the jitter and the depth's direction.
+- `publishCameras` is where `slReflexSetCameraData` takes the cameras, for the frame after the warped one. `frameWarp::CameraData` already holds them in its order, and Streamline works out M from them itself.
+- Remix's gate semaphore gives way to the SDK's own way of holding the warp until its camera arrives. The "inputs ready" signal stays, because it tells Remix when to read the mouse.
+
+How the camera is found stays Remix's own: the mouse model, and the read of the mouse as the GPU reaches the warp. A game running through Remix does not work out the next frame's camera for Frame Warp, so Remix takes it from the mouse.
