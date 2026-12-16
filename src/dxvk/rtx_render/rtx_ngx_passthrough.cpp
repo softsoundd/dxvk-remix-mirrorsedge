@@ -2981,6 +2981,7 @@ namespace dxvk {
     RemixGui::Checkbox("Object Velocity Debug Freeze", &objectVelocityDebugFreezeObject());
     RemixGui::Checkbox("Frame Gen HUD-less UI Input", &dlfgHudlessInputObject());
     RemixGui::Checkbox("Preview HUD-less Frame", &dlfgHudlessPreviewObject());
+    RemixGui::Checkbox("Defer Tagged Overlays", &deferTaggedOverlaysObject());
 
     int debugVisualizationValue = debugVisualization();
     if (ImGui::Combo("Debug Visualization", &debugVisualizationValue,

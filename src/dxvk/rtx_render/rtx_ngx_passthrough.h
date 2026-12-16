@@ -460,6 +460,9 @@ namespace dxvk {
     RTX_OPTION("rtx.ngxPassthrough", bool, dlfgHudlessPreview, false,
                "Diagnostic: shows the UI-free copy that Frame Generation receives instead of the finished frame. "
                "Requires Frame Generation and rtx.ngxPassthrough.dlfgHudlessInput.");
+    RTX_OPTION("rtx.ngxPassthrough", bool, deferTaggedOverlays, true,
+               "Draws the overlays listed in rtx.d3d9.deferredUiPixelShaders after Frame Generation's UI-free copy and DLSS-NR.\n"
+               "An overlay moves only when the UI-free copy, DLSS-NR or an upscaler that runs after it would otherwise include it.");
     RTX_OPTION("rtx.ngxPassthrough", bool, driveGameScreenPercentage, true,
                "Lets the Remix upscaler quality preset choose the game's effective render resolution.\n"
                "Full Resolution renders natively (DLAA for DLSS, Native AA for AMD FSR, 100% for NIS/TAA-U/XeSS);\n"

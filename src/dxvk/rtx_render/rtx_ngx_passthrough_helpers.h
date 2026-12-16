@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <vector>
@@ -147,6 +148,71 @@ namespace dxvk {
         return 0;
       }
       return uint32_t((uint64_t(filledSize) * bufferSize + viewSize / 2) / viewSize);
+    }
+
+    // Holds a rect of whole pixels, with right and bottom one past its last pixel.
+    struct PixelRect {
+      int32_t left = 0;
+      int32_t top = 0;
+      int32_t right = 0;
+      int32_t bottom = 0;
+    };
+
+    // UE3's UnScaleScreenCoords truncates the destination of the ScreenPercentage stretch onto the backbuffer.
+    // It loses fewer pixels per edge than the inverse of the view's scale, so 8 covers views down to 12.5 percent.
+    constexpr int32_t kMaxStretchShortfall = 8;
+
+    // Returns the pixels that a pre-transformed quad covers on a target, from the quad's clip-space bounds.
+    // UE3 places each quad edge half a pixel before the pixel edge it covers.
+    // The small bias keeps float error on an exact edge from rounding it down a pixel.
+    inline PixelRect quadPixelRect(float minX, float maxX, float minY, float maxY, uint32_t width, uint32_t height) {
+      const auto pixelEdge = [](float position) { return int32_t(std::floor(position + 0.5f + 0.01f)); };
+
+      PixelRect rect;
+      rect.left = pixelEdge((minX + 1.0f) * 0.5f * float(width));
+      rect.top = pixelEdge((1.0f - maxY) * 0.5f * float(height));
+      rect.right = pixelEdge((maxX + 1.0f) * 0.5f * float(width));
+      rect.bottom = pixelEdge((1.0f - minY) * 0.5f * float(height));
+      return rect;
+    }
+
+    // Returns true when a rect stops up to kMaxStretchShortfall pixels short of a target's edges without covering it.
+    // At 33.3% the ScreenPercentage stretch covers 3837x2157 at (1, 1) of a 3840x2160 backbuffer.
+    inline bool stretchMissesEdges(const PixelRect& rect, uint32_t width, uint32_t height) {
+      const int32_t targetWidth = int32_t(width);
+      const int32_t targetHeight = int32_t(height);
+      const bool coversTarget = rect.left == 0 && rect.top == 0 && rect.right == targetWidth && rect.bottom == targetHeight;
+      return !coversTarget &&
+             std::abs(rect.left) <= kMaxStretchShortfall && std::abs(rect.top) <= kMaxStretchShortfall &&
+             std::abs(targetWidth - rect.right) <= kMaxStretchShortfall &&
+             std::abs(targetHeight - rect.bottom) <= kMaxStretchShortfall;
+    }
+
+    // Returns the pixels of an image that a UE3 ScreenPositionScaleBias maps the viewport's clip space onto, clamped to the image.
+    // The layout is (scale U, scale V, offset V, offset U), and the offsets include UE3's D3D9 half-pixel centre.
+    // Returns an empty rect when the scale-bias is not finite or maps onto nothing.
+    inline PixelRect screenPositionRect(const Vector4& scaleBias, uint32_t width, uint32_t height) {
+      if (!std::isfinite(scaleBias.x) || !std::isfinite(scaleBias.y) ||
+          !std::isfinite(scaleBias.z) || !std::isfinite(scaleBias.w)) {
+        return {};
+      }
+
+      const double scaleU = std::abs(double(scaleBias.x));
+      const double scaleV = std::abs(double(scaleBias.y));
+      const int64_t left = std::llround((double(scaleBias.w) - scaleU) * width - 0.5);
+      const int64_t top = std::llround((double(scaleBias.z) - scaleV) * height - 0.5);
+      const int64_t right = std::llround((double(scaleBias.w) + scaleU) * width - 0.5);
+      const int64_t bottom = std::llround((double(scaleBias.z) + scaleV) * height - 0.5);
+      if (right <= left || bottom <= top) {
+        return {};
+      }
+
+      PixelRect rect;
+      rect.left = int32_t(std::clamp<int64_t>(left, 0, width));
+      rect.top = int32_t(std::clamp<int64_t>(top, 0, height));
+      rect.right = int32_t(std::clamp<int64_t>(right, 0, width));
+      rect.bottom = int32_t(std::clamp<int64_t>(bottom, 0, height));
+      return rect;
     }
 
     // Matches FSceneCaptureProbeReflect::CaptureScene in Mirror's Edge, from its GSceneRenderTargets.Allocate call.

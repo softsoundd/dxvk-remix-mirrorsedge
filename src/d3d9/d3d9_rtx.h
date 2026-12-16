@@ -45,6 +45,11 @@ namespace dxvk {
                     "includes the previous frame's injectRTX recording once the game runs ahead of the GPU. Same model as "
                     "current upstream DXVK. Disable to fall back to the full drain.",
                     args.flags = RtxOptionFlags::UserSetting);
+    RTX_OPTION("rtx.d3d9", fast_unordered_set, deferredUiPixelShaders, {},
+               "Pixel shader hashes of overlays to draw after Frame Generation's UI-free copy and DLSS-NR, under the game's UI, such as Mirror's Edge's sniper scope.\n"
+               "Frame Generation then holds a listed overlay still instead of warping it with the scene. Overlays the game draws before its tone mapping stay in place.\n"
+               "Leave full-screen effects out, because Frame Generation treats whatever is missing from its UI-free copy as UI and does not interpolate it.\n"
+               "[RTX NGX Passthrough][overlay] log lines give the hashes of overlay candidates. See rtx.ngxPassthrough.deferTaggedOverlays.");
 
     // Copy of the parameters issued to D3D9 on DrawXXX
     struct DrawContext {
@@ -1075,13 +1080,149 @@ namespace dxvk {
     uint32_t m_ngxHudlessLastLogFrame = 0;
 
     // Acts on the first backbuffer draw after the scene blit, while the backbuffer holds the finished pre-UI image.
-    // It records a pre-post frame's DLSS-NR, then the HUD-less copy.
+    // It records a pre-post frame's DLSS-NR and the HUD-less copy, then draws the deferred overlays.
     void maybeFinishNgxScene(const DrawContext& drawContext);
     bool ngxDrawIsBackbufferSceneComposite(const DrawContext& drawContext) const;
     // True for a backbuffer draw after this frame's scene composite that is not itself composite-shaped.
     // Nothing from there on needs retargeting.
     bool ngxDrawFollowsSceneComposite(const DrawContext& drawContext) const;
     void noteNgxHudlessCapture(NgxHudlessCaptureSite site);
+
+    // Overlays tagged in rtx.d3d9.deferredUiPixelShaders are captured where the post chain draws them,
+    // then drawn on the backbuffer after the HUD-less copy, as d3d9_rtx_ngx_overlays.cpp describes.
+
+    // Lists the render states an overlay is captured and replayed with.
+    static constexpr std::array<D3DRENDERSTATETYPE, 25> kNgxOverlayRenderStates = {
+      D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND, D3DRS_BLENDOP,
+      D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA, D3DRS_DESTBLENDALPHA, D3DRS_BLENDOPALPHA,
+      D3DRS_BLENDFACTOR,
+      D3DRS_ALPHATESTENABLE, D3DRS_ALPHAREF, D3DRS_ALPHAFUNC,
+      D3DRS_CULLMODE, D3DRS_FILLMODE, D3DRS_SHADEMODE,
+      D3DRS_COLORWRITEENABLE,
+      D3DRS_FOGENABLE,
+      D3DRS_SRGBWRITEENABLE,
+      D3DRS_SCISSORTESTENABLE,
+      D3DRS_CLIPPING, D3DRS_CLIPPLANEENABLE,
+      // These are saved and restored around the replay, which turns them off.
+      D3DRS_ZENABLE, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_STENCILENABLE,
+    };
+
+    static constexpr uint32_t kMaxNgxOverlaysPerFrame = 16;
+    static constexpr uint32_t kMaxNgxOverlayIndices = 256 * 1024;
+
+    // These cap the copied vertex bytes per overlay, across all its streams, and per frame, across all overlays.
+    static constexpr uint32_t kMaxNgxOverlayVertexBytes = 1024 * 1024;
+    static constexpr uint32_t kMaxNgxOverlayFrameVertexBytes = 8 * 1024 * 1024;
+
+    struct NgxDeferredOverlay {
+      D3DPRIMITIVETYPE primitiveType = D3DPT_TRIANGLELIST;
+      UINT primitiveCount = 0;
+      bool indexed = false;
+      uint32_t vertexCount = 0;
+
+      // Holds every stream the declaration reads, interleaved into one stream 0 for the user-pointer replay.
+      // The vertices and indices are copies, because the game may rewrite its buffers before the replay.
+      uint32_t vertexStride = 0;
+      std::vector<uint8_t> vertexData;
+      // Holds the indices rebased onto the copied vertices and widened to 32 bits.
+      std::vector<uint32_t> indexData;
+
+      // Holds the game's declaration when it reads stream 0 alone.
+      // Holds a copy with every element moved onto the interleaved stream 0 otherwise.
+      Com<IDirect3DVertexDeclaration9> replayDecl;
+      Com<D3D9VertexShader, false> vertexShader;
+      Com<D3D9PixelShader, false> pixelShader;
+
+      std::vector<Vector4> vsFloatConsts;
+      std::vector<Vector4> psFloatConsts;
+      std::vector<Vector4i> vsIntConsts;
+      std::vector<Vector4i> psIntConsts;
+      std::vector<uint32_t> vsBoolConsts;
+      std::vector<uint32_t> psBoolConsts;
+
+      struct TextureBinding {
+        uint32_t slot = 0;
+        Com<IDirect3DBaseTexture9> texture;
+        std::array<DWORD, SamplerStateCount> samplerStates = {};
+        Rc<DxvkImage> renderTargetImage;
+        // Holds the region of a scene-sized render target that the overlay's viewport samples,
+        // which the replay refreshes from the backbuffer first.
+        // Stays empty for any other texture.
+        VkRect2D sampledRect = { { 0, 0 }, { 0, 0 } };
+      };
+      std::vector<TextureBinding> textures;
+
+      std::array<DWORD, kNgxOverlayRenderStates.size()> renderStates = {};
+      // Holds the viewport and scissor the draw rasterized with, including any expansion onto an upscaled target.
+      D3DVIEWPORT9 viewport = {};
+      RECT scissorRect = {};
+      VkExtent2D renderTargetExtent = { 0, 0 };
+      // Holds the region of the render target that the scene composite puts on the backbuffer.
+      VkRect2D viewRect = { { 0, 0 }, { 0, 0 } };
+    };
+
+    // Names the outcome for a tagged or candidate overlay in the one-shot log lines.
+    enum class NgxOverlayDecision : uint8_t {
+      Deferred,
+      BeforeToneMapping,
+      NothingDownstream,
+      WorldGeometryOrDepthWrite,
+      Unsupported,
+      NoCpuVertexData,
+      NoSceneInput,
+      OverBudget,
+      Candidate,
+    };
+
+    // Holds the user-pointer data of the draw being prepared, so that an overlay drawn through DrawPrimitiveUP can be captured.
+    struct NgxUpDrawData {
+      const uint8_t* pVertices = nullptr;
+      uint32_t vertexBytes = 0;
+      uint32_t vertexStride = 0;
+      const uint8_t* pIndices = nullptr;
+      uint32_t indexBytes = 0;
+      bool indices32 = false;
+    };
+    const NgxUpDrawData* m_pNgxUpDraw = nullptr;
+
+    std::vector<NgxDeferredOverlay> m_ngxDeferredOverlays;
+    uint32_t m_ngxDeferredOverlayVertexBytes = 0;
+    // Set while replayed overlays draw, which skip the per-draw passthrough work.
+    bool m_replayingNgxOverlays = false;
+    // True once this frame's deferred overlays were drawn. Overlays after that draw in place.
+    bool m_ngxOverlaysReplayedThisFrame = false;
+    // True once this frame's tone mapping has drawn.
+    // UE3 draws the post-process effects after it on display colour, so they look the same replayed on the backbuffer.
+    bool m_ngxDisplayTransformDrawnThisFrame = false;
+
+    // These hold the viewport and draw index of the frame's first opaque backbuffer draw that samples a render target,
+    // which composites the scene.
+    D3DVIEWPORT9 m_ngxSceneCompositeViewport = {};
+    uint32_t m_ngxSceneCompositeDraw = 0;
+    bool m_ngxSceneCompositeViewportValid = false;
+
+    // Holds the logged overlay decisions, each a pixel shader hash mixed with its decision.
+    fast_unordered_set m_ngxOverlayLoggedDecisions;
+
+    void noteNgxDisplayTransform(const DrawContext& drawContext);
+    void noteNgxSceneComposite(const DrawContext& drawContext);
+    // Returns true when the bound draw was captured as a deferred overlay, in which case the game's draw is dropped.
+    bool deferNgxOverlay(const DrawContext& drawContext);
+    // Fills the overlay from the bound draw.
+    // Sets standInSource and standInSourceRect to the sampled region whose copy replaces an opaque overlay in the post chain.
+    // Leaves standInSource null when dropping the draw leaves its target as it should be.
+    NgxOverlayDecision captureNgxOverlay(const DrawContext& drawContext, NgxDeferredOverlay& overlay,
+                                         Rc<DxvkImage>& standInSource, VkRect2D& standInSourceRect);
+    // Draws this frame's captured overlays onto the backbuffer, then drops them.
+    void replayNgxDeferredOverlays();
+    // Returns the backbuffer rect the scene composite covers, which a replayed overlay's view rect maps onto.
+    VkRect2D ngxOverlayReplayRect(const VkExtent3D& backBufferExtent) const;
+    void emitNgxImageBlit(const Rc<DxvkImage>& srcImage, const VkRect2D& srcRect,
+                          const Rc<DxvkImage>& dstImage, const VkRect2D& dstRect);
+    void logNgxOverlayDecision(const D3D9CommonShader* pPixelShader, NgxOverlayDecision decision);
+    // Claims a line of the post-chain dump's per-frame budget.
+    // Returns false when no dump is armed or the budget is spent.
+    bool claimNgxPostChainDumpLine();
 
     // Diagnostic dump of the post-chain flow (draws sampling render targets, StretchRect
     // copies, render state): armed for the first frames after scene target identification
@@ -1177,12 +1318,14 @@ namespace dxvk {
       bool ngxNeuralRendering = false;
       bool ngxObjectVelocities = false;
       bool ngxFullResolutionReflections = false;
+      bool ngxDeferOverlays = false;
       int ngxDebugVisualization = 0;
       // Holds rtx.fsr.mipBiasOffset while AMD FSR is the upscaler in use.
       // Holds zero otherwise.
       float ngxFsrMipBiasOffset = 0.0f;
 
       const fast_unordered_set* uiTextures = nullptr;
+      const fast_unordered_set* pDeferredUiPixelShaders = nullptr;
     };
     FrameOptionCache m_frameOptions;
     void refreshFrameOptionCache();

@@ -1006,6 +1006,7 @@ namespace dxvk {
                            m_parent->GetDXVKDevice()->getCommon()->metaDlssNeuralRendering().supportsDlssNeuralRendering();
     o.ngxObjectVelocities = RtxNgxPassthrough::objectVelocities();
     o.ngxFullResolutionReflections = RtxNgxPassthrough::fullResolutionReflections();
+    o.ngxDeferOverlays = RtxNgxPassthrough::deferTaggedOverlays();
     o.ngxDebugVisualization = RtxNgxPassthrough::debugVisualization();
 
     const bool fsrInUse = RtxOptions::isFSREnabled() && !RtxNgxPassthrough::bypassUpscaler() &&
@@ -1028,6 +1029,7 @@ namespace dxvk {
                                m_ngxVelocityDumpFramesLeft, " frames."));
     }
     o.uiTextures = &RtxOptions::uiTexturesObject().get();
+    o.pDeferredUiPixelShaders = &deferredUiPixelShadersObject().get();
 
     o.valid = true;
   }
@@ -5736,11 +5738,12 @@ namespace dxvk {
                         " ab=", int(d3d9State().renderStates[D3DRS_ALPHABLENDENABLE]),
                         " kind=", classifyNgxPassForDump(rtSamplerMask, renderTargetImage));
 
-    // The CRC32 the HDR shader hash log names pixel shaders by.
+    // The CRC32 the HDR shader hash log names pixel shaders by, then the hash rtx.d3d9.deferredUiPixelShaders takes.
     if (const D3D9CommonShader* pixelShader = GetCommonShader(d3d9State().pixelShader)) {
       const std::vector<uint8_t>& bytecode = pixelShader->GetBytecode();
       line += str::format(" ps=0x", std::hex, std::uppercase, std::setw(8), std::setfill('0'),
-                          hdr::crc32(bytecode.data(), bytecode.size()));
+                          hdr::crc32(bytecode.data(), bytecode.size()),
+                          " hash=0x", std::setw(16), pixelShader->GetBytecodeHash());
     }
 
     for (const uint32_t i : bit::BitMask(rtSamplerMask)) {
@@ -5755,6 +5758,15 @@ namespace dxvk {
     }
 
     Logger::info(line);
+  }
+
+  bool D3D9Rtx::claimNgxPostChainDumpLine() {
+    if (m_ngxPostChainDumpFramesLeft == 0 || m_ngxPostChainDumpLinesThisFrame >= kNgxPostChainDumpMaxLinesPerFrame) {
+      return false;
+    }
+
+    m_ngxPostChainDumpLinesThisFrame++;
+    return true;
   }
 
   void D3D9Rtx::tagNgxReflectionTarget() {
@@ -6122,7 +6134,7 @@ namespace dxvk {
   }
 
   bool D3D9Rtx::GetNgxPassthroughViewportJitter(float* pJitterX, float* pJitterY) const {
-    if (m_passthroughSuspended || !m_ngxFrameJitterValid || m_rtxInjectTriggered)
+    if (m_passthroughSuspended || !m_ngxFrameJitterValid || m_rtxInjectTriggered || m_replayingNgxOverlays)
       return false;
 
     if (m_ngxFrameJitter[0] == 0.0f && m_ngxFrameJitter[1] == 0.0f)
@@ -6275,7 +6287,8 @@ namespace dxvk {
   }
 
   void D3D9Rtx::PatchNgxScreenPositionScaleBias(DxsoProgramType stage, void* floatConstants, uint32_t floatConstantCount) const {
-    if (m_passthroughSuspended || !m_ngxSpsbPatchActive)
+    // A replayed overlay's constants were patched when it was captured.
+    if (m_passthroughSuspended || !m_ngxSpsbPatchActive || m_replayingNgxOverlays)
       return;
 
     const NgxSpsbCtabReg& patch = stage == DxsoProgramTypes::VertexShader ? m_ngxSpsbPatchVs : m_ngxSpsbPatchPs;
@@ -6392,7 +6405,9 @@ namespace dxvk {
   }
 
   bool D3D9Rtx::GetNgxPassthroughExpandedViewport(D3DVIEWPORT9* viewport) const {
-    if (!m_ngxPrePostUpscaled || viewport == nullptr || m_ngxSceneViewport.Width == 0 || m_ngxSceneViewport.Height == 0)
+    // A replayed overlay's viewport was expanded when it was captured.
+    if (!m_ngxPrePostUpscaled || m_replayingNgxOverlays || viewport == nullptr ||
+        m_ngxSceneViewport.Width == 0 || m_ngxSceneViewport.Height == 0)
       return false;
 
     // Depth-tested draws test against the scene depth, which exists only in the screen-percentage rect.
@@ -6668,7 +6683,8 @@ namespace dxvk {
   }
 
   void D3D9Rtx::RetargetNgxUpscaledPostQuad(void* vertices, uint32_t vertexCount, uint32_t stride) {
-    if (!m_ngxPrePostUpscaled || vertices == nullptr || vertexCount != 4 || stride < 24 ||
+    // A replayed overlay's quad was retargeted when it was captured.
+    if (!m_ngxPrePostUpscaled || m_replayingNgxOverlays || vertices == nullptr || vertexCount != 4 || stride < 24 ||
         m_ngxSceneColorImage == nullptr || m_ngxSceneViewport.Width == 0 || m_ngxSceneViewport.Height == 0 ||
         !ngxBoundDeclIsFilterVertex()) {
       return;
@@ -6722,6 +6738,10 @@ namespace dxvk {
       }
     }
 
+    // Mirror's Edge's TdMotionBlur passes each corner's screen position through .zw, and its vertex shader writes w = 1.
+    Ue3ShaderFeatureInfo pixelInfo;
+    const bool screenPositionInZw = tryGetBoundPixelFeatures(pixelInfo) && pixelInfo.hasMotionBlurConstants;
+
     Vertex* quad[4];
     float minX = 0.0f, maxX = 0.0f, minY = 0.0f, maxY = 0.0f;
     float minU = 0.0f, maxU = 0.0f, minV = 0.0f, maxV = 0.0f;
@@ -6729,10 +6749,11 @@ namespace dxvk {
     for (uint32_t i = 0; i < 4; i++) {
       quad[i] = reinterpret_cast<Vertex*>(reinterpret_cast<uint8_t*>(vertices) + size_t(i) * stride);
 
-      // Filter quads are pre-transformed, with w near 1.
+      // Other filter quads are pre-transformed, with w near 1.
       // World draws fail this and are left alone.
-      if (!std::isfinite(quad[i]->w) || quad[i]->w < 0.5f || quad[i]->w > 2.0f)
+      if (!screenPositionInZw && (!std::isfinite(quad[i]->w) || quad[i]->w < 0.5f || quad[i]->w > 2.0f)) {
         return;
+      }
 
       if (i == 0) {
         minX = maxX = quad[i]->x;
@@ -6861,6 +6882,15 @@ namespace dxvk {
     const bool centredComposite = !posFullscreen && !posMatchesSubrect &&
       (posMatchesCentred || (uberBlend && reducedOnBothAxes));
 
+    // The engine's ScreenPercentage stretch can stop a few pixels short of the target's edges.
+    // The pixels it misses would keep stale contents, and the upscaled image would be squeezed into the rest.
+    ngxPassthrough::PixelRect stretchRect;
+    bool stretchFallsShort = false;
+    if (!dofBlend && posFullscreen && uvMatchesSubrect && targetWidth != 0 && targetHeight != 0) {
+      stretchRect = ngxPassthrough::quadPixelRect(minX, maxX, minY, maxY, targetWidth, targetHeight);
+      stretchFallsShort = ngxPassthrough::stretchMissesEdges(stretchRect, targetWidth, targetHeight);
+    }
+
     if (posMatchesSubrect) {
       expandPositions(std::min(clipLeft, clipRight), std::max(clipLeft, clipRight),
                       std::min(clipTop, clipBottom), std::max(clipTop, clipBottom));
@@ -6868,6 +6898,15 @@ namespace dxvk {
       expandPositions(centredLeft, centredRight, centredBottom, centredTop);
     } else if (centredComposite) {
       expandPositions(minX, maxX, minY, maxY);
+    } else if (stretchFallsShort) {
+      expandPositions(-1.0f + 2.0f * float(stretchRect.left) / float(targetWidth),
+                      -1.0f + 2.0f * float(stretchRect.right) / float(targetWidth),
+                      1.0f - 2.0f * float(stretchRect.bottom) / float(targetHeight),
+                      1.0f - 2.0f * float(stretchRect.top) / float(targetHeight));
+      ONCE(Logger::info(str::format(
+        "[RTX NGX Passthrough] The engine's upscale stretch covered pixels ", stretchRect.left, "..", stretchRect.right,
+        " by ", stretchRect.top, "..", stretchRect.bottom, " of the ", targetWidth, "x", targetHeight,
+        " target. It now covers the whole target.")));
     }
 
     // The blend UV addresses the gathered filter texels.
@@ -7016,13 +7055,14 @@ namespace dxvk {
       "[RTX NGX Passthrough] HUD-less capture before draw ", m_drawCallID, ", ", where, "."));
   }
 
-  // Records DLSS-NR and the HUD-less copy on the first draw after the scene blit.
+  // Records DLSS-NR and the HUD-less copy, then draws the deferred overlays, on the first draw after the scene blit.
   void D3D9Rtx::maybeFinishNgxScene(const DrawContext& drawContext) {
     // Late injection runs DLSS-NR and takes the HUD-less copy in its own dispatch.
     const bool needsNeuralRendering =
       m_frameOptions.ngxNeuralRendering && !m_ngxNeuralRenderingAppliedThisFrame && m_ngxColorTargetImage != nullptr;
     const bool needsHudless = m_frameOptions.ngxDlfgHudless && !m_ngxHudlessCapturedThisFrame;
-    if ((!needsNeuralRendering && !needsHudless) || m_ngxFrameBackbufferImage == nullptr) {
+    const bool needsOverlays = !m_ngxDeferredOverlays.empty();
+    if ((!needsNeuralRendering && !needsHudless && !needsOverlays) || m_ngxFrameBackbufferImage == nullptr) {
       return;
     }
 
@@ -7041,24 +7081,30 @@ namespace dxvk {
       return;
     }
 
-    if (!m_ngxHudlessSceneCompositeSeen) {
-      return;
+    if (m_ngxHudlessSceneCompositeSeen) {
+      if (needsNeuralRendering) {
+        m_ngxNeuralRenderingAppliedThisFrame = true;
+        m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
+          static_cast<RtxContext*>(ctx)->applyNgxPassthroughNeuralRendering(cBackbuffer);
+        });
+      }
+
+      if (needsHudless) {
+        m_ngxHudlessCapturedThisFrame = true;
+        noteNgxHudlessCapture(NgxHudlessCaptureSite::AfterSceneComposite);
+
+        m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
+          static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer);
+        });
+      }
     }
 
-    if (needsNeuralRendering) {
-      m_ngxNeuralRenderingAppliedThisFrame = true;
-      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
-        static_cast<RtxContext*>(ctx)->applyNgxPassthroughNeuralRendering(cBackbuffer);
-      });
-    }
-
-    if (needsHudless) {
-      m_ngxHudlessCapturedThisFrame = true;
-      noteNgxHudlessCapture(NgxHudlessCaptureSite::AfterSceneComposite);
-
-      m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
-        static_cast<RtxContext*>(ctx)->captureNgxPassthroughHudless(cBackbuffer);
-      });
+    // The overlays go over the image the HUD-less copy holds, below this draw and the rest of the UI.
+    // A composite the HUD-less copy does not recognise, such as a letterboxed one, still places them under the UI.
+    const bool sceneComposited = m_ngxHudlessSceneCompositeSeen ||
+                                 (m_ngxSceneCompositeViewportValid && m_drawCallID > m_ngxSceneCompositeDraw);
+    if (needsOverlays && sceneComposited) {
+      replayNgxDeferredOverlays();
     }
   }
 
@@ -7845,6 +7891,13 @@ namespace dxvk {
       checkNgxPostInjectionDraw(drawContext);
       noteNgxPostUpscaleViewport();
       countNgxPostInjectionSceneColorConsumer(drawContext);
+      noteNgxDisplayTransform(drawContext);
+
+      if (deferNgxOverlay(drawContext)) {
+        return PrepareDrawFlag::Ignore;
+      }
+
+      noteNgxSceneComposite(drawContext);
       maybeFinishNgxScene(drawContext);
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
@@ -8347,6 +8400,16 @@ namespace dxvk {
       }
     }
 
+    noteNgxDisplayTransform(drawContext);
+
+    // An overlay is deferred only when its draw plays no part in the injection.
+    if (!triggerInjection && !suppressDraw && !m_ngxDeferPrePostInjection && !m_ngxDeferLateSubrectUpscale &&
+        deferNgxOverlay(drawContext)) {
+      return PrepareDrawFlag::Ignore;
+    }
+
+    noteNgxSceneComposite(drawContext);
+
     if (triggerInjection)
       commitNgxPrePostInjection(drawContext.PrimitiveType);
 
@@ -8410,9 +8473,20 @@ namespace dxvk {
     m_ngxAppliedViewportJitter[1] = 0.0f;
     m_parent->m_flags.set(D3D9DeviceFlag::DirtyViewportScissor);
     noteNgxPostUpscaleViewport();
+
+    // A late dispatch has upscaled the backbuffer, run DLSS-NR and taken the HUD-less copy,
+    // so the deferred overlays go over its output here, ahead of the UI.
+    if (m_ngxColorTargetImage == nullptr && !m_ngxDeferredOverlays.empty()) {
+      replayNgxDeferredOverlays();
+    }
   }
 
   void D3D9Rtx::FinishDeferredNgxPrePostInjection(bool drawWasIssued) {
+    // A replayed overlay draws inside another draw, and only that outer draw may complete a deferred injection.
+    if (m_replayingNgxOverlays) {
+      return;
+    }
+
     if (m_ngxDeferLateSubrectUpscale) {
       m_ngxDeferLateSubrectUpscale = false;
       if (!drawWasIssued)
@@ -8441,6 +8515,11 @@ namespace dxvk {
   PrepareDrawFlags D3D9Rtx::PrepareDrawGeometryForRT(const bool indexed, const DrawContext& context) {
     (void)indexed;
 
+    // A replayed overlay draws exactly as captured.
+    if (m_replayingNgxOverlays) {
+      return PrepareDrawFlag::PreserveDrawCallAndItsState;
+    }
+
     if (unlikely(!m_frameOptions.valid)) {
       refreshFrameOptionCache();
     }
@@ -8460,13 +8539,10 @@ namespace dxvk {
                                                        const uint32_t vertexSize,
                                                        const uint32_t vertexStride,
                                                        const DrawContext& drawContext) {
-    (void)indexed;
-    (void)buffer;
-    (void)indexFormat;
-    (void)indexSize;
-    (void)indexOffset;
-    (void)vertexSize;
-    (void)vertexStride;
+    // A replayed overlay draws exactly as captured.
+    if (m_replayingNgxOverlays) {
+      return PrepareDrawFlag::PreserveDrawCallAndItsState;
+    }
 
     if (unlikely(!m_frameOptions.valid)) {
       refreshFrameOptionCache();
@@ -8476,7 +8552,18 @@ namespace dxvk {
       return PrepareDrawFlag::PreserveDrawCallAndItsState;
     }
 
-    return prepareDrawForNgxPassthrough(drawContext);
+    // The user-pointer data is only valid for this call, which is all the overlay capture needs.
+    const uint8_t* pData = static_cast<const uint8_t*>(buffer.mapPtr);
+    const NgxUpDrawData upDraw = {
+      pData, vertexSize, vertexStride,
+      indexed && pData != nullptr ? pData + indexOffset : nullptr, indexed ? indexSize : 0u,
+      indexFormat == D3DFMT_INDEX32
+    };
+
+    m_pNgxUpDraw = &upDraw;
+    const PrepareDrawFlags flags = prepareDrawForNgxPassthrough(drawContext);
+    m_pNgxUpDraw = nullptr;
+    return flags;
   }
 
   void D3D9Rtx::ResetSwapChain(const D3DPRESENT_PARAMETERS& presentationParameters) {
@@ -8567,6 +8654,23 @@ namespace dxvk {
       });
     }
 
+    // Overlays still waiting for their replay go over the finished frame before it is presented.
+    // A frame that never reached its injection runs it here first, because its late dispatch upscales the backbuffer,
+    // runs DLSS-NR and takes the HUD-less copy, all of which must see the frame without the overlays.
+    if (!m_ngxDeferredOverlays.empty()) {
+      if (callInjectRtx) {
+        if (!m_rtxInjectTriggered) {
+          m_parent->Flush();
+          m_parent->EmitCs([currentReflexFrameId, cTargetImage = targetImage](DxvkContext* ctx) {
+            static_cast<RtxContext*>(ctx)->injectRTX(currentReflexFrameId, cTargetImage);
+          });
+        }
+        replayNgxDeferredOverlays();
+      }
+      m_ngxDeferredOverlays.clear();
+      m_ngxDeferredOverlayVertexBytes = 0;
+    }
+
     if (m_frameOptions.ngxDlfgHudlessPreview &&
         m_ngxHudlessCapturedThisFrame && m_ngxFrameBackbufferImage != nullptr) {
       m_parent->EmitCs([cBackbuffer = m_ngxFrameBackbufferImage](DxvkContext* ctx) {
@@ -8638,6 +8742,9 @@ namespace dxvk {
     m_ngxHudlessCapturedThisFrame = false;
     m_ngxNeuralRenderingAppliedThisFrame = false;
     m_ngxHudlessSceneCompositeSeen = false;
+    m_ngxOverlaysReplayedThisFrame = false;
+    m_ngxDisplayTransformDrawnThisFrame = false;
+    m_ngxSceneCompositeViewportValid = false;
 
     // Object velocity per-frame state: rotate the accepted camera, drop uncaptured
     // leftovers, and bound the identity cache (level transitions leave stale entries

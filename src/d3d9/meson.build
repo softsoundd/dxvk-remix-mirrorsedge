@@ -88,6 +88,7 @@ d3d9_src = [
   'd3d9_volume.h',
   'd3d9_rtx.cpp',
   'd3d9_rtx.h',
+  'd3d9_rtx_ngx_overlays.cpp',
 ]
 
 # The HDR replacement pixel shaders, compiled to bytecode keyed by the CRC32 of the shader each replaces.

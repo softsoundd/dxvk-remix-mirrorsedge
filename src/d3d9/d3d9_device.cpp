@@ -2901,7 +2901,7 @@ namespace dxvk {
 
     // NV-DXVK start: geometry processing
     const D3D9Rtx::DrawContext drawContext = { PrimitiveType, 0, MinVertexIndex, NumVertices, 0, PrimitiveCount, TRUE };
-    const PrepareDrawFlags drawPrepare = m_rtx.PrepareDrawUPGeometryForRT(true, upSlice, IndexDataFormat, indicesSize, vertexDataSize, vertexDataSize, VertexStreamZeroStride, drawContext);
+    const PrepareDrawFlags drawPrepare = m_rtx.PrepareDrawUPGeometryForRT(true, upSlice, IndexDataFormat, indicesSize, vertexBufferSize, vertexDataSize, VertexStreamZeroStride, drawContext);
     m_rtx.RetargetNgxUpscaledPostQuad(upSlice.mapPtr, NumVertices, VertexStreamZeroStride);
 
     if ((drawPrepare & PrepareDrawFlag::ApplyDrawState) ||
