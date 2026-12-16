@@ -2010,8 +2010,8 @@ namespace dxvk {
     if (frameWarp.isActive()) {
       ImGui::TextSeparator("Frame Warp");
       frameWarp.showLatencySaving();
-      ImGui::TextWrapped("These Reflex durations and NVIDIA's statistics overlay time the game's frame, which Frame Warp does not shorten. "
-                         "Frame Warp turns the finished frame to the newest mouse position instead.");
+      ImGui::TextWrapped("Reflex and the NVIDIA overlay measure the game's frame, from simulation to present. "
+                         "Frame Warp turns the finished frame to the latest mouse position, which those timers leave out.");
     }
 
     RemixGui::Separator();

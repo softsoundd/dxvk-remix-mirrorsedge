@@ -137,45 +137,34 @@ namespace dxvk {
     void showLatencySaving() const;
 
     RTX_OPTION("rtx.frameWarp", bool, enable, false,
-               "Turns each frame to the newest mouse position right before it is presented, with NVIDIA Reflex Frame Warp.\n"
-               "Camera turns reach the screen sooner. Clicks and movement are unchanged.\n"
-               "Needs nvngx_latewarp.dll next to the Remix runtime, as described in documentation/FrameWarp.md. It does not run while frame generation is on.");
+               "Turns each finished frame to the latest mouse position just before it is shown, so camera turns reach the screen sooner. Clicks and movement are unchanged.\n"
+               "Needs nvngx_latewarp.dll next to the runtime, and stays off while frame generation is on.");
     RTX_OPTION("rtx.frameWarp", bool, followMouse, true,
-               "Turns each frame by the mouse movement the game had not read when it drew the frame.\n"
-               "When disabled, only the debug yaw and pitch apply.");
+               "Warps by mouse movement the game has not read yet. When disabled, only the debug yaw and pitch apply.");
     RTX_OPTION("rtx.frameWarp", bool, lateCamera, true,
-               "Reads the mouse for the warp when the GPU reaches it, rather than when the frame's commands are recorded.\n"
-               "The GPU waits at the warp for that read, which costs a fraction of a millisecond.");
+               "Reads the mouse when the GPU reaches the warp, rather than when the frame is recorded. The wait is a fraction of a millisecond.");
     RTX_OPTION_ARGS("rtx.frameWarp", float, inputDelayMs, 0.0f,
-                    "Aims the warp where the mouse pointed this many milliseconds ago, rather than where it points now.\n"
-                    "Higher values make smaller warps with narrower edge artifacts, and a later turn on screen. 0 makes up all of the game's delay.",
+                    "Aims where the mouse was this many milliseconds ago. Higher values make a smaller warp and narrower edge artifacts, and the turn shows up later. At 0, the warp makes up the game's whole delay.",
                     args.minValue = 0.0f, args.maxValue = 50.0f);
     RTX_OPTION("rtx.frameWarp", bool, maskFirstPerson, true,
-               "Keeps the first person arms and legs where they were drawn, so they do not swing with the warp.");
+               "Holds the first person arms and legs where the game drew them.");
     RTX_OPTION("rtx.frameWarp", bool, zUp, true,
-               "Makes Z the up axis of the game's world, as in UE3 games, so the warp turns the camera about it as the game does.\n"
-               "When disabled, Y is up.");
+               "Uses Z as world up, as UE3 does. When disabled, Y is up.");
     RTX_OPTION_ARGS("rtx.frameWarp", float, steepPitchDegrees, 63.0f,
-                    "Keeps a second measure of how far a mouse count turns the camera sideways, for frames pitched more than this many degrees up or down.\n"
-                    "Mirror's Edge turns the camera 0.4 times as far past 63 degrees. A game with no such change measures the same on both sides, and 0 keeps a single measure.",
+                    "Keeps a second sideways ratio past this pitch. Mirror's Edge turns the camera 0.4 times as far past 63 degrees. 0 keeps one ratio.",
                     args.minValue = 0.0f, args.maxValue = 89.0f);
     RTX_OPTION("rtx.frameWarp", bool, resampleMouse, true,
-               "Places the mouse between its reports by the hand's speed when the warp reads it, so each frame's turn is as long as the time it covers.\n"
-               "When disabled, the warp takes the mouse's whole reports, and a steady turn steps unevenly by up to a report's worth.");
+               "Places the mouse between reports by the hand's speed, so a steady turn steps evenly. When disabled, whole reports make each step vary by up to one report.");
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugYawDegrees, 0.0f,
-                    "Turns every warp by this many degrees about the world's up axis, on top of the mouse, as a diagnostic.\n"
-                    "It checks the warp's direction, and that the UI and the first person meshes stay where they were drawn.",
+                    "Adds this many degrees of yaw about world up, on top of the mouse. Use it to check the warp's direction, and that the UI and first person meshes stay put.",
                     args.minValue = -45.0f, args.maxValue = 45.0f);
     RTX_OPTION_ARGS("rtx.frameWarp", float, debugPitchDegrees, 0.0f,
-                    "Turns every warp up by this many degrees, on top of the mouse, as a diagnostic.",
+                    "Adds this many degrees of pitch, on top of the mouse.",
                     args.minValue = -45.0f, args.maxValue = 45.0f);
     RTX_OPTION("rtx.frameWarp", bool, debugShowUnrendered, false,
-               "Shows each warped frame without the runtime's inpainting, as a diagnostic.\n"
-               "The areas a turn brings into view that the game never drew are painted white: what lay outside the drawn frame, and what the first person meshes hid.\n"
-               "The runtime dithers its fill a little way into the picture beside those areas, and those pixels are white too.");
+               "White marks what a turn brings into view that the game never drew, and the dither beside it.");
     RTX_OPTION_FLAG_ENV("rtx.frameWarp", bool, logFrames, false, RtxOptionFlags::NoSave, "RTX_FRAME_WARP_LOG_FRAMES",
-                        "Writes every mouse report, and each frame's mouse reads, camera and turn, to frame_warp.csv in the log folder, with times in QueryPerformanceCounter ticks.\n"
-                        "This is a development aid for judging how evenly the warp follows the mouse. documentation/FrameWarp.md describes the rows.");
+                        "Writes mouse reports, each frame's reads, camera and turn to frame_warp.csv in the log folder. Times are QueryPerformanceCounter ticks.");
 
     // Holds what turns a frame by the mouse: the read it was drawn from, the input delay and the trusted measures.
     // A measure is zero on an axis the model does not trust.
@@ -261,10 +250,9 @@ namespace dxvk {
     // Holds the Reflex frame IDs of the frames warped last, each in the slot its ID picks.
     std::array<std::atomic<uint64_t>, 8> m_lateWarpedFrames;
 
-    // These are written on the CS thread and read by the menus.
+    // These are written on the CS thread. The status is read by the menus, and the warp count by the log.
     std::atomic<const char*> m_status = { "Waiting for a frame" };
     std::atomic<uint64_t> m_warpCount = { 0 };
-    std::atomic<uint32_t> m_lastResult = { 0 };
 
     // These index the measures of the read model in use, one for the yaw on each side of the steep pitch and one for the pitch.
     static constexpr uint32_t kStatLevelYaw = 0;
@@ -281,11 +269,10 @@ namespace dxvk {
     std::atomic<uint32_t> m_statReadChoice = { 0 };
     std::atomic<int> m_statReadVotes = { 0 };
 
-    // These hold the camera ages, as CameraAges describes them, and the turn the warp makes, in degrees.
+    // These hold the camera ages, as CameraAges describes them.
     std::atomic<float> m_statFrameAgeMs = { 0.0f };
     std::atomic<float> m_statWarpAgeMs = { 0.0f };
     std::atomic<bool> m_statWarpAgeMeasured = { false };
-    std::atomic<float> m_statTurnDegrees = { 0.0f };
   };
 
 }

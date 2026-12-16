@@ -85,7 +85,7 @@ These are diagnostics, under Frame Warp Diagnostics.
 - `rtx.frameWarp.steepPitchDegrees`, 63 by default, is the pitch, up or down, past which Remix keeps a second measure of how far a mouse count turns the camera sideways. Mirror's Edge needs 63. A game with no such change measures the same on both sides, and 0 keeps a single measure.
 - `rtx.frameWarp.logFrames`, off by default, writes `frame_warp.csv` to the log folder. See [The frame log](#the-frame-log).
 
-The diagnostics also show how many mouse reports have arrived and where from, which read the frames are drawn from and how the votes on that stand, each measure's degrees per count and its trust, and the last turn.
+About every ten seconds the log gives the mouse reports and where they came from, which read the frames are drawn from and how the votes stand, and each measure's degrees a count and its trust. The menu names the gate watchdog once it has fired.
 
 ### Limitations
 

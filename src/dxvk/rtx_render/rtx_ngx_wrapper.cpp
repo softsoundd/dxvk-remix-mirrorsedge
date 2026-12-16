@@ -565,7 +565,7 @@ namespace dxvk
     const std::wstring dllPath = str::tows((featureDirectory + "\\nvngx_latewarp.dll").c_str());
     const DWORD attributes = GetFileAttributesW(dllPath.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-      m_latewarpNotSupportedReason = "nvngx_latewarp.dll is not next to the Remix runtime. See documentation/FrameWarp.md.";
+      m_latewarpNotSupportedReason = "nvngx_latewarp.dll is not next to the Remix runtime.";
       Logger::info(str::format("NVIDIA Frame Warp is not available: ", m_latewarpNotSupportedReason));
       return;
     }

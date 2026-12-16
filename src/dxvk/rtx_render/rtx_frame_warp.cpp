@@ -854,7 +854,6 @@ namespace dxvk {
     }
 
     m_featureFailed = !m_feature->initialize(ctx, extent.width, extent.height);
-    m_lastResult = m_feature->getLastResult();
 
     if (m_featureFailed) {
       m_status = "NGX refused to create the feature";
@@ -1112,7 +1111,6 @@ namespace dxvk {
       const MouseTurn mouseTurn = turnFromMouse(turn, m_pMouse);
       heading += mouseTurn.heading;
       pitch += mouseTurn.pitch;
-      m_statTurnDegrees = float(std::sqrt(heading * heading + pitch * pitch) / kRadiansPerDegree);
 
       if (logsFrames) {
         frameLog().writeTurn(reflexFrameId, qpcNow(), mouseTurn, false);
@@ -1267,7 +1265,6 @@ namespace dxvk {
         evaluated = m_feature->evaluate(ctx, markerInputs);
       }
     }
-    m_lastResult = m_feature->getLastResult();
 
     if (!gated) {
       RtxReflex::setLateWarpMarker(reflexFrameId, RtxReflex::LateWarpMarker::SubmitEnd);
@@ -1332,20 +1329,16 @@ namespace dxvk {
       copyWholeImage(ctx, backbufferImage, m_output.image);
     }
 
-    if (gated) {
-      m_statTurnDegrees = m_gate->lastTurnDegrees();
-
-      // The gate keeps its last camera ages while the warp is not following the mouse.
-      if (followMouse()) {
-        m_statFrameAgeMs = m_gate->frameAgeMs();
-        m_statWarpAgeMs = m_gate->warpAgeMs();
-        m_statWarpAgeMeasured = true;
-      }
+    // The ages describe the mouse, so they are left as they stand while the warp is not following it.
+    if (gated && followMouse()) {
+      m_statFrameAgeMs = m_gate->frameAgeMs();
+      m_statWarpAgeMs = m_gate->warpAgeMs();
+      m_statWarpAgeMeasured = true;
     }
 
     m_lateWarpedFrames[reflexFrameId % m_lateWarpedFrames.size()] = reflexFrameId;
     m_warpCount++;
-    m_status = gated ? "Active, with the camera read as the GPU reaches the warp" : "Active";
+    m_status = gated ? "Active, reading the mouse at the GPU" : "Active";
   }
 
   void RtxFrameWarp::showImguiUserSettings() {
@@ -1370,7 +1363,7 @@ namespace dxvk {
     ImGui::Indent();
 
     if (!isActive()) {
-      ImGui::TextWrapped("Frame generation is on, and Frame Warp does not run with it.");
+      ImGui::TextWrapped("Frame generation is on, so Frame Warp stays off.");
     } else {
       ImGui::TextWrapped("Status: %s", m_status.load());
       if (followMouse()) {
@@ -1384,7 +1377,7 @@ namespace dxvk {
     if (RemixGui::CollapsingHeader("Frame Warp Diagnostics")) {
       ImGui::Indent();
       RemixGui::Checkbox("Follow the Mouse", &followMouseObject());
-      RemixGui::Checkbox("Read the Mouse as the GPU Reaches the Warp", &lateCameraObject());
+      RemixGui::Checkbox("Read the Mouse at the GPU", &lateCameraObject());
       RemixGui::Checkbox("Place the Mouse Between Its Reports", &resampleMouseObject());
       RemixGui::SliderFloat("Debug Yaw (Degrees)", &debugYawDegreesObject(), -45.0f, 45.0f, "%.2f");
       RemixGui::SliderFloat("Debug Pitch (Degrees)", &debugPitchDegreesObject(), -45.0f, 45.0f, "%.2f");
@@ -1392,26 +1385,7 @@ namespace dxvk {
       RemixGui::Checkbox("World Up Is Z", &zUpObject());
       RemixGui::SliderFloat("Steep Pitch (Degrees)", &steepPitchDegreesObject(), 0.0f, 89.0f, "%.1f");
       RemixGui::Checkbox("Log Frames", &logFramesObject());
-      ImGui::Text("Frames warped: %llu", static_cast<unsigned long long>(m_warpCount.load()));
-      ImGui::Text("Last NGX result: 0x%08X", m_lastResult.load());
-      const bool hasMouseHistory = s_mouseHistoryWanted.load();
-      const uint64_t mouseReports = hasMouseHistory ? mouseHistory().reportCount() : 0;
-      ImGui::Text("Mouse reports received: %llu, from the %s", static_cast<unsigned long long>(mouseReports),
-                  hasMouseHistory && mouseHistory().followsTrack() ? "bridge's track" : "overlay window");
-      const int readVotes = m_statReadVotes.load();
-      ImGui::Text("Frames drawn from the %s read, with the previous read %d votes %s",
-                  m_statReadChoice.load() == frameWarp::kLatestRead ? "latest" : "previous",
-                  std::abs(readVotes), readVotes > 0 ? "ahead" : "behind");
-      ImGui::Text("Yaw: %.5f degrees a count, trust %d of %d",
-                  m_statDegreesPerCount[kStatLevelYaw].load(), m_statTrust[kStatLevelYaw].load(), frameWarp::kTrustMax);
-      if (steepPitchDegrees() > 0.0f) {
-        ImGui::Text("Yaw past %.1f degrees of pitch: %.5f degrees a count, trust %d of %d", steepPitchDegrees(),
-                    m_statDegreesPerCount[kStatSteepYaw].load(), m_statTrust[kStatSteepYaw].load(), frameWarp::kTrustMax);
-      }
-      ImGui::Text("Pitch: %.5f degrees a count, trust %d of %d",
-                  m_statDegreesPerCount[kStatPitch].load(), m_statTrust[kStatPitch].load(), frameWarp::kTrustMax);
-      ImGui::Text("Last turn: %.3f degrees", m_statTurnDegrees.load());
-      if (m_gate != nullptr) {
+      if (m_gate != nullptr && m_gate->watchdogCount() > 0) {
         ImGui::Text("Gate watchdog fired: %llu times", static_cast<unsigned long long>(m_gate->watchdogCount()));
       }
       ImGui::Unindent();
@@ -1432,12 +1406,12 @@ namespace dxvk {
   void RtxFrameWarp::showLatencySaving() const {
     const CameraAges ages = getCameraAges();
     if (!ages.measured) {
-      ImGui::TextDisabled("The time Frame Warp saves shows once it turns frames by the mouse.");
+      ImGui::TextDisabled("The time saved shows once Frame Warp follows the mouse.");
       return;
     }
 
     if (!ages.measuredWithWarp) {
-      ImGui::TextDisabled("The time Frame Warp saves is measured while the mouse is read as the GPU reaches the warp.");
+      ImGui::TextDisabled("The time saved is measured while the mouse is read at the GPU.");
       return;
     }
 
@@ -1450,9 +1424,8 @@ namespace dxvk {
 
     char tooltip[512];
     std::snprintf(tooltip, sizeof(tooltip),
-                  "Without Frame Warp, the frame shows the camera from the game's own mouse read, which is %.2f ms old where Frame Warp reads the mouse.\n"
-                  "With Frame Warp, the camera is %.2f ms old at that point, including any Input Delay. Both are averaged over about half a second.\n"
-                  "The time from there to the screen is the same either way, apart from about half a millisecond of GPU work for the warp itself.",
+                  "The game's camera is %.2f ms old where Frame Warp reads the mouse. With Frame Warp it is %.2f ms old there, including Input Delay. Both are averaged over about half a second.\n"
+                  "The time from that read to the screen is the same either way, plus about 0.5 ms of GPU work for the warp.",
                   ages.withoutWarpMs, ages.withWarpMs);
     ImGui::SameLine();
     ImGui::TextDisabled("(?)");
