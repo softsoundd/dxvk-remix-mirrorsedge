@@ -123,11 +123,14 @@ namespace dxvk {
     /* Mirror's Edge (2008): invariant position,  *
      * so depth matches between passes with       *
      * float depth. HDR replaces its post-        *
-     * processing shaders on HDR displays         */
+     * processing shaders on HDR displays. Its    *
+     * sniper scope is drawn after frame          *
+     * generation's HUD-less copy                 */
     { R"(\\MirrorsEdge\.exe$)", {{
       { "rtx.d3d9.ue3EngineMode",                                    "True" },
       { "d3d9.invariantPosition",                                    "True" },
       { "rtx.hdr.mirrorsEdge.enable",                                "True" },
+      { "rtx.d3d9.deferredUiPixelShaders",                           "95FB947383F3B4A9" },
     }} },
     /* Star Wars Battlefront (2015)               */
     { R"(\\starwarsbattlefront(trial)?\.exe$)", {{

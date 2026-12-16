@@ -157,7 +157,8 @@ namespace dxvk {
     uint32_t capturedSkinned = 0;
     uint32_t capturedDynamic = 0;
     uint32_t capturedForeground = 0;
-    // Matched a previous sighting exactly and was treated as static.
+    // Matched a previous sighting's placement.
+    // Only animated content and confirmed movers emit velocity from such a match.
     uint32_t exactMatches = 0;
     // Found nothing to pair against, so the sighting produced no velocity.
     // Each one is a one-frame dropout.
@@ -175,6 +176,9 @@ namespace dxvk {
     uint32_t missBeyondRotation = 0;
     // Paired, but the emission gate rejected the motion.
     uint32_t claimedWithoutVelocity = 0;
+    // Emitted for a confirmed mover whose change was too small to count as motion on its own.
+    // An attachment's idle sway, such as a held weapon's, lands here.
+    uint32_t smallMotionKept = 0;
     // Pairs only by elimination, past the per-frame motion bounds, and waits for another confirming frame.
     // A steady nonzero count while something moves means a real mover is waiting.
     // A spike as the camera turns is a swap being refused.
@@ -220,9 +224,8 @@ namespace dxvk {
    * the linear HDR scene color right when the first post pass would sample it, and the post
    * chain then operates on the anti-aliased result - see rtx.ngxPassthrough.prePostProcess),
    * falling back to scene end (post-processed LDR output, before UI). This pass:
-   *  1. merges the game's hardware depth (pre-clear world snapshot + foreground depth, the
-   *     latter live or itself a snapshot when a second mid-scene clear wiped it) into an
-   *     R32F texture,
+   *  1. merges the game's hardware depth (the world snapshot from the first mid-scene clear,
+   *     plus the live foreground depth after the last) into an R32F texture,
    *  2. synthesizes screen space motion vectors by reprojecting that depth through the
    *     current and previous frame cameras, overridden with true object motion (rigid,
    *     skinned or CPU-modified) where the object velocity raster captured a dynamic
@@ -469,6 +472,9 @@ namespace dxvk {
     RTX_OPTION("rtx.ngxPassthrough", bool, dlfgHudlessPreview, false,
                "Diagnostic: shows the UI-free copy that Frame Generation receives instead of the finished frame. "
                "Requires Frame Generation and rtx.ngxPassthrough.dlfgHudlessInput.");
+    RTX_OPTION("rtx.ngxPassthrough", bool, deferTaggedOverlays, true,
+               "Draws the overlays listed in rtx.d3d9.deferredUiPixelShaders after Frame Generation's UI-free copy and DLSS-NR.\n"
+               "An overlay moves only when the UI-free copy, DLSS-NR or an upscaler that runs after it would otherwise include it.");
     RTX_OPTION("rtx.ngxPassthrough", bool, driveGameScreenPercentage, true,
                "Lets the Remix upscaler quality preset choose the game's effective render resolution.\n"
                "Full Resolution renders natively (DLAA for DLSS, Native AA for AMD FSR, 100% for NIS/TAA-U/XeSS);\n"
@@ -540,7 +546,8 @@ namespace dxvk {
                "resets to 0 automatically. A draw that passes the gates gets a second line saying which previous\n"
                "sighting it paired with and whether it emitted velocity. The developer menu has a button for this.\n"
                "Arm it while the object under investigation is on screen: an object whose velocity never reaches the\n"
-               "screen is told from one whose does by which gate its draw fails.")
+               "screen is told from one whose does by which gate its draw fails.\n"
+               "Passes the capture rejects for lacking depth writes are left out.")
     RTX_OPTION("rtx.ngxPassthrough", int, dumpPostChainFrames, 0,
                "Diagnostic: when set to a value N > 0, the non-scene draw flow (post-process passes, composites, UI, resolve\n"
                "copies, render state) of the next N frames is written to the log, then the value resets to 0 automatically.\n"

@@ -2952,7 +2952,7 @@ namespace dxvk {
       statRow("Foreground", str::format(stats.capturedForeground),
               "Must be nonzero while first-person meshes render in SDPG_Foreground.");
       statRow("Static matches", str::format(stats.exactMatches),
-              "Matched a previous sighting exactly and was treated as static.");
+              "Matched a previous sighting's placement. Only animated content and confirmed movers emit velocity from such a match.");
       statRow("New registrations", str::format(stats.newRegistrations),
               "No partner for the sighting, so that draw produced no velocity. A spike during motion means pairing is failing.");
       statRow("New registrations, skinned", str::format(stats.newRegistrationsSkinned),
@@ -2965,6 +2965,8 @@ namespace dxvk {
               "The previous sighting had rotated too far to be the same object.");
       statRow("Claimed without velocity", str::format(stats.claimedWithoutVelocity),
               "Paired, but the emission gate rejected the motion.");
+      statRow("Kept through small motion", str::format(stats.smallMotionKept),
+              "A confirmed mover changed too little to count as motion on its own and still emitted. A held weapon's idle sway lands here.");
       statRow("Paired beyond bounds", str::format(stats.pairedBeyondBounds),
               "Held for a confirming frame. A steady count means a real mover is waiting; a spike while turning is a refused swap.");
       statRow("Shared skinned placements", str::format(stats.sharedSkinnedPlacements),
@@ -3006,6 +3008,7 @@ namespace dxvk {
     RemixGui::Checkbox("Object Velocity Debug Freeze", &objectVelocityDebugFreezeObject());
     RemixGui::Checkbox("Frame Gen HUD-less UI Input", &dlfgHudlessInputObject());
     RemixGui::Checkbox("Preview HUD-less Frame", &dlfgHudlessPreviewObject());
+    RemixGui::Checkbox("Defer Tagged Overlays", &deferTaggedOverlaysObject());
 
     int debugVisualizationValue = debugVisualization();
     if (ImGui::Combo("Debug Visualization", &debugVisualizationValue,

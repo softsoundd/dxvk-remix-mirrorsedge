@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,16 @@ namespace {
       translation = translation + motion;
     }
     return pose;
+  }
+
+  // Returns a placement's four columns: a basis yawed by yawRadians and scaled by scale, then the translation.
+  std::array<Vector4, 4> makePlacement(float yawRadians, float scale, const Vector3& translation) {
+    const float cosine = std::cos(yawRadians) * scale;
+    const float sine = std::sin(yawRadians) * scale;
+    return { Vector4(cosine, sine, 0.0f, 0.0f),
+             Vector4(-sine, cosine, 0.0f, 0.0f),
+             Vector4(0.0f, 0.0f, scale, 0.0f),
+             Vector4(translation.x, translation.y, translation.z, 1.0f) };
   }
 
   // Returns a horizontal view direction at the given yaw, scaled to the given length.
@@ -212,6 +223,48 @@ namespace {
            "guard B read as a repeat draw of guard A");
   }
 
+  // A held weapon follows the hand it is attached to, so an idle sway changes its LocalToWorld by tiny amounts.
+  // Mirror's Edge re-uploads a static placement exactly, so any change there is motion.
+  void testPlacementHeldStill() {
+    std::cout << "  testPlacementHeldStill" << std::endl;
+
+    // Matches the tolerance the velocity capture allows a placement while a scene-wide offset is in force.
+    constexpr float kOffsetTolerance = 0.05f;
+    constexpr float kYaw = 0.4f;
+    const Vector3 weaponPosition(19305.1f, -3015.73f, 8578.56f);
+    const std::array<Vector4, 4> weapon = makePlacement(kYaw, 1.0f, weaponPosition);
+
+    const auto heldStill = [&](const std::array<Vector4, 4>& current, const Vector3& shift, float tolerance) {
+      return ngxPassthrough::placementHeldStill(current.data(), weapon.data(), shift, tolerance);
+    };
+
+    expect(heldStill(weapon, kNoShift, 0.0f), "a placement re-uploaded unchanged");
+
+    // The smallest step a float can take at the weapon's coordinates is still motion.
+    std::array<Vector4, 4> nudged = weapon;
+    nudged[3].x = std::nextafter(nudged[3].x, std::numeric_limits<float>::infinity());
+    expect(!heldStill(nudged, kNoShift, 0.0f), "a translation that moved by one float step");
+
+    // A turn of a few thousandths of a degree and a scale change both fall within the same-placement test's tolerance.
+    expect(!heldStill(makePlacement(kYaw + 5e-5f, 1.0f, weaponPosition), kNoShift, 0.0f), "a basis that turned slightly");
+    expect(!heldStill(makePlacement(kYaw, 1.00005f, weaponPosition), kNoShift, 0.0f), "a basis that scaled slightly");
+
+    // Where LocalToWorld takes a scene-wide offset, a placement that held still moved by that offset, give or take rounding.
+    const Vector3 sceneShift(120.0f, -40.0f, 8.0f);
+    expect(heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift + Vector3(0.01f, 0.0f, 0.0f)), sceneShift,
+                     kOffsetTolerance),
+           "a placement that took the scene offset");
+    expect(!heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift + Vector3(0.0f, 0.2f, 0.0f)), sceneShift,
+                      kOffsetTolerance),
+           "a placement that moved beside the scene offset");
+    expect(!heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift), kNoShift, kOffsetTolerance),
+           "a placement that moved by an offset that is not in force");
+
+    // The offset only shifts translations, so its tolerance leaves the basis held to an exact match.
+    expect(!heldStill(makePlacement(kYaw + 5e-5f, 1.0f, weaponPosition + sceneShift), sceneShift, kOffsetTolerance),
+           "a basis that turned beside the scene offset");
+  }
+
   // A cutscene cut that turns the camera resets history, while turning within the threshold does not.
   void testViewTurn() {
     std::cout << "  testViewTurn" << std::endl;
@@ -335,6 +388,107 @@ namespace {
     expect(copySize(1280, 0, 3840) == 0 && copySize(1280, 1920, 0) == 0, "an empty view or buffer");
   }
 
+  bool sameRect(const ngxPassthrough::PixelRect& a, const ngxPassthrough::PixelRect& b) {
+    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+  }
+
+  ngxPassthrough::PixelRect pixelRect(int32_t left, int32_t top, int32_t right, int32_t bottom) {
+    ngxPassthrough::PixelRect rect;
+    rect.left = left;
+    rect.top = top;
+    rect.right = right;
+    rect.bottom = bottom;
+    return rect;
+  }
+
+  // Returns the destination of UE3's ScreenPercentage stretch, as ScaleScreenCoords and then UnScaleScreenCoords compute it.
+  ngxPassthrough::PixelRect ue3StretchDestination(float screenPercentage, uint32_t width, uint32_t height) {
+    const float scale = screenPercentage / 100.0f;
+    const int32_t viewSizeX = std::max(1, int32_t(scale * float(width)));
+    const int32_t viewSizeY = std::max(1, int32_t(scale * float(height)));
+    const int32_t viewX = (int32_t(width) - viewSizeX) / 2;
+    const int32_t viewY = (int32_t(height) - viewSizeY) / 2;
+
+    const int32_t sizeX = int32_t(float(viewSizeX) / scale);
+    const int32_t sizeY = int32_t(float(viewSizeY) / scale);
+    const int32_t x = int32_t(float(viewX) - float(sizeX - viewSizeX) / 2.0f);
+    const int32_t y = int32_t(float(viewY) - float(sizeY - viewSizeY) / 2.0f);
+    return pixelRect(x, y, x + sizeX, y + sizeY);
+  }
+
+  // Returns the pixels that UE3's DrawDenormalizedQuad covers with a quad on the given rect, read back from its clip-space corners.
+  ngxPassthrough::PixelRect ue3QuadPixels(const ngxPassthrough::PixelRect& rect, uint32_t width, uint32_t height) {
+    constexpr float kPixelCenterOffset = 0.5f;
+    const float minX = -1.0f + 2.0f * (float(rect.left) - kPixelCenterOffset) / float(width);
+    const float maxX = -1.0f + 2.0f * (float(rect.right) - kPixelCenterOffset) / float(width);
+    const float maxY = 1.0f - 2.0f * (float(rect.top) - kPixelCenterOffset) / float(height);
+    const float minY = 1.0f - 2.0f * (float(rect.bottom) - kPixelCenterOffset) / float(height);
+    return ngxPassthrough::quadPixelRect(minX, maxX, minY, maxY, width, height);
+  }
+
+  // UE3's ScreenPercentage stretch truncates its destination, so most presets leave a few backbuffer pixels uncovered.
+  void testStretchShortfall() {
+    std::cout << "  testStretchShortfall" << std::endl;
+
+    // A full-target quad reads back exactly at every common resolution, despite float error.
+    const uint32_t resolutions[][2] = { { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 }, { 3440, 1440 }, { 3840, 2160 }, { 7680, 4320 } };
+    for (const auto& resolution : resolutions) {
+      const ngxPassthrough::PixelRect full = pixelRect(0, 0, int32_t(resolution[0]), int32_t(resolution[1]));
+      const std::string label = std::to_string(resolution[0]) + "x" + std::to_string(resolution[1]);
+      expect(sameRect(ue3QuadPixels(full, resolution[0], resolution[1]), full), "a full quad at " + label);
+      expect(!ngxPassthrough::stretchMissesEdges(full, resolution[0], resolution[1]), "a full stretch at " + label);
+    }
+
+    // Ultra Performance's 1279x719 view stretches to 3837x2157 at (1, 1).
+    const ngxPassthrough::PixelRect ultraPerformance = ue3StretchDestination(100.0f / 3.0f, 3840, 2160);
+    expect(sameRect(ultraPerformance, pixelRect(1, 1, 3838, 2158)), "Ultra Performance's stretch destination");
+    expect(sameRect(ue3QuadPixels(ultraPerformance, 3840, 2160), ultraPerformance), "Ultra Performance's stretch quad");
+    expect(ngxPassthrough::stretchMissesEdges(ultraPerformance, 3840, 2160), "Ultra Performance's stretch");
+
+    // Performance divides evenly, while Balanced and Quality each lose a pixel or two.
+    expect(!ngxPassthrough::stretchMissesEdges(ue3StretchDestination(50.0f, 3840, 2160), 3840, 2160), "Performance's stretch");
+    expect(ngxPassthrough::stretchMissesEdges(ue3StretchDestination(58.0f, 3840, 2160), 3840, 2160), "Balanced's stretch");
+    expect(ngxPassthrough::stretchMissesEdges(ue3StretchDestination(200.0f / 3.0f, 3840, 2160), 3840, 2160), "Quality's stretch");
+
+    // A rect further from the edges than the truncation can explain is something else.
+    expect(ngxPassthrough::stretchMissesEdges(pixelRect(8, 0, 3840, 2160), 3840, 2160), "an edge 8 pixels short");
+    expect(!ngxPassthrough::stretchMissesEdges(pixelRect(9, 0, 3840, 2160), 3840, 2160), "an edge 9 pixels short");
+    expect(!ngxPassthrough::stretchMissesEdges(pixelRect(0, 0, 1920, 1080), 3840, 2160), "a quarter of the target");
+  }
+
+  // Returns UE3's ScreenPositionScaleBias for a view rect in a scene buffer, as FSceneRenderer computes it.
+  Vector4 ue3ScreenPositionScaleBias(float x, float y, float sizeX, float sizeY, float bufferWidth, float bufferHeight) {
+    constexpr float kPixelCenterOffset = 0.5f;
+    return Vector4(sizeX / bufferWidth / 2.0f, sizeY / bufferHeight / -2.0f,
+                   (sizeY / 2.0f + kPixelCenterOffset + y) / bufferHeight,
+                   (sizeX / 2.0f + kPixelCenterOffset + x) / bufferWidth);
+  }
+
+  // The scope refreshes the region of scene colour its ScreenPositionScaleBias reads.
+  void testScreenPositionRect() {
+    std::cout << "  testScreenPositionRect" << std::endl;
+
+    const auto rectFor = [](const Vector4& scaleBias, uint32_t width, uint32_t height) {
+      return ngxPassthrough::screenPositionRect(scaleBias, width, height);
+    };
+
+    expect(sameRect(rectFor(ue3ScreenPositionScaleBias(0, 0, 3840, 2160, 3840, 2160), 3840, 2160), pixelRect(0, 0, 3840, 2160)),
+           "a view that fills the buffer");
+    expect(sameRect(rectFor(ue3ScreenPositionScaleBias(0, 0, 1279, 719, 3840, 2160), 3840, 2160), pixelRect(0, 0, 1279, 719)),
+           "Ultra Performance's view in the top-left of the buffer");
+    expect(sameRect(rectFor(ue3ScreenPositionScaleBias(0, 240, 3440, 1440, 3440, 1920), 3440, 1920), pixelRect(0, 240, 3440, 1680)),
+           "an ultrawide view in a taller scene buffer");
+
+    // A view that reaches past the image is clamped to it, and one wholly outside maps onto nothing.
+    expect(sameRect(rectFor(ue3ScreenPositionScaleBias(-100, 0, 1000, 500, 800, 600), 800, 600), pixelRect(0, 0, 800, 500)),
+           "a view reaching past the image");
+    expect(sameRect(rectFor(ue3ScreenPositionScaleBias(900, 0, 100, 100, 800, 600), 800, 600), pixelRect(800, 0, 800, 100)),
+           "a view outside the image");
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    expect(sameRect(rectFor(Vector4(0.5f, -0.5f, nan, 0.5f), 800, 600), ngxPassthrough::PixelRect()), "a scale-bias that is not finite");
+  }
+
   // Returns the bytes of a hex string such as "B9 F8 CB".
   std::vector<uint8_t> hexBytes(const char* pText) {
     std::vector<uint8_t> bytes;
@@ -420,9 +574,12 @@ int main() {
     testUploadedBoneRegisters();
     testPaletteChange();
     testPoseDelta();
+    testPlacementHeldStill();
     testViewTurn();
     testViewProjectionHandedness();
     testReflectionCopySize();
+    testStretchShortfall();
+    testScreenPositionRect();
     testReflectionProbeSites();
     std::cout << "All NGX passthrough helper tests passed" << std::endl;
   } catch (const std::exception& e) {
