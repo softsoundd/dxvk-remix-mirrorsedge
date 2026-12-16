@@ -53,6 +53,7 @@
 #include "../util/util_filesys.h"
 
 #include <rtx_shaders/frame_warp_marker.h>
+#include <rtx_shaders/frame_warp_overlay_compose.h>
 #include <rtx_shaders/frame_warp_scale.h>
 #include <rtx_shaders/frame_warp_ui_alpha.h>
 #include <rtx_shaders/frame_warp_unrendered.h>
@@ -228,10 +229,30 @@ namespace dxvk {
         TEXTURE2D(FRAME_WARP_UI_ALPHA_BACKBUFFER)
         TEXTURE2D(FRAME_WARP_UI_ALPHA_HUDLESS)
         RW_TEXTURE2D(FRAME_WARP_UI_ALPHA_OUTPUT)
+        TEXTURE2D(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_WHITE_INPUT)
+        TEXTURE2D(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_GREY_INPUT)
+        TEXTURE2D(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_BLACK_INPUT)
       END_PARAMETER()
     };
 
     PREWARM_SHADER_PIPELINE(FrameWarpUiAlphaShader);
+
+    class FrameWarpOverlayComposeShader : public ManagedShader {
+      SHADER_SOURCE(FrameWarpOverlayComposeShader, VK_SHADER_STAGE_COMPUTE_BIT, frame_warp_overlay_compose)
+
+      PUSH_CONSTANTS(FrameWarpOverlayComposeArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_BACKBUFFER_INPUT)
+        TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_HUDLESS_INPUT)
+        TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_OVER_WHITE_INPUT)
+        TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_OVER_GREY_INPUT)
+        TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_OVER_BLACK_INPUT)
+        RW_TEXTURE2D(FRAME_WARP_OVERLAY_COMPOSE_OUTPUT_INPUT_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(FrameWarpOverlayComposeShader);
 
     class FrameWarpMarkerShader : public ManagedShader {
       SHADER_SOURCE(FrameWarpMarkerShader, VK_SHADER_STAGE_COMPUTE_BIT, frame_warp_marker)
@@ -278,6 +299,9 @@ namespace dxvk {
 
     // This is half of an 8-bit step, so any change the UI made to the back buffer counts as UI.
     constexpr float kUiThreshold = 0.5f / 255.0f;
+    // The overlays' response explains a pixel to within the rounding of the 8-bit back buffer and of the response.
+    constexpr float kOverlayResponseTolerance = 2.5f / 255.0f;
+    constexpr float kOverlayResponseGrey = float(RtxFrameWarp::kOverlayResponseGreyLevel) / 255.0f;
 
     // The runtime clamps the pixels it moves to 0 to 1, so an HDR picture is scaled down by this for the warp and back up after it.
     // It is a power of two, so that the scaling is exact. See documentation/FrameWarp.md, "How it works".
@@ -895,18 +919,58 @@ namespace dxvk {
     m_hudlessFrameId = m_device->getCurrentFrameId();
   }
 
-  void RtxFrameWarp::dispatchUiAlpha(RtxContext* ctx) {
+  void RtxFrameWarp::setOverlayResponse(OverlayResponse response) {
+    m_overlayResponse = std::move(response);
+    m_overlayResponseFrameId = m_device->getCurrentFrameId();
+  }
+
+  void RtxFrameWarp::dispatchUiAlpha(RtxContext* ctx, const OverlayResponse& overlays) {
     ScopedGpuProfileZone(ctx, "Frame Warp UI Alpha");
+
+    const bool overlayResponse = overlays.overWhite != nullptr;
 
     FrameWarpUiAlphaArgs args = {};
     args.resolution.x = m_backbufferExtent.width;
     args.resolution.y = m_backbufferExtent.height;
     args.threshold = kUiThreshold;
+    args.overlayResponse = overlayResponse;
+    args.overlayTolerance = kOverlayResponseTolerance;
+    args.greyLevel = kOverlayResponseGrey;
+    args.clampsToOne = !m_scalesHdr;
 
     ctx->bindResourceView(FRAME_WARP_UI_ALPHA_BACKBUFFER, m_backbufferCopy.view, nullptr);
     ctx->bindResourceView(FRAME_WARP_UI_ALPHA_HUDLESS, m_hudless.view, nullptr);
     ctx->bindResourceView(FRAME_WARP_UI_ALPHA_OUTPUT, m_uiColorAlpha.view, nullptr);
+    // Without a response, the HUD-less copy fills the shader's inputs for it, which it does not read then.
+    ctx->bindResourceView(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_WHITE_INPUT, overlayResponse ? overlays.overWhite : m_hudless.view, nullptr);
+    ctx->bindResourceView(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_GREY_INPUT, overlayResponse ? overlays.overGrey : m_hudless.view, nullptr);
+    ctx->bindResourceView(FRAME_WARP_UI_ALPHA_OVERLAY_OVER_BLACK_INPUT, overlayResponse ? overlays.overBlack : m_hudless.view, nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, FrameWarpUiAlphaShader::getShader());
+    ctx->pushConstants(0, sizeof(args), &args);
+
+    const VkExtent3D workgroups = util::computeBlockCount(m_backbufferExtent, VkExtent3D { 16, 16, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, 1);
+  }
+
+  void RtxFrameWarp::dispatchOverlayCompose(RtxContext* ctx, const OverlayResponse& overlays) {
+    ScopedGpuProfileZone(ctx, "Frame Warp Overlay Compose");
+
+    FrameWarpOverlayComposeArgs args = {};
+    args.resolution.x = m_backbufferExtent.width;
+    args.resolution.y = m_backbufferExtent.height;
+    args.threshold = kUiThreshold;
+    args.tolerance = kOverlayResponseTolerance;
+    args.greyLevel = kOverlayResponseGrey;
+    args.copyScale = m_scalesHdr ? kHdrRangeScale : 1.0f;
+    args.clampsToOne = !m_scalesHdr;
+
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_BACKBUFFER_INPUT, m_backbufferCopy.view, nullptr);
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_HUDLESS_INPUT, m_hudless.view, nullptr);
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_OVER_WHITE_INPUT, overlays.overWhite, nullptr);
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_OVER_GREY_INPUT, overlays.overGrey, nullptr);
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_OVER_BLACK_INPUT, overlays.overBlack, nullptr);
+    ctx->bindResourceView(FRAME_WARP_OVERLAY_COMPOSE_OUTPUT_INPUT_OUTPUT, m_output.view, nullptr);
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, FrameWarpOverlayComposeShader::getShader());
     ctx->pushConstants(0, sizeof(args), &args);
 
     const VkExtent3D workgroups = util::computeBlockCount(m_backbufferExtent, VkExtent3D { 16, 16, 1 });
@@ -1039,11 +1103,18 @@ namespace dxvk {
                            const MouseReads& mouseReads, uint64_t reflexFrameId) {
     ScopedCpuProfileZone();
 
+    // The overlays' response is this frame's only, and the D3D9 layer's textures are held no longer than this frame's warp.
+    const uint32_t frameId = m_device->getCurrentFrameId();
+    OverlayResponse overlays;
+    if (m_overlayResponseFrameId == frameId) {
+      overlays = std::move(m_overlayResponse);
+    }
+    m_overlayResponse = OverlayResponse();
+
     if (!isActive() || backbufferImage == nullptr) {
       return;
     }
 
-    const uint32_t frameId = m_device->getCurrentFrameId();
     if (m_hudlessFrameId != frameId) {
       m_status = "Waiting for a frame with a HUD-less copy";
       return;
@@ -1177,10 +1248,22 @@ namespace dxvk {
 
     const bool showsUnrendered = debugShowUnrendered();
 
+    // With overlays drawn after the HUD-less copy, the runtime turns the scene alone and the overlays are put back over it.
+    // See documentation/FrameWarp.md, "How it works".
+    const auto fitsBackbuffer = [&](const Rc<DxvkImageView>& view) {
+      return view != nullptr &&
+             view->imageInfo().extent.width == m_backbufferExtent.width &&
+             view->imageInfo().extent.height == m_backbufferExtent.height;
+    };
+    if (!fitsBackbuffer(overlays.overWhite) || !fitsBackbuffer(overlays.overGrey) || !fitsBackbuffer(overlays.overBlack)) {
+      overlays = OverlayResponse();
+    }
+    const bool composesOverlays = overlays.overWhite != nullptr;
+
     {
       ScopedGpuProfileZone(ctx, "Frame Warp Inputs");
       copyWholeImage(ctx, m_backbufferCopy.image, backbufferImage);
-      dispatchUiAlpha(ctx);
+      dispatchUiAlpha(ctx, overlays);
 
       if (m_scalesHdr) {
         dispatchScale(ctx, m_hudless, 1.0f / kHdrRangeScale);
@@ -1197,7 +1280,7 @@ namespace dxvk {
 
     NGXLatewarpContext::Inputs inputs;
     inputs.hudlessColor = m_hudless.view;
-    inputs.backbuffer = m_backbufferCopy.view;
+    inputs.backbuffer = composesOverlays ? m_hudless.view : m_backbufferCopy.view;
     inputs.uiColorAlpha = m_uiColorAlpha.view;
     inputs.depth = scene.depth;
     inputs.depthExtent = scene.renderExtent;
@@ -1385,6 +1468,10 @@ namespace dxvk {
     if (showsUnrendered) {
       // The pass reads the turn the warp ran with from the buffer it was published to.
       dispatchUnrendered(ctx, turnMatrices, inputs.noWarpMask, inputs.noWarpMaskExtent);
+    }
+
+    if (composesOverlays) {
+      dispatchOverlayCompose(ctx, overlays);
     }
 
     {

@@ -479,6 +479,11 @@ namespace dxvk {
     }
   }
 
+  void RtxContext::setFrameWarpOverlayResponse(const Rc<DxvkImageView>& overlayOverWhite, const Rc<DxvkImageView>& overlayOverGrey,
+                                               const Rc<DxvkImageView>& overlayOverBlack) {
+    m_common->metaFrameWarp().setOverlayResponse({ overlayOverWhite, overlayOverGrey, overlayOverBlack });
+  }
+
   void RtxContext::applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads, uint64_t reflexFrameId) {
     // The warp can submit the command list partway through, so its GPU zones are opened inside it, on either side.
     ScopedCpuProfileZone();

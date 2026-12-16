@@ -37,12 +37,13 @@
 #include "d3d9_shader.h"
 #include "d3d9_surface.h"
 #include "d3d9_texture.h"
+#include "../dxvk/rtx_render/rtx_context.h"
 #include "../dxvk/rtx_render/rtx_hdr_helpers.h"
 #include "../dxvk/rtx_render/rtx_ngx_passthrough_helpers.h"
 
 // Overlays tagged in rtx.d3d9.deferredUiPixelShaders, such as Mirror's Edge's sniper scope, are post-process effects.
 // The post chain draws them before the scene composite, so the HUD-less copy taken after that composite would hold them,
-// and frame generation would warp them with the scene.
+// and frame generation and Frame Warp would warp them with the scene.
 // They are captured where the chain draws them instead,
 // and drawn onto the backbuffer after the HUD-less copy and DLSS-NR, below the game's UI.
 
@@ -227,7 +228,7 @@ namespace dxvk {
       line = str::format("Tagged overlay ", shader, " stays in place, because the game draws it before its tone mapping, on linear scene colour.");
       break;
     case NgxOverlayDecision::NothingDownstream:
-      line = str::format("Tagged overlay ", shader, " stays in place, because frame generation's HUD-less input and DLSS-NR are off,"
+      line = str::format("Tagged overlay ", shader, " stays in place, because frame generation's HUD-less input, Frame Warp and DLSS-NR are off,"
                          " and the upscaler has already run.");
       break;
     case NgxOverlayDecision::WorldGeometryOrDepthWrite:
@@ -298,7 +299,8 @@ namespace dxvk {
 
     if (!m_ngxDisplayTransformDrawnThisFrame) {
       decision = NgxOverlayDecision::BeforeToneMapping;
-    } else if (!m_frameOptions.ngxDlfgHudless && !m_frameOptions.ngxNeuralRendering && m_rtxInjectTriggered) {
+    } else if (!m_frameOptions.ngxDlfgHudless && !m_frameOptions.ngxFrameWarp && !m_frameOptions.ngxNeuralRendering &&
+               m_rtxInjectTriggered) {
       decision = NgxOverlayDecision::NothingDownstream;
     } else {
       decision = captureNgxOverlay(drawContext, overlay, standInSource, standInSourceRect);
@@ -745,6 +747,38 @@ namespace dxvk {
     return NgxOverlayDecision::Deferred;
   }
 
+  bool D3D9Rtx::ensureNgxOverlayResponses(const VkExtent3D& extent) {
+    if (m_ngxOverlayResponsesFailed) {
+      return false;
+    }
+
+    if (m_ngxOverlayResponses[0] != nullptr) {
+      const D3D9_COMMON_TEXTURE_DESC* pDesc = m_ngxOverlayResponses[0]->GetCommonTexture()->Desc();
+      if (pDesc->Width == extent.width && pDesc->Height == extent.height) {
+        return true;
+      }
+    }
+
+    // Ten bits keep the multiplier read from the grey picture as fine as an 8-bit backbuffer shows it.
+    for (Com<D3D9Surface, false>& response : m_ngxOverlayResponses) {
+      Com<IDirect3DTexture9> texture;
+      Com<IDirect3DSurface9> surface;
+      if (FAILED(m_parent->CreateTexture(extent.width, extent.height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A2R10G10B10,
+                                         D3DPOOL_DEFAULT, &texture, nullptr)) ||
+          FAILED(texture->GetSurfaceLevel(0, &surface))) {
+        Logger::warn("[RTX NGX Passthrough][overlay] Frame Warp holds deferred overlays still where they change the picture, "
+                     "because the textures for their response to white, grey and black pictures could not be made.");
+        m_ngxOverlayResponses = {};
+        m_ngxOverlayResponsesFailed = true;
+        return false;
+      }
+
+      response = static_cast<D3D9Surface*>(surface.ptr());
+    }
+
+    return true;
+  }
+
   void D3D9Rtx::replayNgxDeferredOverlays() {
     ScopedCpuProfileZone();
 
@@ -776,7 +810,6 @@ namespace dxvk {
     const Rc<DxvkImage> backBufferImage = pBackBufferTexture->GetImage();
     const VkExtent3D& backBufferExtent = backBufferImage->info().extent;
     const VkRect2D replayRect = ngxOverlayReplayRect(backBufferExtent);
-    const bool backBufferCopyable = hasUsage(backBufferImage, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
     // ---- Save the application state the replay overrides ----
 
@@ -838,113 +871,147 @@ namespace dxvk {
 
     m_replayingNgxOverlays = true;
 
-    m_parent->SetRenderTarget(0, backBuffer.ptr());
     // Depth and stencil hold nothing an overlay over the finished image could use.
     m_parent->SetDepthStencilSurface(nullptr);
     m_parent->SetStreamSourceFreq(0, 1);
 
-    for (const NgxDeferredOverlay& overlay : overlays) {
-      const double scaleX = double(replayRect.extent.width) / double(overlay.viewRect.extent.width);
-      const double scaleY = double(replayRect.extent.height) / double(overlay.viewRect.extent.height);
-      const auto mapX = [&](double x) {
-        return double(replayRect.offset.x) + (x - double(overlay.viewRect.offset.x)) * scaleX;
-      };
-      const auto mapY = [&](double y) {
-        return double(replayRect.offset.y) + (y - double(overlay.viewRect.offset.y)) * scaleY;
-      };
+    // Draws the overlays onto a render target of the backbuffer's size, each over what the target holds by then.
+    const auto drawOverlays = [&](IDirect3DSurface9* pTarget, const Rc<DxvkImage>& targetImage, const char* targetName) {
+      m_parent->SetRenderTarget(0, pTarget);
+      const bool targetCopyable = hasUsage(targetImage, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
-      // The overlay's view rect maps onto the backbuffer rect the scene composite covered.
-      const int64_t viewportLeft = std::clamp<int64_t>(std::llround(mapX(overlay.viewport.X)), 0, backBufferExtent.width - 1);
-      const int64_t viewportTop = std::clamp<int64_t>(std::llround(mapY(overlay.viewport.Y)), 0, backBufferExtent.height - 1);
-      const int64_t viewportRight = std::clamp<int64_t>(std::llround(mapX(double(overlay.viewport.X) + overlay.viewport.Width)),
-                                                        viewportLeft + 1, backBufferExtent.width);
-      const int64_t viewportBottom = std::clamp<int64_t>(std::llround(mapY(double(overlay.viewport.Y) + overlay.viewport.Height)),
-                                                         viewportTop + 1, backBufferExtent.height);
+      for (const NgxDeferredOverlay& overlay : overlays) {
+        const double scaleX = double(replayRect.extent.width) / double(overlay.viewRect.extent.width);
+        const double scaleY = double(replayRect.extent.height) / double(overlay.viewRect.extent.height);
+        const auto mapX = [&](double x) {
+          return double(replayRect.offset.x) + (x - double(overlay.viewRect.offset.x)) * scaleX;
+        };
+        const auto mapY = [&](double y) {
+          return double(replayRect.offset.y) + (y - double(overlay.viewRect.offset.y)) * scaleY;
+        };
 
-      D3DVIEWPORT9 viewport = overlay.viewport;
-      viewport.X = DWORD(viewportLeft);
-      viewport.Y = DWORD(viewportTop);
-      viewport.Width = DWORD(viewportRight - viewportLeft);
-      viewport.Height = DWORD(viewportBottom - viewportTop);
+        // The overlay's view rect maps onto the backbuffer rect the scene composite covered.
+        const int64_t viewportLeft = std::clamp<int64_t>(std::llround(mapX(overlay.viewport.X)), 0, backBufferExtent.width - 1);
+        const int64_t viewportTop = std::clamp<int64_t>(std::llround(mapY(overlay.viewport.Y)), 0, backBufferExtent.height - 1);
+        const int64_t viewportRight = std::clamp<int64_t>(std::llround(mapX(double(overlay.viewport.X) + overlay.viewport.Width)),
+                                                          viewportLeft + 1, backBufferExtent.width);
+        const int64_t viewportBottom = std::clamp<int64_t>(std::llround(mapY(double(overlay.viewport.Y) + overlay.viewport.Height)),
+                                                           viewportTop + 1, backBufferExtent.height);
 
-      // An overlay composites over the finished image, which holds DLSS-NR's result and the overlays replayed before it.
-      // Each scene-sized target it samples gets that image in the region its viewport reads.
-      const VkRect2D viewportRect = {
-        { int32_t(viewport.X), int32_t(viewport.Y) },
-        { viewport.Width, viewport.Height }
-      };
-      for (const NgxDeferredOverlay::TextureBinding& binding : overlay.textures) {
-        const Rc<DxvkImage>& image = binding.renderTargetImage;
-        if (!backBufferCopyable || image == nullptr || image == backBufferImage ||
-            binding.sampledRect.extent.width == 0 || binding.sampledRect.extent.height == 0 ||
-            !hasUsage(image, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-          continue;
+        D3DVIEWPORT9 viewport = overlay.viewport;
+        viewport.X = DWORD(viewportLeft);
+        viewport.Y = DWORD(viewportTop);
+        viewport.Width = DWORD(viewportRight - viewportLeft);
+        viewport.Height = DWORD(viewportBottom - viewportTop);
+
+        // An overlay composites over the target's image, which on the backbuffer holds DLSS-NR's result and the overlays replayed before it.
+        // Each scene-sized target it samples gets that image in the region its viewport reads.
+        const VkRect2D viewportRect = {
+          { int32_t(viewport.X), int32_t(viewport.Y) },
+          { viewport.Width, viewport.Height }
+        };
+        for (const NgxDeferredOverlay::TextureBinding& binding : overlay.textures) {
+          const Rc<DxvkImage>& image = binding.renderTargetImage;
+          if (!targetCopyable || image == nullptr || image == backBufferImage || image == targetImage ||
+              binding.sampledRect.extent.width == 0 || binding.sampledRect.extent.height == 0 ||
+              !hasUsage(image, VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            continue;
+          }
+
+          emitNgxImageBlit(targetImage, viewportRect, image, binding.sampledRect);
         }
 
-        emitNgxImageBlit(backBufferImage, viewportRect, image, binding.sampledRect);
-      }
+        m_parent->SetVertexDeclaration(overlay.replayDecl.ptr());
+        m_parent->SetVertexShader(overlay.vertexShader.ptr());
+        m_parent->SetPixelShader(overlay.pixelShader.ptr());
 
-      m_parent->SetVertexDeclaration(overlay.replayDecl.ptr());
-      m_parent->SetVertexShader(overlay.vertexShader.ptr());
-      m_parent->SetPixelShader(overlay.pixelShader.ptr());
+        if (!overlay.vsFloatConsts.empty()) {
+          m_parent->SetVertexShaderConstantF(0, reinterpret_cast<const float*>(overlay.vsFloatConsts.data()), UINT(overlay.vsFloatConsts.size()));
+        }
+        if (!overlay.psFloatConsts.empty()) {
+          m_parent->SetPixelShaderConstantF(0, reinterpret_cast<const float*>(overlay.psFloatConsts.data()), UINT(overlay.psFloatConsts.size()));
+        }
+        if (!overlay.vsIntConsts.empty()) {
+          m_parent->SetVertexShaderConstantI(0, reinterpret_cast<const int*>(overlay.vsIntConsts.data()), UINT(overlay.vsIntConsts.size()));
+        }
+        if (!overlay.psIntConsts.empty()) {
+          m_parent->SetPixelShaderConstantI(0, reinterpret_cast<const int*>(overlay.psIntConsts.data()), UINT(overlay.psIntConsts.size()));
+        }
+        for (uint32_t i = 0; i < overlay.vsBoolConsts.size(); i++) {
+          m_parent->SetVertexBoolBitfield(i, ~0u, overlay.vsBoolConsts[i]);
+        }
+        for (uint32_t i = 0; i < overlay.psBoolConsts.size(); i++) {
+          m_parent->SetPixelBoolBitfield(i, ~0u, overlay.psBoolConsts[i]);
+        }
 
-      if (!overlay.vsFloatConsts.empty()) {
-        m_parent->SetVertexShaderConstantF(0, reinterpret_cast<const float*>(overlay.vsFloatConsts.data()), UINT(overlay.vsFloatConsts.size()));
-      }
-      if (!overlay.psFloatConsts.empty()) {
-        m_parent->SetPixelShaderConstantF(0, reinterpret_cast<const float*>(overlay.psFloatConsts.data()), UINT(overlay.psFloatConsts.size()));
-      }
-      if (!overlay.vsIntConsts.empty()) {
-        m_parent->SetVertexShaderConstantI(0, reinterpret_cast<const int*>(overlay.vsIntConsts.data()), UINT(overlay.vsIntConsts.size()));
-      }
-      if (!overlay.psIntConsts.empty()) {
-        m_parent->SetPixelShaderConstantI(0, reinterpret_cast<const int*>(overlay.psIntConsts.data()), UINT(overlay.psIntConsts.size()));
-      }
-      for (uint32_t i = 0; i < overlay.vsBoolConsts.size(); i++) {
-        m_parent->SetVertexBoolBitfield(i, ~0u, overlay.vsBoolConsts[i]);
-      }
-      for (uint32_t i = 0; i < overlay.psBoolConsts.size(); i++) {
-        m_parent->SetPixelBoolBitfield(i, ~0u, overlay.psBoolConsts[i]);
-      }
+        for (const NgxDeferredOverlay::TextureBinding& binding : overlay.textures) {
+          m_parent->SetStateTexture(binding.slot, binding.texture.ptr());
+          for (uint32_t type = D3DSAMP_ADDRESSU; type < SamplerStateCount; type++) {
+            m_parent->SetStateSamplerState(binding.slot, D3DSAMPLERSTATETYPE(type), binding.samplerStates[type]);
+          }
+        }
 
-      for (const NgxDeferredOverlay::TextureBinding& binding : overlay.textures) {
-        m_parent->SetStateTexture(binding.slot, binding.texture.ptr());
-        for (uint32_t type = D3DSAMP_ADDRESSU; type < SamplerStateCount; type++) {
-          m_parent->SetStateSamplerState(binding.slot, D3DSAMPLERSTATETYPE(type), binding.samplerStates[type]);
+        for (size_t i = 0; i < kNgxOverlayRenderStates.size(); i++) {
+          m_parent->SetRenderState(kNgxOverlayRenderStates[i], overlay.renderStates[i]);
+        }
+        m_parent->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+        m_parent->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+        m_parent->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+
+        RECT scissor;
+        scissor.left = LONG(std::floor(mapX(overlay.scissorRect.left)));
+        scissor.top = LONG(std::floor(mapY(overlay.scissorRect.top)));
+        scissor.right = LONG(std::ceil(mapX(overlay.scissorRect.right)));
+        scissor.bottom = LONG(std::ceil(mapY(overlay.scissorRect.bottom)));
+
+        m_parent->SetViewport(&viewport);
+        m_parent->SetScissorRect(&scissor);
+
+        if (claimNgxPostChainDumpLine()) {
+          Logger::info(str::format("[RTX NGX Passthrough][dump] overlay replay ps=",
+                                   formatShaderHash(overlay.pixelShader->GetCommonShader()->GetBytecodeHash()),
+                                   " rt=", targetName, " vp=", viewport.Width, "x", viewport.Height, " at (", viewport.X, ", ", viewport.Y, ")"));
+        }
+
+        if (overlay.indexed) {
+          m_parent->DrawIndexedPrimitiveUP(overlay.primitiveType, 0, overlay.vertexCount, overlay.primitiveCount,
+                                           overlay.indexData.data(), D3DFMT_INDEX32,
+                                           overlay.vertexData.data(), overlay.vertexStride);
+        } else {
+          m_parent->DrawPrimitiveUP(overlay.primitiveType, overlay.primitiveCount,
+                                    overlay.vertexData.data(), overlay.vertexStride);
+        }
+      }
+    };
+
+    // Frame Warp reads how the overlays scale the scene from them drawn over white, grey and black pictures.
+    // See documentation/FrameWarp.md, "How it works".
+    if (m_frameOptions.ngxFrameWarp && ensureNgxOverlayResponses(backBufferExtent)) {
+      constexpr uint32_t kGrey = RtxFrameWarp::kOverlayResponseGreyLevel;
+      constexpr std::array<D3DCOLOR, 3> kResponseFills = {
+        D3DCOLOR_XRGB(255, 255, 255), D3DCOLOR_XRGB(kGrey, kGrey, kGrey), D3DCOLOR_XRGB(0, 0, 0)
+      };
+      constexpr std::array<const char*, 3> kResponseNames = { "white", "grey", "black" };
+      std::array<Rc<DxvkImageView>, 3> responseViews;
+      bool filled = true;
+      for (size_t i = 0; i < m_ngxOverlayResponses.size() && filled; i++) {
+        D3D9CommonTexture* pResponse = m_ngxOverlayResponses[i]->GetCommonTexture();
+        filled = SUCCEEDED(m_parent->ColorFill(m_ngxOverlayResponses[i].ptr(), nullptr, kResponseFills[i]));
+        if (filled) {
+          drawOverlays(m_ngxOverlayResponses[i].ptr(), pResponse->GetImage(), kResponseNames[i]);
+          responseViews[i] = pResponse->GetSampleView(false);
         }
       }
 
-      for (size_t i = 0; i < kNgxOverlayRenderStates.size(); i++) {
-        m_parent->SetRenderState(kNgxOverlayRenderStates[i], overlay.renderStates[i]);
-      }
-      m_parent->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
-      m_parent->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-      m_parent->SetRenderState(D3DRS_STENCILENABLE, FALSE);
-
-      RECT scissor;
-      scissor.left = LONG(std::floor(mapX(overlay.scissorRect.left)));
-      scissor.top = LONG(std::floor(mapY(overlay.scissorRect.top)));
-      scissor.right = LONG(std::ceil(mapX(overlay.scissorRect.right)));
-      scissor.bottom = LONG(std::ceil(mapY(overlay.scissorRect.bottom)));
-
-      m_parent->SetViewport(&viewport);
-      m_parent->SetScissorRect(&scissor);
-
-      if (claimNgxPostChainDumpLine()) {
-        Logger::info(str::format("[RTX NGX Passthrough][dump] overlay replay ps=",
-                                 formatShaderHash(overlay.pixelShader->GetCommonShader()->GetBytecodeHash()),
-                                 " rt=backbuffer vp=", viewport.Width, "x", viewport.Height, " at (", viewport.X, ", ", viewport.Y, ")"));
-      }
-
-      if (overlay.indexed) {
-        m_parent->DrawIndexedPrimitiveUP(overlay.primitiveType, 0, overlay.vertexCount, overlay.primitiveCount,
-                                         overlay.indexData.data(), D3DFMT_INDEX32,
-                                         overlay.vertexData.data(), overlay.vertexStride);
-      } else {
-        m_parent->DrawPrimitiveUP(overlay.primitiveType, overlay.primitiveCount,
-                                  overlay.vertexData.data(), overlay.vertexStride);
+      // A response drawn over an unfilled picture would tell Frame Warp the overlays hide the scene.
+      if (filled) {
+        m_parent->EmitCs([cOverWhite = responseViews[0], cOverGrey = responseViews[1], cOverBlack = responseViews[2]](DxvkContext* ctx) {
+          static_cast<RtxContext*>(ctx)->setFrameWarpOverlayResponse(cOverWhite, cOverGrey, cOverBlack);
+        });
       }
     }
+
+    drawOverlays(backBuffer.ptr(), backBufferImage, "backbuffer");
 
     // ---- Restore the application state ----
 

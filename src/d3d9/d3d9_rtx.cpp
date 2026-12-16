@@ -8596,6 +8596,10 @@ namespace dxvk {
     // Cache the present parameters
     m_activePresentParams = presentationParameters;
 
+    // The textures for the overlays' response are made again at the new backbuffer's size.
+    m_ngxOverlayResponses = {};
+    m_ngxOverlayResponsesFailed = false;
+
     // Prime settings before the first scene pass.
     if (!m_frameOptions.valid) {
       refreshFrameOptionCache();

@@ -46,8 +46,8 @@ namespace dxvk {
                     "current upstream DXVK. Disable to fall back to the full drain.",
                     args.flags = RtxOptionFlags::UserSetting);
     RTX_OPTION("rtx.d3d9", fast_unordered_set, deferredUiPixelShaders, {},
-               "Pixel shader hashes of overlays to draw after Frame Generation's UI-free copy and DLSS-NR, under the game's UI, such as Mirror's Edge's sniper scope.\n"
-               "Frame Generation then holds a listed overlay still instead of warping it with the scene. Overlays the game draws before its tone mapping stay in place.\n"
+               "Pixel shader hashes of overlays to draw after the UI-free copy that Frame Generation and Frame Warp take and after DLSS-NR, under the game's UI, such as Mirror's Edge's sniper scope.\n"
+               "Frame Generation and Frame Warp then hold a listed overlay still instead of moving it with the scene. Overlays the game draws before its tone mapping stay in place.\n"
                "Leave full-screen effects out, because Frame Generation treats whatever is missing from its UI-free copy as UI and does not interpolate it.\n"
                "[RTX NGX Passthrough][overlay] log lines give the hashes of overlay candidates. See rtx.ngxPassthrough.deferTaggedOverlays.");
 
@@ -1204,6 +1204,12 @@ namespace dxvk {
     // Holds the logged overlay decisions, each a pixel shader hash mixed with its decision.
     fast_unordered_set m_ngxOverlayLoggedDecisions;
 
+    // Hold the overlays as drawn over a white, a grey and a black picture, in that order, for Frame Warp.
+    // Each is level 0 of a render target texture of the backbuffer's size, made on the first frame that needs it.
+    std::array<Com<D3D9Surface, false>, 3> m_ngxOverlayResponses;
+    // Set when those textures could not be made, so they are not tried again before the next swapchain reset.
+    bool m_ngxOverlayResponsesFailed = false;
+
     void noteNgxDisplayTransform(const DrawContext& drawContext);
     void noteNgxSceneComposite(const DrawContext& drawContext);
     // Returns true when the bound draw was captured as a deferred overlay, in which case the game's draw is dropped.
@@ -1214,7 +1220,11 @@ namespace dxvk {
     NgxOverlayDecision captureNgxOverlay(const DrawContext& drawContext, NgxDeferredOverlay& overlay,
                                          Rc<DxvkImage>& standInSource, VkRect2D& standInSourceRect);
     // Draws this frame's captured overlays onto the backbuffer, then drops them.
+    // While Frame Warp is active, it draws them over white, grey and black pictures first.
     void replayNgxDeferredOverlays();
+    // Makes m_ngxOverlayResponses for a backbuffer of the extent.
+    // Returns false when they cannot be made.
+    bool ensureNgxOverlayResponses(const VkExtent3D& extent);
     // Returns the backbuffer rect the scene composite covers, which a replayed overlay's view rect maps onto.
     VkRect2D ngxOverlayReplayRect(const VkExtent3D& backBufferExtent) const;
     void emitNgxImageBlit(const Rc<DxvkImage>& srcImage, const VkRect2D& srcRect,

@@ -45,7 +45,7 @@ Mirror's Edge turns the camera sideways 0.4 times as far once it is pitched more
 
 A turn reveals a strip at the edge of the screen that the frame never drew. NVIDIA's runtime fills it from the frame as it was drawn, which shows as a dithered seam on the side you turn toward. The strip is wider for faster turns and lower frame rates. Input Delay narrows it, for less of a latency gain. To see how much of each frame is filled this way, turn on "Show Unrendered Areas in White" under Frame Warp Diagnostics, which paints the filled pixels white.
 
-The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on. With HDR output, the warped frame keeps the highlights brighter than the game's white.
+The game's HUD stays where it was drawn. So do the first person arms and legs, while "Keep First Person Meshes Still" is on, and the sniper scope, while the view through it turns. With HDR output, the warped frame keeps the highlights brighter than the game's white.
 
 These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the game's 62 fps cap with Reflex on. Each is the time from an injected mouse movement to the first change on screen, over 120 movements, or 240 for the default.
 
@@ -56,7 +56,7 @@ These times were measured in Mirror's Edge on an RTX 4090 at 3840x2160, at the g
 | On, reading the mouse when the GPU reaches the warp, the default | 9.5 ms | 10.1 ms |
 | On, the default with an Input Delay of 5 ms | 14.5 ms | 14.7 ms |
 
-At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more. With HDR output, scaling the picture for the warp, as [How it works](#how-it-works) describes, adds about 0.13 ms.
+At that resolution, the warp costs about 0.4 ms of GPU time a frame. Waiting for the late mouse read leaves the GPU idle for about 0.1 ms more. With HDR output, scaling the picture for the warp, as [How it works](#how-it-works) describes, adds about 0.13 ms. While the sniper scope is up, Remix also draws it three more times a frame and puts it back over the warped frame, as the same section describes.
 
 Turns also step more evenly with Frame Warp on. The game draws each frame with the mouse reports it had taken by its read, and the time from that read to the screen varies a little from frame to frame, so the steps of a steady pan do too. The warp turns each frame to where the mouse is as the GPU reaches the warp, placed between its reports. In the same setup, over injected pans at 400 to 6000 counts a second from mice reporting 125 to 8000 times a second, the steps of a pan were uneven by 5.7% of a step with Frame Warp off and by 1.5% with it on, as a root mean square. [The frame log](#the-frame-log) holds what that is measured from.
 
@@ -94,6 +94,7 @@ About every ten seconds the log gives the mouse reports and where they came from
 - The bridge client follows the mouse where DirectInput reads its raw input, in the game's process. For a game whose mouse input does not pass that way, Remix follows the mouse through the window that takes the Remix menu's input, which needs `rtx.useNewGuiInputMethod`, on by default. Windows 11 hands that window the mouse in batches 8 ms apart, so Remix can only estimate the counts the game had taken by each read, and a turn then steps about as unevenly as it does with Frame Warp off.
 - Remix assumes that each mouse count turns the camera by the same angle, apart from the change at `rtx.frameWarp.steepPitchDegrees`. Mouse smoothing or acceleration in the game breaks that. So do moments when the game moves the camera itself, such as cutscenes, menus and moves that limit where you can look. Remix stops warping an axis while its predictions miss, and starts again once they hold.
 - Mirror's Edge also changes the angle while the walk key is held and while a weapon is zoomed. The warp pauses for about a quarter of a second of turning after either starts or ends, while Remix learns the new ratio.
+- Where an overlay listed in `rtx.d3d9.deferredUiPixelShaders` does more than scale the scene, as a color key does, the scene behind it does not turn.
 
 ## How it works
 
@@ -103,10 +104,12 @@ Frame Warp is NGX feature 15. Its runtime has a Vulkan path: it exports `NVSDK_N
 
 The warp runs once a frame, from `D3D9Rtx::EndFrame`, after Remix has finished the frame and before the present. Its inputs are:
 
-- The HUD-less color. This is a copy of the back buffer, taken after the game's scene reaches it and before the game draws its UI over it. DLSS Frame Generation in the NGX passthrough uses the same copy.
+- The HUD-less color. This is a copy of the back buffer, taken after the game's scene reaches it and before the game draws its UI over it. DLSS Frame Generation in the NGX passthrough uses the same copy. The overlays listed in `rtx.d3d9.deferredUiPixelShaders`, such as Mirror's Edge's sniper scope, are drawn after the copy, so the warp holds them still with the UI.
 - The back buffer with the UI, and a UI alpha that `frame_warp_ui_alpha.comp.slang` makes by comparing the two copies. A pixel that changed by more than half an 8-bit step in any channel is UI. With both, the runtime warps only the HUD-less color and puts the UI back where it was drawn: `out = backbuffer(dst) + (hudless(src) - hudless(dst)) * (1 - uiAlpha(dst))`.
 - The depth and the first person mask, at render resolution, from the NGX passthrough's motion vector pass. The mask is the runtime's no-warp mask, so the pixels it covers stay where they were drawn.
 - The camera the frame was drawn with, and the target camera, which is the same camera turned by the mouse. [Following the mouse](#following-the-mouse) and [The late camera](#the-late-camera) describe how the target is found, and when.
+
+An overlay drawn after the HUD-less copy can scale the scene rather than cover it. Mirror's Edge's sniper scope multiplies the scene by a falloff that fades out toward the edge of its lens, and by a constant of the material. By the test above, every pixel it changed would be UI and stay put, and only the pixels it left as they were would turn, which shows as a ring. So while Frame Warp is active, `D3D9Rtx::replayNgxDeferredOverlays` also draws the overlays over a white, a grey (128 of 255) and a black picture, in 10-bit textures. The black one gives each pixel an offset. The white one less the black one gives a multiplier, and so does the grey one less the black one, divided by the grey. The grey stays clear of the scope's clamp at 1 for a multiplier up to 2. The white one comes closer for an overlay that darkens dark colors more than bright ones, as the level's fade from black does. Each pixel takes whichever multiplier comes closer. Where the back buffer equals `offset + multiplier * hudless`, clamped at 1 for an 8-bit back buffer, the runtime is given the HUD-less color for the back buffer as well, with no UI there, so it turns the scene alone. `frame_warp_overlay_compose.comp.slang` then gives such a pixel `offset + multiplier * warped`, so the scene turns behind the scope while the scope stays put. A pixel the overlays do not explain this way, such as UI drawn over them, is held as UI and gets the back buffer's pixel back. So is a pixel where the overlays scale the three channels differently. The UI alpha alone cannot do this, because the runtime blends by `1 - uiAlpha`, which never brightens.
 
 The runtime writes a storage image in the back buffer's format, or in RGBA16F when that format cannot be a storage image, and Remix copies it back into the back buffer.
 
@@ -177,6 +180,7 @@ Version 310.7.0.0 of the runtime has no parameter that turns the fill off, and i
 5. The frame's own dither falls on other pixels. Such a pixel equals the drawn frame's pixel at its place, and the pass replaces it with the HUD-less color of the pixel that the marker shows the runtime warps there.
 6. A pixel the turn moved by less than 2 pixels is left as it is, because the runtime could have taken it from its own place without filling it. The runtime's source for a pixel lies within 2 pixels of where M puts it: 1.65 pixels at most on a turn of 40°, and half a pixel on turns under a degree. A marker pixel from further off is ignored.
 7. The UI and the first person meshes are left as they are.
+8. Overlays drawn after the HUD-less copy go back over the result, so a white area behind the scope's ring stays black.
 
 The runtime's second run and the pass take GPU time only while the option is on.
 

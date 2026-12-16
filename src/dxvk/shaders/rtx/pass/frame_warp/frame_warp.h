@@ -23,14 +23,46 @@
 
 #include "rtx/utility/shader_types.h"
 
-#define FRAME_WARP_UI_ALPHA_BACKBUFFER 0
-#define FRAME_WARP_UI_ALPHA_HUDLESS    1
-#define FRAME_WARP_UI_ALPHA_OUTPUT     2
+#define FRAME_WARP_UI_ALPHA_BACKBUFFER                 0
+#define FRAME_WARP_UI_ALPHA_HUDLESS                    1
+#define FRAME_WARP_UI_ALPHA_OUTPUT                     2
+#define FRAME_WARP_UI_ALPHA_OVERLAY_OVER_WHITE_INPUT   3
+#define FRAME_WARP_UI_ALPHA_OVERLAY_OVER_GREY_INPUT    4
+#define FRAME_WARP_UI_ALPHA_OVERLAY_OVER_BLACK_INPUT   5
 
 struct FrameWarpUiAlphaArgs {
   uvec2 resolution;
   // A channel that moved further than this from the HUD-less copy marks its pixel as UI.
   float threshold;
+  // Set when the overlays drawn after the HUD-less copy are bound as drawn over white, grey and black pictures.
+  uint overlayResponse;
+  // The back buffer is within this of what the overlays' response predicts, where the response explains a pixel.
+  float overlayTolerance;
+  // Holds the grey the overlays were drawn over.
+  float greyLevel;
+  // Set when the back buffer clamps at 1, as one in an 8-bit format does.
+  uint clampsToOne;
+  uint pad;
+};
+
+#define FRAME_WARP_OVERLAY_COMPOSE_BACKBUFFER_INPUT         0
+#define FRAME_WARP_OVERLAY_COMPOSE_HUDLESS_INPUT            1
+#define FRAME_WARP_OVERLAY_COMPOSE_OVER_WHITE_INPUT         2
+#define FRAME_WARP_OVERLAY_COMPOSE_OVER_GREY_INPUT          3
+#define FRAME_WARP_OVERLAY_COMPOSE_OVER_BLACK_INPUT         4
+#define FRAME_WARP_OVERLAY_COMPOSE_OUTPUT_INPUT_OUTPUT      5
+
+struct FrameWarpOverlayComposeArgs {
+  uvec2 resolution;
+  // Brings the warp's copies of the back buffer back to its scale while an HDR picture is scaled for the warp.
+  float copyScale;
+
+  // These match FrameWarpUiAlphaArgs, so that both passes read each pixel alike.
+  float threshold;
+  float tolerance;
+  float greyLevel;
+  uint clampsToOne;
+
   uint pad;
 };
 

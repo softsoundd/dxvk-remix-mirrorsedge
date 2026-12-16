@@ -118,6 +118,19 @@ namespace dxvk {
     // The D3D9 layer emits this wherever it takes the HUD-less copy for frame generation.
     void captureHudless(RtxContext* ctx, const Rc<DxvkImage>& backbufferImage);
 
+    // The D3D9 layer also draws the overlays over a picture of this 8-bit grey, which keeps multipliers up to 2 clear of a clamp at 1.
+    static constexpr uint32_t kOverlayResponseGreyLevel = 128;
+
+    // Holds this frame's overlays drawn after the HUD-less copy, as drawn over white, grey and black pictures of the back buffer's size.
+    struct OverlayResponse {
+      Rc<DxvkImageView> overWhite;
+      Rc<DxvkImageView> overGrey;
+      Rc<DxvkImageView> overBlack;
+    };
+
+    // Takes this frame's overlay response. Where the overlays scale the scene, the warp then turns the scene alone and puts them back over it.
+    void setOverlayResponse(OverlayResponse response);
+
     // Warps the finished back buffer in place, as the frame's last work ahead of its present.
     void apply(RtxContext* ctx, DxvkBarrierSet& barriers, const Rc<DxvkImage>& backbufferImage, const MouseReads& mouseReads,
                uint64_t reflexFrameId);
@@ -196,7 +209,10 @@ namespace dxvk {
     // Creates the feature for the output's size.
     // Returns false when NGX refuses it.
     bool ensureFeature(RtxContext* ctx, const VkExtent2D& extent);
-    void dispatchUiAlpha(RtxContext* ctx);
+    // Takes the overlays' response when the D3D9 layer handed one over for this frame, and null views otherwise.
+    void dispatchUiAlpha(RtxContext* ctx, const OverlayResponse& overlays);
+    // Puts the overlays back over the warped output, which the runtime turned without them.
+    void dispatchOverlayCompose(RtxContext* ctx, const OverlayResponse& overlays);
     // Multiplies the color of one of the warp's pictures by the scale, in place.
     void dispatchScale(RtxContext* ctx, const Resources::Resource& image, float scale);
     // Makes the marker pictures for rtx.frameWarp.debugShowUnrendered, once for each back buffer size.
@@ -252,6 +268,10 @@ namespace dxvk {
 
     // Holds the frame the HUD-less copy was taken on, which the warp checks against its own.
     uint32_t m_hudlessFrameId = kInvalidFrameIndex;
+
+    // Hold the overlays' response the D3D9 layer handed over, and the frame it was drawn on.
+    OverlayResponse m_overlayResponse;
+    uint32_t m_overlayResponseFrameId = kInvalidFrameIndex;
 
     // Holds the Reflex frame IDs of the frames warped last, each in the slot its ID picks.
     std::array<std::atomic<uint64_t>, 8> m_lateWarpedFrames;

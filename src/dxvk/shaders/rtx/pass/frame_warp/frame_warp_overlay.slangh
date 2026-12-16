@@ -1,0 +1,94 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// Tells what the overlays drawn after the HUD-less copy, such as a sniper scope, did to a pixel of the back buffer.
+// The UI alpha pass and the pass that puts the overlays back over the warped scene both read pixels with this.
+// See documentation/FrameWarp.md, "How it works".
+
+// The overlays leave the pixel as it is.
+static const uint kFrameWarpOverlayNone = 0;
+// The overlays turn the scene into offset + multiplier * scene, so the warp can turn the scene behind them.
+static const uint kFrameWarpOverlayScaled = 1;
+// The pixel holds UI drawn over the overlays, or an overlay that does not scale the scene, and stays where it was drawn.
+static const uint kFrameWarpOverlayHeld = 2;
+
+// Holds a pixel's kind, and the overlays' multiplier and offset there.
+struct FrameWarpOverlayPixel {
+  uint kind;
+  float multiplier;
+  float3 offset;
+};
+
+float frameWarpMaxComponent(float3 value) {
+  return max(value.r, max(value.g, value.b));
+}
+
+float frameWarpMinComponent(float3 value) {
+  return min(value.r, min(value.g, value.b));
+}
+
+// Returns how far the back buffer is from what an overlay scaling the scene by multiplier would show.
+float frameWarpOverlayResidual(float3 backbuffer, float3 hudless, float3 offset, float multiplier, bool clampsToOne) {
+  const float3 output = offset + multiplier * hudless;
+  const float3 shown = clampsToOne ? saturate(output) : output;
+  return frameWarpMaxComponent(abs(backbuffer - shown));
+}
+
+// greyLevel is the grey the overlays were drawn over. A channel that moved further than threshold from the HUD-less copy changed.
+// The back buffer is within tolerance of the overlays' output where they explain it, after clamping to 1 when clampsToOne is set.
+FrameWarpOverlayPixel classifyFrameWarpOverlay(float3 backbuffer, float3 hudless, float3 overWhite, float3 overGrey, float3 overBlack,
+                                               float greyLevel, float threshold, float tolerance, bool clampsToOne) {
+  FrameWarpOverlayPixel pixel;
+  pixel.offset = overBlack;
+
+  // The white picture misses a multiplier past 1, which the overlay clamps there.
+  // The grey one misses an overlay that darkens dark colors more than bright ones.
+  const float3 whiteMultipliers = overWhite - overBlack;
+  const float3 greyMultipliers = (overGrey - overBlack) / greyLevel;
+  const float whiteMultiplier = (whiteMultipliers.r + whiteMultipliers.g + whiteMultipliers.b) / 3.0f;
+  const float greyMultiplier = (greyMultipliers.r + greyMultipliers.g + greyMultipliers.b) / 3.0f;
+
+  // A black scene under an overlay that hides it looks unchanged, so the overlays' response decides that too.
+  const bool overlaid = abs(whiteMultiplier - 1.0f) > tolerance || abs(greyMultiplier - 1.0f) > tolerance ||
+                        frameWarpMaxComponent(pixel.offset) > threshold;
+  if (!overlaid && frameWarpMaxComponent(abs(backbuffer - hudless)) <= threshold) {
+    pixel.kind = kFrameWarpOverlayNone;
+    pixel.multiplier = 1.0f;
+    return pixel;
+  }
+
+  const float whiteResidual = frameWarpOverlayResidual(backbuffer, hudless, pixel.offset, whiteMultiplier, clampsToOne);
+  const float greyResidual = frameWarpOverlayResidual(backbuffer, hudless, pixel.offset, greyMultiplier, clampsToOne);
+  const bool fromGrey = greyResidual < whiteResidual;
+  pixel.multiplier = fromGrey ? greyMultiplier : whiteMultiplier;
+  const float3 multipliers = fromGrey ? greyMultipliers : whiteMultipliers;
+
+  // The rounding of the multiplier grows with the scene's brightness, which goes past 1 in an HDR back buffer.
+  const float allowed = tolerance * max(1.0f, frameWarpMaxComponent(hudless));
+  const bool explained = min(whiteResidual, greyResidual) <= allowed;
+  // One multiplier has to serve all three channels.
+  const bool uniform = frameWarpMaxComponent(multipliers) - frameWarpMinComponent(multipliers) <= tolerance;
+
+  pixel.kind = explained && uniform ? kFrameWarpOverlayScaled : kFrameWarpOverlayHeld;
+  return pixel;
+}

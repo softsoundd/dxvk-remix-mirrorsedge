@@ -106,6 +106,10 @@ namespace dxvk {
     // Copies the pre-UI backbuffer into the HUD-less copies of frame generation and Frame Warp. Emitted by the D3D9 layer.
     void captureNgxPassthroughHudless(const Rc<DxvkImage>& backbufferImage, bool forFrameGeneration, bool forFrameWarp);
 
+    // Hands Frame Warp this frame's deferred overlays as drawn over white, grey and black pictures. Emitted by the D3D9 layer.
+    void setFrameWarpOverlayResponse(const Rc<DxvkImageView>& overlayOverWhite, const Rc<DxvkImageView>& overlayOverGrey,
+                                     const Rc<DxvkImageView>& overlayOverBlack);
+
     // Warps the finished backbuffer with NVIDIA Frame Warp, as the frame's last work ahead of its present.
     // Emitted by the D3D9 layer, with the game's mouse reads the bridge reported for this frame and the frame's Reflex frame ID.
     void applyFrameWarp(const Rc<DxvkImage>& backbufferImage, const RtxFrameWarp::MouseReads& mouseReads, uint64_t reflexFrameId);
