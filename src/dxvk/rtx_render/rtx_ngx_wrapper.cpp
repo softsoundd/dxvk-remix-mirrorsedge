@@ -56,6 +56,7 @@
 
 #include "rtx_resources.h"
 #include "rtx_semaphore.h"
+#include "../imgui/dxvk_imgui.h"
 
 #include <dxvk_device.h>
 #include "../util/util_env.h"
@@ -106,6 +107,21 @@ namespace dxvk
       snprintf(buf, sizeof(buf), "(code: 0x%08x, info: %ls)", result, GetNGXResultAsString(result));
       buf[sizeof(buf) - 1] = '\0';
       return std::string(buf);
+    }
+
+    // Returns true when the driver reports a device-local heap over budget.
+    bool isVideoMemoryShort(const DxvkDevice* pDevice) {
+      const DxvkAdapterMemoryInfo memoryInfo = pDevice->adapter()->getMemoryHeapInfo();
+
+      for (uint32_t i = 0; i < memoryInfo.heapCount; i++) {
+        const DxvkAdapterMemoryHeapInfo& heap = memoryInfo.heaps[i];
+
+        if ((heap.heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && heap.memoryAllocated > heap.memoryBudget) {
+          return true;
+        }
+      }
+
+      return false;
     }
 
     NVSDK_NGX_Resource_VK ViewToResourceVK(const Rc<DxvkImageView>& view, bool isUAV) {
@@ -283,6 +299,14 @@ namespace dxvk
         "NVIDIA DLSS-NR requires driver ", getDriverVersionString(requiredDriver),
         " or newer, but driver ", getDriverVersionString(installedDriver), " is installed.");
     }
+  }
+
+  void showNGXFeatureFailure(const DxvkDevice* pDevice, const std::string& title, const std::string& action) {
+    const std::string subText = isVideoMemoryShort(pDevice)
+      ? action + "\nLikely cause: Video memory is full. See the log file."
+      : action + "\nSee the log file for details.";
+
+    ImGUI::showToast(title, subText);
   }
 
   void NVSDK_CONV NVSDK_NGX_AppLogCallback(const char* message, NVSDK_NGX_Logging_Level loggingLevel, NVSDK_NGX_Feature sourceComponent) {
@@ -820,7 +844,7 @@ namespace dxvk
     releaseNGXFeature();
   }
 
-  void NGXDLSSContext::initialize(Rc<DxvkContext> renderContext,
+  bool NGXDLSSContext::initialize(Rc<DxvkContext> renderContext,
                                   uint32_t maxRenderSize[2],
                                   uint32_t displayOutSize[2],
                                   bool isContentHDR,
@@ -881,8 +905,11 @@ namespace dxvk
 
     if (NVSDK_NGX_FAILED(result)) {
       Logger::warn(str::format("Failed to create DLSS feature: ", resultToString(result)));
-      return;
+      releaseNGXFeature();
+      return false;
     }
+
+    return true;
   }
 
   void NGXDLSSContext::releaseNGXFeature() {
@@ -1109,13 +1136,13 @@ namespace dxvk
     evalParams.pOutputInterpFrame = &ngxOutput;
 
     const Matrix4& viewToProjection = camera.getViewToProjection();
-    const Matrix4& viewToWorld = camera.getViewToWorld();
     const Matrix4& projectionToView = camera.getProjectionToView();
-    const Matrix4& prevWorldToView = camera.getPreviousWorldToView();
-    const Matrix4& prevViewToProjection = camera.getPreviousViewToProjection();
 
-    const Matrix4 clipToPrevClip = prevViewToProjection * prevWorldToView * viewToWorld * projectionToView;
-    const Matrix4 prevClipToClip = inverse(clipToPrevClip);
+    // Formed in double, as the passthrough motion vectors are, before the conversion to fp32.
+    const Matrix4d clipToPrevClipDouble =
+      camera.getPreviousViewToProjection() * camera.getPreviousWorldToView() * camera.getViewToWorld() * camera.getProjectionToView();
+    const Matrix4 clipToPrevClip { clipToPrevClipDouble };
+    const Matrix4 prevClipToClip { inverse(clipToPrevClipDouble) };
 
     NVSDK_NGX_DLSSG_Opt_Eval_Params consts = {};
     toNGX(consts.cameraViewToClip, viewToProjection);

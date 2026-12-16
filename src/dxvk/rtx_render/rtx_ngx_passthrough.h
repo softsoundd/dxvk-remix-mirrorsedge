@@ -689,6 +689,9 @@ namespace dxvk {
     struct DlssFeature {
       std::unique_ptr<NGXDLSSContext> context;
       bool needsInitialize = true;
+      // False when NGX could not create the feature at the last initialization.
+      // The slot is not evaluated until a setting change initializes it again.
+      bool created = false;
       // Stores the DxvkDLSS::DLSSPreset this feature was created with.
       // Holds -1 until the first initialization.
       int initializedRenderPreset = -1;
