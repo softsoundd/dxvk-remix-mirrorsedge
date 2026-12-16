@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,16 @@ namespace {
       translation = translation + motion;
     }
     return pose;
+  }
+
+  // Returns a placement's four columns: a basis yawed by yawRadians and scaled by scale, then the translation.
+  std::array<Vector4, 4> makePlacement(float yawRadians, float scale, const Vector3& translation) {
+    const float cosine = std::cos(yawRadians) * scale;
+    const float sine = std::sin(yawRadians) * scale;
+    return { Vector4(cosine, sine, 0.0f, 0.0f),
+             Vector4(-sine, cosine, 0.0f, 0.0f),
+             Vector4(0.0f, 0.0f, scale, 0.0f),
+             Vector4(translation.x, translation.y, translation.z, 1.0f) };
   }
 
   // Returns a horizontal view direction at the given yaw, scaled to the given length.
@@ -210,6 +221,48 @@ namespace {
     expect(ngxPassthrough::bonePaletteChanged(guardBCurrent.data(), guardACurrent.data(), comparedRegisters, kNoShift,
                                               kTranslationTolerance),
            "guard B read as a repeat draw of guard A");
+  }
+
+  // A held weapon follows the hand it is attached to, so an idle sway changes its LocalToWorld by tiny amounts.
+  // Mirror's Edge re-uploads a static placement exactly, so any change there is motion.
+  void testPlacementHeldStill() {
+    std::cout << "  testPlacementHeldStill" << std::endl;
+
+    // Matches the tolerance the velocity capture allows a placement while a scene-wide offset is in force.
+    constexpr float kOffsetTolerance = 0.05f;
+    constexpr float kYaw = 0.4f;
+    const Vector3 weaponPosition(19305.1f, -3015.73f, 8578.56f);
+    const std::array<Vector4, 4> weapon = makePlacement(kYaw, 1.0f, weaponPosition);
+
+    const auto heldStill = [&](const std::array<Vector4, 4>& current, const Vector3& shift, float tolerance) {
+      return ngxPassthrough::placementHeldStill(current.data(), weapon.data(), shift, tolerance);
+    };
+
+    expect(heldStill(weapon, kNoShift, 0.0f), "a placement re-uploaded unchanged");
+
+    // The smallest step a float can take at the weapon's coordinates is still motion.
+    std::array<Vector4, 4> nudged = weapon;
+    nudged[3].x = std::nextafter(nudged[3].x, std::numeric_limits<float>::infinity());
+    expect(!heldStill(nudged, kNoShift, 0.0f), "a translation that moved by one float step");
+
+    // A turn of a few thousandths of a degree and a scale change both fall within the same-placement test's tolerance.
+    expect(!heldStill(makePlacement(kYaw + 5e-5f, 1.0f, weaponPosition), kNoShift, 0.0f), "a basis that turned slightly");
+    expect(!heldStill(makePlacement(kYaw, 1.00005f, weaponPosition), kNoShift, 0.0f), "a basis that scaled slightly");
+
+    // Where LocalToWorld takes a scene-wide offset, a placement that held still moved by that offset, give or take rounding.
+    const Vector3 sceneShift(120.0f, -40.0f, 8.0f);
+    expect(heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift + Vector3(0.01f, 0.0f, 0.0f)), sceneShift,
+                     kOffsetTolerance),
+           "a placement that took the scene offset");
+    expect(!heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift + Vector3(0.0f, 0.2f, 0.0f)), sceneShift,
+                      kOffsetTolerance),
+           "a placement that moved beside the scene offset");
+    expect(!heldStill(makePlacement(kYaw, 1.0f, weaponPosition + sceneShift), kNoShift, kOffsetTolerance),
+           "a placement that moved by an offset that is not in force");
+
+    // The offset only shifts translations, so its tolerance leaves the basis held to an exact match.
+    expect(!heldStill(makePlacement(kYaw + 5e-5f, 1.0f, weaponPosition + sceneShift), sceneShift, kOffsetTolerance),
+           "a basis that turned beside the scene offset");
   }
 
   // A cutscene cut that turns the camera resets history, while turning within the threshold does not.
@@ -420,6 +473,7 @@ int main() {
     testUploadedBoneRegisters();
     testPaletteChange();
     testPoseDelta();
+    testPlacementHeldStill();
     testViewTurn();
     testViewProjectionHandedness();
     testReflectionCopySize();

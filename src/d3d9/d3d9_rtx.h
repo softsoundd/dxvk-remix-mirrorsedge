@@ -427,6 +427,8 @@ namespace dxvk {
       // for objects first sighted with non-gentle motion, lastEmitFrame drives the
       // decay. Together they ensure static placements swapping visibility (culling
       // pop-in/out) cannot fabricate velocity.
+      // A confirmed mover also emits changes too small to count as motion on their own,
+      // such as an attachment's idle sway.
       bool wasMoving = false;
       Vector3 lastMoveDelta = Vector3(0.0f, 0.0f, 0.0f);
       float lastRotScaleDelta = 0.0f;
@@ -506,6 +508,7 @@ namespace dxvk {
     // the object under investigation is on screen, since a log that fires by itself samples startup
     // instead. Budgeted per draw kind rather than per frame: world geometry is hundreds of draws
     // and comes first, so a single budget is spent before a character is ever reached.
+    // Passes the capture rejects for lacking depth writes are not logged, since every lit mesh has several.
     static constexpr uint32_t kNgxVelocityDumpMaxSkinnedPerFrame = 40;
     static constexpr uint32_t kNgxVelocityDumpMaxDynamicPerFrame = 20;
     static constexpr uint32_t kNgxVelocityDumpMaxRigidPerFrame = 12;
@@ -535,6 +538,7 @@ namespace dxvk {
       uint32_t missBeyondTranslation = 0;
       uint32_t missBeyondRotation = 0;
       uint32_t claimedWithoutVelocity = 0;
+      uint32_t smallMotionKept = 0;
       uint32_t pairedBeyondBounds = 0;
       uint32_t sharedSkinnedPlacements = 0;
       uint32_t skippedNoCamera = 0;

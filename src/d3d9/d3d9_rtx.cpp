@@ -1943,6 +1943,11 @@ namespace dxvk {
       if (likely(m_ngxVelocityDumpFramesLeft == 0)) {
         return false;
       }
+      // The depth-write gate below rejects passes without depth writes, except those of CPU-modified meshes.
+      // Logging them would spend the budget before the meshes drawn late in the frame are reached.
+      if (!zWriteEnabled && !dynamicMeshShape) {
+        return false;
+      }
       if (skinned) {
         return m_ngxVelocityDumpSkinnedThisFrame++ < kNgxVelocityDumpMaxSkinnedPerFrame;
       }
@@ -1967,6 +1972,7 @@ namespace dxvk {
         " streamOffset=", d3d9State().vertexBuffers[0].offset,
         " zwrite=", d3d9State().renderStates[D3DRS_ZWRITEENABLE] != FALSE ? 1 : 0,
         " zfunc=", int(d3d9State().renderStates[D3DRS_ZFUNC]),
+        " depthClears=", m_ngxDepthClearsThisFrame,
         " vp=", vp.X, ",", vp.Y, " ", vp.Width, "x", vp.Height,
         " z=", vp.MinZ, "..", vp.MaxZ,
         " sceneVp=", m_ngxSceneViewport.X, ",", m_ngxSceneViewport.Y, " ",
@@ -2338,6 +2344,7 @@ namespace dxvk {
     // already handled this frame (depth prepass + base pass, multi-pass lighting). Static
     // placements get no velocity draw - the camera reprojection is exact for them. Skinned
     // instances with a changed palette are animation in place and always emitted.
+    // So are confirmed movers whose transform changed by less than this test tolerates.
     //
     // Rigid and CPU-modified draws continue the first instance at their placement. Characters can
     // share a mesh and a placement, as Matinee actors placed at one spot do, so a skinned draw needs
@@ -2394,13 +2401,26 @@ namespace dxvk {
       const bool contentAnimated = (skinned && bonesChangedFrom(instance.bones, expectedBoneShift)) ||
                                    (dynamicMesh && dynamicPositionsChangedFrom(instance.dynamicPositions));
 
-      if (contentAnimated) {
+      // A confirmed mover keeps its velocity through changes too small to fail the placement test,
+      // like an attachment's idle sway. A placement at rest re-uploads its transform exactly,
+      // apart from rounding where LocalToWorld carries the scene-wide offset.
+      const float restTolerance = lengthSqr(m_ngxGlobalTransformOffset) > 0.0f ? kOffsetClusterTolerance : 0.0f;
+      const bool confirmedMoverMoved =
+        !repeatDraw && instance.wasMoving &&
+        !ngxPassthrough::placementHeldStill(&sightingObjectToWorld[0], &instance.objectToWorld[0],
+                                            m_ngxGlobalTransformOffset, restTolerance);
+      const bool emitVelocity = contentAnimated || confirmedMoverMoved;
+
+      if (emitVelocity) {
         appendVelocityDraw(sightingObjectToWorld, instance.worldToProjection, instance.objectToWorld,
                            instance.bones, instance.dynamicPositions);
         instance.lastEmitFrame = m_ue3FrameCounter;
         instance.lastEmitDrawIndex = uint32_t(m_ngxVelocityDraws.size() - 1);
         instance.lastEmitPrevObjectToWorld = instance.objectToWorld;
         instance.lastEmitPrevWorldToProjection = instance.worldToProjection;
+        if (!contentAnimated) {
+          m_ngxVelocityStats.smallMotionKept++;
+        }
       }
 
       if (skinned) {
@@ -2472,7 +2492,7 @@ namespace dxvk {
       m_ngxVelocityStats.exactMatches++;
       dumpPairingOutcome("outcome=", repeatDraw ? "repeat draw" : "same placement",
                          " candidates=", samePlacementCandidates, " poseDelta=", samePlacementPoseDelta,
-                         " sharedPlacement=", sharedSkinnedPlacement ? 1 : 0, " emitted=", contentAnimated ? 1 : 0);
+                         " sharedPlacement=", sharedSkinnedPlacement ? 1 : 0, " emitted=", emitVelocity ? 1 : 0);
       return;
     }
 
@@ -2597,9 +2617,10 @@ namespace dxvk {
         (objectToWorld[3].xyz() - matchedInstance->objectToWorld[3].xyz()) - m_ngxGlobalTransformOffset;
 
       // Emission gate: a pairing only produces velocity when the motion is believable.
-      //  - Negligible deltas (one-time transform settles) are claimed silently: sub-pixel
-      //    motion is served equally well by camera reprojection.
-      //  - Confirmed movers (wasMoving) emit on sight.
+      //  - Negligible deltas (one-time transform settles) of unconfirmed instances are claimed silently:
+      //    sub-pixel motion is served equally well by camera reprojection.
+      //  - Confirmed movers (wasMoving) emit on sight, negligible deltas included,
+      //    since an attachment's idle sway close to the camera spans pixels.
       //  - Unconfirmed instances emit immediately only for gentle motion, plausible for
       //    an object accelerating from rest. Larger first deltas - what a visibility swap
       //    between two placements of the same asset looks like - must repeat consistently
@@ -2663,6 +2684,12 @@ namespace dxvk {
             std::abs(matchedRotScaleDelta - matchedInstance->lastRotScaleDelta) <= std::max(0.25f * matchedRotScaleDelta, 0.05f);
 
           emitVelocity = identityStable && hadMotion && translationConsistent && rotScaleConsistent;
+        }
+      } else {
+        // Negligible motion lies within the per-frame bounds, so wasMoving vouches for it.
+        emitVelocity = matchedInstance->wasMoving;
+        if (emitVelocity) {
+          m_ngxVelocityStats.smallMotionKept++;
         }
       }
 
@@ -5497,6 +5524,7 @@ namespace dxvk {
     m_ngxVelocityWindow.missBeyondTranslation += m_ngxVelocityStats.missBeyondTranslation;
     m_ngxVelocityWindow.missBeyondRotation += m_ngxVelocityStats.missBeyondRotation;
     m_ngxVelocityWindow.claimedWithoutVelocity += m_ngxVelocityStats.claimedWithoutVelocity;
+    m_ngxVelocityWindow.smallMotionKept += m_ngxVelocityStats.smallMotionKept;
     m_ngxVelocityWindow.pairedBeyondBounds += m_ngxVelocityStats.pairedBeyondBounds;
     m_ngxVelocityWindow.sharedSkinnedPlacements += m_ngxVelocityStats.sharedSkinnedPlacements;
     m_ngxVelocityWindow.skippedNoCamera += m_ngxVelocityStats.skippedNoCamera;
@@ -5523,6 +5551,7 @@ namespace dxvk {
         m_ngxVelocityWindow.missBeyondTranslation, " beyond translation / ",
         m_ngxVelocityWindow.missBeyondRotation, " beyond rotation), ",
         m_ngxVelocityWindow.claimedWithoutVelocity, " claimed without velocity, ",
+        m_ngxVelocityWindow.smallMotionKept, " kept through small motion, ",
         m_ngxVelocityWindow.pairedBeyondBounds, " paired beyond the motion bounds, ",
         m_ngxVelocityWindow.sharedSkinnedPlacements, " skinned sightings shared a placement with another pose, skipped: ",
         m_ngxVelocityWindow.skippedNoCamera, " no camera / ",

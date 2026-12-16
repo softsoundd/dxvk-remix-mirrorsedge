@@ -94,6 +94,23 @@ namespace dxvk {
       return distanceSum / float(comparedBones);
     }
 
+    // Returns true when a placement held still between two sightings, each given as four columns with the translation last.
+    // A placement that held still re-uploads its basis exactly.
+    // Its translation moves by expectedTranslationShift, give or take translationTolerance.
+    inline bool placementHeldStill(const Vector4* pColumns, const Vector4* pPreviousColumns,
+                                   const Vector3& expectedTranslationShift, float translationTolerance) {
+      for (uint32_t column = 0; column < 3; column++) {
+        if (pColumns[column].x != pPreviousColumns[column].x ||
+            pColumns[column].y != pPreviousColumns[column].y ||
+            pColumns[column].z != pPreviousColumns[column].z) {
+          return false;
+        }
+      }
+
+      const Vector3 residual = (pColumns[3].xyz() - pPreviousColumns[3].xyz()) - expectedTranslationShift;
+      return lengthSqr(residual) <= translationTolerance * translationTolerance;
+    }
+
     // Returns true when the view direction turned by more than maxAngleDegrees between two frames.
     // Returns false when maxAngleDegrees is 0 or less, or when either direction has no length.
     inline bool viewTurnedBeyond(const Vector3& forward, const Vector3& previousForward, float maxAngleDegrees) {
