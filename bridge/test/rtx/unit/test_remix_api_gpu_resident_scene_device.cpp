@@ -26,16 +26,16 @@
 // and checks the colors of the panels below in a screenshot of a late frame.
 // Bridged calls return before the server runs them, so the panels show whether each call took effect.
 // The panels form a 3 x 3 grid in front of the camera. Each one checks one kind of call:
-//   Row 0: a retained instance (green), an instance moved into place by SceneInstanceUpdate (blue),
+//   Row 0: a retained instance with two overlapping patches from UpdateTextureFromMemory,
+//          an instance moved into place by SceneInstanceUpdate (blue),
 //          and a removed instance (dark).
 //   Row 1: a material that UpdateMaterial turns from red to green,
 //          a frame-local panel with the emissive texture from CreateTextureFromFile, whose UV bounds wrap its left half to the blue half,
 //          with UV bounds looping enabled by a config layer that the app acquires twice and releases once,
 //          and an emissive texture from CreateTextureFromMemory.
 //          The file texture has a red left half and a blue right half.
-//          The memory texture takes two upload parts through the bridge.
-//          The first part fills a little more than the top half, with a green left half and a red right half.
-//          The second part fills the rest, and is blue.
+//          Both memory textures start with a green and red top half and a blue bottom half.
+//          One batch patches both textures. Only the top right of this panel changes, to blue.
 //   Row 2: a diffuse panel lit by a retained light that SceneLightUpdate turns from red to green,
 //          a diffuse panel whose retained light SceneLightRemove removes (dark),
 //          and a panel whose mesh and material are destroyed and created again with the texture file of row 1.
@@ -47,13 +47,14 @@
 // so the lit panel also shows that the runtime gave the meshes distinct handles.
 // Both modes also create a texture from a missing file and destroy it.
 // The server never maps that handle, so the destroy must not stop the server.
-// The config layer calls run in both modes, and the app checks the results that AcquireConfigLayer brings back.
+// Both modes check the results of AcquireConfigLayer and read the resolved value after the layer takes effect.
 // The camera comes from a D3D9 draw, as the bridge does not forward SetupCamera.
 // While the GPU-resident scene is enabled, that draw only sets the camera and is not ray traced.
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -76,6 +77,10 @@ namespace {
 
   constexpr int kFrameCount = 70;
   constexpr int kChangeFrame = 10;
+
+  // A string that fills half the channel leaves no room for the reply headers when the ring wraps.
+  constexpr uint32_t kServerChannelBytes = 128 * 1024;
+  constexpr char kLargeOption[] = "rtx.captureTimestampReplacement";
 
   // The memory texture takes two upload parts, and the second part is a little shorter than the first.
   constexpr uint32_t kMemoryTextureWidth = 2048;
@@ -178,13 +183,14 @@ namespace {
     const std::string confPath = path.substr(0, path.find_last_of("\\/") + 1) + "gpu_resident_layer.conf";
     std::ofstream conf(confPath);
     conf << "rtx.materials.enableUvBoundsLooping = True\n";
+    conf << kLargeOption << " = " << std::string(kServerChannelBytes / 2, 'x') << '\n';
     return confPath;
   }
 
   // Creates a BGRA8 sRGB texture.
   // The rows of the first upload part have a green left half and a red right half.
   // The rows of the second upload part are blue.
-  remixapi_TextureHandle createTwoPartTextureFromMemory() {
+  remixapi_TextureHandle createTwoPartTextureFromMemory(uint64_t hash) {
     std::vector<uint8_t> pixels(size_t(kMemoryTextureWidth) * kMemoryTextureHeight * 4);
     for (size_t pixel = 0; pixel < pixels.size() / 4; ++pixel) {
       const bool secondPart = pixel / kMemoryTextureWidth >= kMemoryTextureRowsPerPart;
@@ -197,7 +203,7 @@ namespace {
     remixapi_TextureFromMemoryInfo info = {};
     {
       info.sType = REMIXAPI_STRUCT_TYPE_TEXTURE_FROM_MEMORY_INFO;
-      info.hash = 0x6D656D6F7279;
+      info.hash = hash;
       info.pixelData = pixels.data();
       info.width = kMemoryTextureWidth;
       info.height = kMemoryTextureHeight;
@@ -208,6 +214,37 @@ namespace {
     remixapi_TextureHandle texture = nullptr;
     checkStatus(g_remix.CreateTextureFromMemory(&info, &texture), "CreateTextureFromMemory");
     return texture;
+  }
+
+  void patchTextures(remixapi_TextureHandle first, remixapi_TextureHandle second, remixapi_TextureHandle file) {
+    constexpr uint32_t kHalfWidth = kMemoryTextureWidth / 2;
+    constexpr uint32_t kStride = kMemoryTextureWidth + kHalfWidth;
+    constexpr uint32_t kPitch = kStride * sizeof(uint32_t);
+    constexpr auto kFormat = REMIXAPI_IMAGE_FORMAT_BGRA8_SRGB;
+
+    // The first patch fills two parts, blue then red. The second uses the green padding to overwrite the top right.
+    std::vector<uint32_t> pixels(kStride * kMemoryTextureHeight, 0xff00ff00);
+    for (uint32_t row = 0; row < kMemoryTextureHeight; ++row) {
+      std::fill_n(pixels.data() + row * kStride, kMemoryTextureWidth, row < kMemoryTextureRowsPerPart ? 0xff0000ff : 0xffff0000);
+    }
+    const auto* pData = reinterpret_cast<const uint8_t*>(pixels.data());
+    const remixapi_TexturePatch patches[] = {
+      { 0, 0, kMemoryTextureWidth, kMemoryTextureHeight, pData, kPitch, kFormat },
+      { kHalfWidth, 0, kHalfWidth, kMemoryTextureRowsPerPart, pData + kMemoryTextureWidth * sizeof(uint32_t), kPitch, kFormat },
+    };
+    remixapi_TexturePatch blue = { kHalfWidth, 0, kHalfWidth, kMemoryTextureRowsPerPart, pData, 1, kFormat };
+
+    // The two file panels must stay red and blue even when a matching green patch targets their texture.
+    const remixapi_TexturePatch green = { 0, 0, 2, 2, patches[1].pixelData, kPitch, REMIXAPI_IMAGE_FORMAT_RGBA8_SRGB };
+
+    // If a rejected batch applies its first entry, the untouched texels of the second texture will change.
+    remixapi_TextureBatchEntry entries[] = { { second, 1, patches }, { file, 1, &green }, { second, 1, &blue } };
+    const remixapi_TexturePatchInfo info = { REMIXAPI_STRUCT_TYPE_TEXTURE_PATCH_INFO, nullptr, 3, entries };
+    expectStatus(g_remix.UpdateTextureFromMemory(&info), REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS, "UpdateTextureFromMemory(short pitch)");
+
+    entries[0] = { first, 2, patches };
+    blue.rowPitch = kPitch;
+    checkStatus(g_remix.UpdateTextureFromMemory(&info), "UpdateTextureFromMemory");
   }
 
   remixapi_MaterialInfoOpaqueEXT makeOpaque(const remixapi_Float3D albedo) {
@@ -361,6 +398,7 @@ namespace {
     remixapi_TextureHandle texture = nullptr;
     remixapi_TextureHandle sameFileTexture = nullptr;
     remixapi_TextureHandle memoryTexture = nullptr;
+    remixapi_TextureHandle patchedTexture = nullptr;
     std::vector<remixapi_MaterialHandle> materials;
     std::vector<remixapi_SceneInstanceHandle> instances;
     remixapi_SceneInstanceHandle movedInstance = nullptr;
@@ -374,6 +412,10 @@ namespace {
 
   // Acquires the layer twice, which gives two handles to one runtime layer, and blends it in fully.
   void acquireLayers(Scene& scene, const std::string& confPath) {
+    auto info = remixapi_ConfigVariableResolvedInfo_init();
+    info.key = kLargeOption;
+    checkStatus(g_remix.GetConfigVariableResolved(&info), "GetConfigVariableResolved(before layer)");
+
     checkStatus(g_remix.AcquireConfigLayer(confPath.c_str(), 5000.0f, 0.5f, &scene.layer), "AcquireConfigLayer");
     checkStatus(g_remix.AcquireConfigLayer(confPath.c_str(), 5000.0f, 0.5f, &scene.sameLayer), "AcquireConfigLayer(same layer)");
     if (scene.layer == scene.sameLayer) {
@@ -391,6 +433,59 @@ namespace {
                  REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS, "SetConfigLayerBlending(infinite strength)");
 
     checkStatus(g_remix.SetConfigLayerBlending(scene.layer, 1.0f, 0.5f), "SetConfigLayerBlending");
+  }
+
+  void checkResolvedValue() {
+    auto info = remixapi_ConfigVariableResolvedInfo_init();
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS,
+                 "GetConfigVariableResolved(null key)");
+    info.key = "rtx.unknownBridgeTestOption";
+    expectStatus(g_remix.SetConfigVariable(info.key, nullptr), REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS,
+                 "SetConfigVariable(null value)");
+    checkStatus(g_remix.SetConfigVariable(info.key, "True"), "SetConfigVariable(one-way)");
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_GENERAL_FAILURE,
+                 "GetConfigVariableResolved(unknown key)");
+
+    info.key = kLargeOption;
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_GENERAL_FAILURE,
+                 "GetConfigVariableResolved(oversized size query)");
+    std::string buffer(kServerChannelBytes / 2 + 1, '#');
+    info.value = buffer.data();
+    info.valueSize = 1;
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_GENERAL_FAILURE,
+                 "GetConfigVariableResolved(oversized short buffer)");
+    info.valueSize = buffer.size();
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_GENERAL_FAILURE,
+                 "GetConfigVariableResolved(oversized full buffer)");
+
+    info = remixapi_ConfigVariableResolvedInfo_init();
+    info.key = "rtx.materials.enableUvBoundsLooping";
+    checkStatus(g_remix.SetConfigVariable(info.key, "invalid"), "SetConfigVariable(one-way invalid value)");
+    constexpr char kExpected[] = "True";
+    checkStatus(g_remix.GetConfigVariableResolved(&info), "GetConfigVariableResolved(size)");
+    if (info.valueSize != sizeof(kExpected)) {
+      logLine("FAILED: The size query must include the terminator.");
+      g_passed = false;
+    }
+
+    std::array<char, sizeof(kExpected)> value;
+    value.fill('#');
+    const auto untouched = value;
+    info.value = value.data();
+    info.valueSize = value.size() - 1;
+    expectStatus(g_remix.GetConfigVariableResolved(&info), REMIXAPI_ERROR_CODE_BUFFER_TOO_SMALL,
+                 "GetConfigVariableResolved(short buffer)");
+    if (info.valueSize != value.size() || value != untouched) {
+      logLine("FAILED: A short buffer must stay untouched and report the required size.");
+      g_passed = false;
+    }
+
+    info.valueSize = value.size();
+    checkStatus(g_remix.GetConfigVariableResolved(&info), "GetConfigVariableResolved(exact fit)");
+    if (info.valueSize != value.size() || std::memcmp(value.data(), kExpected, sizeof(kExpected))) {
+      logLine("FAILED: The config layer should enable UV bounds looping.");
+      g_passed = false;
+    }
   }
 
   void addLights(Scene& scene) {
@@ -439,20 +534,21 @@ namespace {
       return;
     }
 
-    const remixapi_MaterialHandle green = createEmissiveMaterial({ 0.0f, 1.0f, 0.0f });
+    scene.patchedTexture = createTwoPartTextureFromMemory(0x7061746368);
+    const remixapi_MaterialHandle patched = createEmissiveMaterial({ 1.0f, 1.0f, 1.0f }, scene.patchedTexture);
     const remixapi_MaterialHandle blue = createEmissiveMaterial({ 0.0f, 0.0f, 1.0f });
     const remixapi_MaterialHandle red = createEmissiveMaterial({ 1.0f, 0.0f, 0.0f });
     checkStatus(g_remix.CreateTextureFromFile(texturePath.c_str(), &scene.texture), "CreateTextureFromFile");
     checkStatus(g_remix.CreateTextureFromFile(texturePath.c_str(), &scene.sameFileTexture), "CreateTextureFromFile(same file)");
-    scene.memoryTexture = createTwoPartTextureFromMemory();
+    scene.memoryTexture = createTwoPartTextureFromMemory(0x6D656D6F7279);
     const remixapi_MaterialHandle textured = createEmissiveMaterial({ 1.0f, 1.0f, 1.0f }, scene.texture);
     const remixapi_MaterialHandle memoryTextured = createEmissiveMaterial({ 1.0f, 1.0f, 1.0f }, scene.memoryTexture);
     scene.updatedMaterial = createEmissiveMaterial({ 1.0f, 0.0f, 0.0f });
     scene.recreatedMaterial = createEmissiveMaterial({ 0.0f, 1.0f, 0.0f });
     const remixapi_MaterialHandle diffuse = createDiffuseMaterial();
-    scene.materials = { green, blue, red, textured, memoryTextured, scene.updatedMaterial, diffuse };
+    scene.materials = { patched, blue, red, textured, memoryTextured, scene.updatedMaterial, diffuse };
 
-    scene.retained = createPanel(green);
+    scene.retained = createPanel(patched);
     scene.moved = createPanel(blue);
     scene.removed = createPanel(red);
     scene.updatedMaterialPanel = createPanel(scene.updatedMaterial);
@@ -484,6 +580,8 @@ namespace {
     if (g_defaultScene) {
       return;
     }
+
+    patchTextures(scene.patchedTexture, scene.memoryTexture, scene.texture);
 
     const remixapi_InstanceInfo movedInfo = makeInstanceInfo(scene.moved, panelCenter(1, 0));
     checkStatus(g_remix.SceneInstanceUpdate(scene.movedInstance, &movedInfo), "SceneInstanceUpdate");
@@ -542,6 +640,7 @@ namespace {
     }
     checkStatus(g_remix.DestroyTexture(scene.sameFileTexture), "DestroyTexture(same file)");
     checkStatus(g_remix.DestroyTexture(scene.memoryTexture), "DestroyTexture(memory)");
+    checkStatus(g_remix.DestroyTexture(scene.patchedTexture), "DestroyTexture(patched)");
   }
 
   // Draws one small triangle far away, which gives Remix the camera.
@@ -566,6 +665,7 @@ int main() {
     return 1;
   }
 
+  std::ofstream(".trex/bridge.conf", std::ios::app) << "serverChannelMemSize = " << kServerChannelBytes << '\n';
   const HMODULE hClient = loadBridgeClient();
   if (hClient == nullptr) {
     return 1;
@@ -585,6 +685,22 @@ int main() {
 
   remixapi_InitializeLibraryInfo initInfo = {};
   initInfo.sType = REMIXAPI_STRUCT_TYPE_INITIALIZE_LIBRARY_INFO;
+  initInfo.version = REMIXAPI_VERSION_MAKE(0, 7, 2);
+  remixapi_Interface older = {};
+  checkStatus(pfnInitializeLibrary(&initInfo, &older), "InitializeLibrary(0.7.2)");
+  if (!older.CreateTextureFromMemory || older.UpdateTextureFromMemory) {
+    logLine("FAILED: The client wrote the wrong number of pointers for 0.7.2.");
+    return 1;
+  }
+
+  initInfo.version = REMIXAPI_VERSION_MAKE(0, 7, 3);
+  older = {};
+  checkStatus(pfnInitializeLibrary(&initInfo, &older), "InitializeLibrary(0.7.3)");
+  if (!older.UpdateTextureFromMemory || older.GetConfigVariableResolved) {
+    logLine("FAILED: The client wrote the wrong number of pointers for 0.7.3.");
+    return 1;
+  }
+
   initInfo.version = REMIXAPI_VERSION_MAKE(REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR, REMIXAPI_VERSION_PATCH);
   const remixapi_ErrorCode initStatus = pfnInitializeLibrary(&initInfo, &g_remix);
   if (initStatus != REMIXAPI_ERROR_CODE_SUCCESS) {
@@ -595,8 +711,9 @@ int main() {
       || g_remix.SceneInstanceRemove == nullptr || g_remix.UpdateMaterial == nullptr
       || g_remix.SceneLightAdd == nullptr || g_remix.SceneLightUpdate == nullptr || g_remix.SceneLightRemove == nullptr
       || g_remix.AcquireConfigLayer == nullptr || g_remix.SetConfigLayerBlending == nullptr || g_remix.ReleaseConfigLayer == nullptr
-      || g_remix.CreateTextureFromMemory == nullptr) {
-    logLine("FAILED: The bridge client does not expose the retained-instance, retained-light, config layer and texture functions.");
+      || g_remix.GetConfigVariableResolved == nullptr || g_remix.SetConfigVariable == nullptr
+      || g_remix.CreateTextureFromMemory == nullptr || g_remix.UpdateTextureFromMemory == nullptr) {
+    logLine("FAILED: The bridge client does not expose the retained-instance, retained-light, config and texture functions.");
     return 1;
   }
 
@@ -637,6 +754,7 @@ int main() {
     pDevice->Present(nullptr, nullptr, nullptr, nullptr);
   }
 
+  checkResolvedValue();
   destroyScene(scene);
   pDevice->Release();
   pD3D->Release();

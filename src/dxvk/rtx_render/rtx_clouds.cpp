@@ -355,7 +355,7 @@ namespace dxvk {
     void bindSharedFlagsByPixel(Rc<DxvkContext>& ctx, const Resources::RaytracingOutput& rtOutput) {
       const bool compactedGBuffer = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
       ctx->bindResourceView(CLOUD_BINDING_SHARED_FLAGS,
-        compactedGBuffer ? rtOutput.m_sharedFlagsDense.view(Resources::AccessType::Read) : rtOutput.m_sharedFlags.view, nullptr);
+        compactedGBuffer ? rtOutput.m_downscaled.sharedFlagsDense.view(Resources::AccessType::Read) : rtOutput.m_downscaled.sharedFlags.view, nullptr);
     }
 
     // Jump flooding schedule over the 256 voxel torus, then one more unit pass (JFA+1), which catches most of
@@ -1604,12 +1604,12 @@ namespace dxvk {
     bindCloudInputs(ctx, m_constantsBuffer);
     ctx->bindResourceBuffer(CLOUD_BINDING_CAMERA, DxvkBufferSlice(raytraceConstants, 0, raytraceConstants->info().size));
     ctx->bindResourceView(CLOUD_BINDING_BLUE_NOISE, rtxCtx.getResourceManager().getBlueNoiseTexture(ctx), nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_LINEAR_VIEW_Z, rtOutput.m_primaryLinearViewZ.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PSR_FIRST_HIT_DISTANCE, rtOutput.m_secondaryHitDistance.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PSR_REFLECTION_SEGMENT, rtOutput.m_secondaryLinearViewZ.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PSR_REFLECTION_DIRECTION, rtOutput.m_secondaryViewDirection.view(Resources::AccessType::Read), nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_ATTENUATION, rtOutput.m_primaryAttenuation.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_SECONDARY_ATTENUATION, rtOutput.m_secondaryAttenuation.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_LINEAR_VIEW_Z, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PSR_FIRST_HIT_DISTANCE, rtOutput.m_downscaled.secondaryHitDistance.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PSR_REFLECTION_SEGMENT, rtOutput.m_downscaled.secondaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PSR_REFLECTION_DIRECTION, rtOutput.m_downscaled.secondaryViewDirection.view(Resources::AccessType::Read), nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_ATTENUATION, rtOutput.m_downscaled.primaryAttenuation.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SECONDARY_ATTENUATION, rtOutput.m_downscaled.secondaryAttenuation.view, nullptr);
     bindSparseRenderingPixelMaps(ctx, rtOutput);
     bindSharedFlagsByPixel(ctx, rtOutput);
     ctx->bindResourceView(CLOUD_BINDING_HISTORY, m_layer[history].view, nullptr);
@@ -1622,8 +1622,8 @@ namespace dxvk {
     ctx->bindResourceView(CLOUD_BINDING_REFLECTION_OUTPUT, m_reflection[output].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_REFLECTION_HISTORY, m_reflection[history].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_DEBUG_VIEW, debugView.getDebugOutput(), nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_MOTION_VECTOR_OUTPUT, rtOutput.m_primaryScreenSpaceMotionVector.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_MOTION_VECTOR_RR_OUTPUT, rtOutput.m_primaryScreenSpaceMotionVectorDLSSRR.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_MOTION_VECTOR_OUTPUT, rtOutput.m_downscaled.primaryScreenSpaceMotionVector.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_MOTION_VECTOR_RR_OUTPUT, rtOutput.m_downscaled.primaryScreenSpaceMotionVectorDLSSRR.view, nullptr);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_layer[history].image);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_layerAge[history].image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_layer[output].image);
@@ -1631,8 +1631,8 @@ namespace dxvk {
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_compositeLayer.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_reflection[output].image);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_reflection[history].image);
-    ctx->getCommandList()->trackResource<DxvkAccess::Write>(rtOutput.m_primaryScreenSpaceMotionVector.image);
-    ctx->getCommandList()->trackResource<DxvkAccess::Write>(rtOutput.m_primaryScreenSpaceMotionVectorDLSSRR.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(rtOutput.m_downscaled.primaryScreenSpaceMotionVector.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(rtOutput.m_downscaled.primaryScreenSpaceMotionVectorDLSSRR.image);
 
     const VkExtent3D groups = util::computeBlockCount(VkExtent3D { extent.width, extent.height, 1 }, VkExtent3D { 8, 8, 1 });
     ctx->dispatch(groups.width, groups.height, groups.depth);
@@ -1677,7 +1677,7 @@ namespace dxvk {
     ctx->bindResourceView(CLOUD_BINDING_DOME_LUT, m_dome[m_domeIndex].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, rtxCtx.getAtmosphereSkyViewLutView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_RAY, m_glossyRay.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_INDIRECT_RADIANCE, rtOutput.m_indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_INDIRECT_RADIANCE, rtOutput.m_downscaled.indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
     bindSparseRenderingPixelMaps(ctx, rtOutput);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_HISTORY, m_glossyHistory[history].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_HISTORY_OUTPUT, m_glossyHistory[output].view, nullptr);
@@ -1801,8 +1801,8 @@ namespace dxvk {
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
     bindCloudInputs(ctx, m_constantsBuffer);
     ctx->bindResourceBuffer(CLOUD_BINDING_CAMERA, DxvkBufferSlice(raytraceConstants, 0, raytraceConstants->info().size));
-    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_LINEAR_VIEW_Z, rtOutput.m_primaryLinearViewZ.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_PSR_FIRST_HIT_DISTANCE, rtOutput.m_secondaryHitDistance.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PRIMARY_LINEAR_VIEW_Z, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_PSR_FIRST_HIT_DISTANCE, rtOutput.m_downscaled.secondaryHitDistance.view, nullptr);
     bindSparseRenderingPixelMaps(ctx, rtOutput);
     bindSharedFlagsByPixel(ctx, rtOutput);
     ctx->bindResourceView(CLOUD_BINDING_HISTORY, m_compositeLayer.view, nullptr);

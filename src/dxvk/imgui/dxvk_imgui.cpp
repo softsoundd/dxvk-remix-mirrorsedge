@@ -26,6 +26,7 @@
 #include <mutex>
 #include <tuple>
 #include <string>
+#include <thread>
 #include <sstream>
 #include <iomanip>
 #include <optional>
@@ -49,6 +50,7 @@
 #include "rtx_render/rtx_camera.h"
 #include "rtx_render/rtx_atmosphere.h"
 #include "rtx_render/rtx_context.h"
+#include "rtx_render/rtx_pathtracer_gbuffer.h"
 #include "rtx_render/rtx_options.h"
 #include "rtx_render/rtx_terrain_baker.h"
 #include "rtx_render/rtx_ue3_composite.h"
@@ -170,7 +172,9 @@ namespace dxvk {
   std::unordered_map<XXH64_hash_t, ImGuiTexture> g_imguiTextureMap;
   fast_unordered_cache<FogState> g_imguiFogMap;
   XXH64_hash_t g_usedFogStateHash;
-  std::mutex g_imguiFogMapMutex; // protects g_imguiFogMap
+  // Protects the maps and hash above.
+  // D3D9 threads add and release textures while the render thread draws the UI.
+  std::mutex g_imguiGlobalVariablesMutex;
 
   // Lightmaps the runtime recognised without user tagging; shown as belonging to the lightmap
   // category so they neither clutter the uncategorized list nor look untagged.
@@ -612,32 +616,68 @@ namespace dxvk {
     }
   }
 
-  ImGUI::~ImGUI() {
-    // Joins the overlay thread, which feeds input into the ImGui context torn down below.
-    m_overlayWin = nullptr;
+  void ImGUI::onDestroy() {
+    m_destroyed = true;
 
-    g_imguiTextureMap.clear();
+    // Input events read the backend data that ImGui_ImplWin32_Shutdown() frees.
+    // The overlay thread dispatches them too, so it must be joined first.
+    m_inputStopped.store(true);
+    while (m_inputInFlight.load() != 0) {
+      std::this_thread::yield();
+    }
+
+    if (m_overlayWin.ptr() != nullptr) {
+      m_overlayWin->stop();
+      m_overlayWin = nullptr;
+    }
 
     ImGui::SetCurrentContext(m_context);
     ImPlot::SetCurrentContext(m_plotContext);
+
+    // The texture map is shared by all instances, so only the views of this device are released.
+    // This also applies when another instance owns the renderer or when keepTexturesForTagging is enabled.
+    std::unique_lock<std::mutex> lock(g_imguiGlobalVariablesMutex);
+    for (auto it = g_imguiTextureMap.begin(); it != g_imguiTextureMap.end();) {
+      if (it->second.imageView != nullptr && it->second.imageView->image()->device() == m_device) {
+        it = g_imguiTextureMap.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    lock.unlock();
+
+    // The backend is shared by all instances too.
+    // Leave it alone when another instance's backend has replaced this one's.
+    // The IO then holds a dangling pointer to the freed backend.
+    const bool ownsBackend = ImGui_ImplDxvk::OwnsBackend(m_context);
 
     if(m_init) {
       ImGui_ImplWin32_Shutdown();
     }
 
     //add the destroy the imgui created structures
-    if(m_imguiPool != VK_NULL_HANDLE)
+    if(m_imguiPool != VK_NULL_HANDLE) {
       m_device->vkd()->vkDestroyDescriptorPool(m_device->handle(), m_imguiPool, nullptr);
+      m_imguiPool = VK_NULL_HANDLE;
+    }
 
     if (m_init) {
-      // FontView and FontImage will be released by m_fontTextureView and m_fontTexture later
-      ImGuiIO& io = ImGui::GetIO();
-      ImGui_ImplDxvk::Data* bd = (ImGui_ImplDxvk::Data*) io.BackendRendererUserData;
-      bd->FontView = VK_NULL_HANDLE;
-      bd->FontImage = VK_NULL_HANDLE;
+      if (ownsBackend) {
+        // FontView and FontImage will be released by m_fontTextureView and m_fontTexture later
+        ImGuiIO& io = ImGui::GetIO();
+        ImGui_ImplDxvk::Data* bd = (ImGui_ImplDxvk::Data*) io.BackendRendererUserData;
+        bd->FontView = VK_NULL_HANDLE;
+        bd->FontImage = VK_NULL_HANDLE;
 
-      ImGui_ImplDxvk::Shutdown();
+        ImGui_ImplDxvk::Shutdown();
+      }
       m_init = false;
+    }
+  }
+
+  ImGUI::~ImGUI() {
+    if (!m_destroyed) {
+      onDestroy();
     }
 
     // Destroy the ImGui and ImPlot context
@@ -646,6 +686,7 @@ namespace dxvk {
   }
   
   void ImGUI::AddTexture(const XXH64_hash_t hash, const Rc<DxvkImageView>& imageView, uint32_t textureFeatureFlags) {
+    const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
     if (g_imguiTextureMap.find(hash) == g_imguiTextureMap.end()) {
       ImGuiTexture texture;
       texture.imageView = imageView; // Hold a refcount
@@ -661,6 +702,7 @@ namespace dxvk {
     }
     
     // Note: Erase will do nothing if the hash does not exist in the map, and erase it if it is.
+    const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
     g_imguiTextureMap.erase(hash);
   }
 
@@ -670,12 +712,22 @@ namespace dxvk {
   }
 
   void ImGUI::SetFogStates(const fast_unordered_cache<FogState>& fogStates, XXH64_hash_t usedFogHash) {
-    const std::lock_guard<std::mutex> lock(g_imguiFogMapMutex);
+    const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
     g_imguiFogMap = fogStates;
     g_usedFogStateHash = usedFogHash;
   }
 
   void ImGUI::wndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    m_inputInFlight.fetch_add(1);
+    struct InFlightGuard {
+      std::atomic<uint32_t>& count;
+      ~InFlightGuard() { count.fetch_sub(1); }
+    } inFlightGuard { m_inputInFlight };
+
+    if (m_inputStopped.load()) {
+      return;
+    }
+
     if (m_overlayWin.ptr() != nullptr) {
       m_overlayWin->gameWndProcHandler(hWnd, msg, wParam, lParam);
     } else {
@@ -1517,6 +1569,7 @@ namespace dxvk {
       return sceneManager.getAssetReplacer()->getReplacementMaterial(texHash) != nullptr;
     }
 
+    // The caller must hold g_imguiGlobalVariablesMutex.
     std::string makeTextureInfo(XXH64_hash_t texHash, bool isMaterialReplacement, bool includeLayerInfo = true) {
       auto iter = g_imguiTextureMap.find(texHash);
       if (iter == g_imguiTextureMap.end()) {
@@ -1756,6 +1809,8 @@ namespace dxvk {
       // Returns a texture hash that it holds, if the popup is opened.
       // Must be called every frame.
       std::optional<XXH64_hash_t> produce(SceneManager& sceneMgr) {
+        const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
+
         // delayed open, if waiting async to set g_holdingTexture / g_holdingGeometry
         if (g_openWhenAvailable) {
           if (g_holdingTexture.load() != kEmptyHash || g_holdingGeometry.load() != kEmptyHash) {
@@ -1975,6 +2030,7 @@ namespace dxvk {
     const bool isLightmapList = std::string_view { uniqueId } == "lightmaptextures";
     const fast_unordered_set autoTaggedLightmaps = snapshotAutoTaggedLightmapTextures();
 
+    std::unique_lock<std::mutex> lock(g_imguiGlobalVariablesMutex);
     for (auto& [texHash, texImgui] : g_imguiTextureMap) {
       bool textureHasSelection = false;
       const bool autoTaggedLightmap = autoTaggedLightmaps.count(texHash) != 0;
@@ -2108,6 +2164,7 @@ namespace dxvk {
         ImGui::SetCursorPosY(y + thumbnailSize + thumbnailSpacing + thumbnailPadding);
       }
     }
+    lock.unlock();
 
     // popup for texture selection from world / ui
     // Only the "active" category is allowed to control the texture popup and highlighting logic
@@ -2268,6 +2325,7 @@ namespace dxvk {
 
       float height = -1;
       uint32_t textureCount = 0;
+      const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
       for (const auto& [texHash, texImgui] : g_imguiTextureMap) {
         if (selected) {
           if (!selected->containsHash(texHash)) {
@@ -3058,7 +3116,7 @@ namespace dxvk {
         };
 
         {
-          const std::lock_guard<std::mutex> lock(g_imguiFogMapMutex);
+          const std::lock_guard<std::mutex> lock(g_imguiGlobalVariablesMutex);
           for (const auto& pair : g_imguiFogMap) {
             const std::string hashString = hashToString(pair.first);
             const char* replaced = ctx->getCommonObjects()->getSceneManager().getAssetReplacer()->getReplacementMaterial(pair.first) ? 
@@ -3763,6 +3821,7 @@ namespace dxvk {
         ImGui::BeginDisabled(RtxOptions::psrMaxDistanceMeters() <= 0.0f);
         RemixGui::DragFloat("PSR Max Distance Fade (m)", &RtxOptions::psrMaxDistanceFadeMetersObject(), 0.5f, 0.f, FLT_MAX, "%.1f", sliderFlags);
         ImGui::EndDisabled();
+        RemixGui::DragFloat("Transmission Guide Perceptual Roughness Threshold", &DxvkPathtracerGbuffer::transmissionGuidePerceptualRoughnessThresholdObject(), 0.001f, 0.f, 1.f);
 
         ImGui::Unindent();
       }
@@ -4282,6 +4341,7 @@ namespace dxvk {
       RemixGui::Checkbox("Static BLASes", &AccelManager::StaticBlasOptions::enableObject());
       RemixGui::DragInt("Min Static Frames for Static BLAS", &AccelManager::StaticBlasOptions::minStaticFramesObject(), 1.f, 1, 1000);
       RemixGui::DragInt("Static BLAS Compaction Budget (MB)", &AccelManager::StaticBlasOptions::compactionBudgetMBObject(), 1.f, 0, 4096);
+      common->getSceneManager().getBlasBuildBudget().showImguiSettings();
       RemixGui::Separator();
       RemixGui::Checkbox("Track Hash Usage Only for Hash Checker Graphs", &RtxOptions::trackHashUsageOnlyWhenNeededObject());
       RemixGui::Separator();
@@ -4782,7 +4842,11 @@ namespace dxvk {
       ImGui::NewFrame();
     }
 
-    update(ctx);
+    {
+      // The menus read and edit layer values without the update mutex, so API writes wait for them.
+      std::lock_guard<std::mutex> apiWriteLock(RtxOptionManager::getApiWriteMutex());
+      update(ctx);
+    }
 
     ImGui_ImplDxvk::RenderDrawData(ImGui::GetDrawData(), ctx.ptr(), surfaceSize.width, surfaceSize.height);
   }

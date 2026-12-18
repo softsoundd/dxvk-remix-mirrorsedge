@@ -37,6 +37,7 @@
 #include "rtx_texture_manager.h"
 
 #include <remix/remix_c.h>
+#include "rtx_remix_api_buffer.h"
 #include "rtx_remix_pnext.h"
 
 #include "../dxvk_image.h"
@@ -57,6 +58,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -1106,6 +1108,13 @@ namespace {
   static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_R32_SFLOAT) == VK_FORMAT_R32_SFLOAT);
   static_assert(static_cast<VkFormat>(REMIXAPI_IMAGE_FORMAT_RGBA32_SFLOAT) == VK_FORMAT_R32G32B32A32_SFLOAT);
 
+  static VkSamplerReductionMode getMipReductionMode(remixapi_TexturePurpose purpose) {
+    // Parallax occlusion mapping uses height maxima to take safe steps over several texels.
+    return purpose == REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP
+      ? VK_SAMPLER_REDUCTION_MODE_MAX
+      : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+  }
+
   remixapi_ErrorCode REMIXAPI_CALL remixapi_CreateTextureFromMemory(
     const remixapi_TextureFromMemoryInfo* info,
     remixapi_TextureHandle* out_handle) {
@@ -1133,7 +1142,9 @@ namespace {
       imageInfo.numLayers = 1;
       imageInfo.mipLevels = generateMipmaps ? dxvk::util::computeMipLevelCount(imageInfo.extent) : 1;
       imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-      imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+      // The sky dome samples even single-level textures in a fragment shader.
+      imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+                       | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
       imageInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
       imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
       imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1141,7 +1152,7 @@ namespace {
       // generateMipmaps renders into each mip while sampling the previous level.
       if (generateMipmaps) {
         imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        imageInfo.stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        imageInfo.stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         imageInfo.access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
       }
     }
@@ -1252,18 +1263,127 @@ namespace {
 
       // A future EXT struct on remixapi_TextureFromMemoryInfo could let callers supply precomputed mip levels.
       if (cImageInfo.mipLevels > 1) {
-        // Parallax occlusion mapping uses height maxima to take safe steps over several texels.
-        const VkSamplerReductionMode reductionMode = cPurpose == REMIXAPI_TEXTURE_PURPOSE_HEIGHTMAP
-          ? VK_SAMPLER_REDUCTION_MODE_MAX
-          : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
-        ctx->generateMipmaps(imageView, VK_FILTER_LINEAR, reductionMode);
+        ctx->generateMipmaps(imageView, VK_FILTER_LINEAR, getMipReductionMode(cPurpose));
       }
 
       auto& assets = ctx->getCommonObjects()->getSceneManager().getAssetReplacer();
-      assets->registerExternalTexture(cHandle, dxvk::TextureRef(imageView));
+      assets->registerExternalTexture(cHandle, dxvk::TextureRef(imageView), cPurpose);
     });
 
     *out_handle = handle;
+    return REMIXAPI_ERROR_CODE_SUCCESS;
+  }
+
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_UpdateTextureFromMemory(const remixapi_TexturePatchInfo* pInfo) {
+    if (!remixapi_texture::validateBatch(pInfo)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    struct PatchCopy {
+      std::vector<uint8_t> pixels;
+      uint32_t x, y, width, height;
+      VkFormat format;
+    };
+    struct EntryCopy {
+      std::vector<PatchCopy> patches;
+      remixapi_TextureHandle handle;
+    };
+
+    // The caller may reuse both the descriptors and the pixels as soon as the call returns.
+    std::vector<EntryCopy> entries;
+    try {
+      entries.resize(pInfo->entryCount);
+      for (uint32_t i = 0; i < pInfo->entryCount; ++i) {
+        const auto& src = pInfo->entries[i];
+        auto& entry = entries[i];
+        entry.handle = src.handle;
+        entry.patches.reserve(src.patchCount);
+        for (uint32_t j = 0; j < src.patchCount; ++j) {
+          const auto& patch = src.patches[j];
+          std::vector<uint8_t> pixels(remixapi_texture::pixelDataSize(patch));
+          remixapi_texture::copyPackedPixels(patch, 0, pixels.size(), pixels.data());
+          entry.patches.push_back({ std::move(pixels), patch.dstX, patch.dstY, patch.width, patch.height, static_cast<VkFormat>(patch.format) });
+        }
+      }
+    } catch (const std::exception&) {
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+
+    std::lock_guard lock { s_mutex };
+    auto* pDevice = tryAsDxvk();
+    if (!pDevice) {
+      return REMIXAPI_ERROR_CODE_REMIX_DEVICE_WAS_NOT_REGISTERED;
+    }
+    pDevice->EmitCs([cEntries = std::move(entries)](dxvk::DxvkContext* ctx) {
+      auto& scene = ctx->getCommonObjects()->getSceneManager();
+      auto& assets = scene.getAssetReplacer();
+      for (size_t entryIndex = 0; entryIndex < cEntries.size(); ++entryIndex) {
+        const auto& entry = cEntries[entryIndex];
+        const auto warn = [&](const auto&... message) {
+          dxvk::Logger::warn(dxvk::str::format("UpdateTextureFromMemory texture 0x", std::hex,
+            reinterpret_cast<uintptr_t>(entry.handle), std::dec, " entry[", entryIndex, "] ", message...));
+        };
+        const auto purpose = assets->accessExternalTexturePurpose(entry.handle);
+        if (!purpose) {
+          warn("skipped because the handle is missing or refers to a file texture.");
+          continue;
+        }
+        if (*purpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_DX || *purpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_OGL) {
+          warn("skipped because the texture was converted from ", *purpose == REMIXAPI_TEXTURE_PURPOSE_NORMAL_DX ? "NORMAL_DX" : "NORMAL_OGL", ".");
+          continue;
+        }
+
+        const auto texture = assets->accessExternalTexture(entry.handle);
+        auto* pView = texture.getImageView();
+        if (!pView) {
+          warn("skipped because the texture has no image view.");
+          continue;
+        }
+        const auto& image = pView->image();
+        const auto& info = image->info();
+        uint32_t left = info.extent.width, top = info.extent.height;
+        uint32_t right = 0, bottom = 0;
+
+        for (size_t patchIndex = 0; patchIndex < entry.patches.size(); ++patchIndex) {
+          const auto& patch = entry.patches[patchIndex];
+          // validateBatch has ruled out coordinate overflow.
+          const uint32_t endX = patch.x + patch.width;
+          const uint32_t endY = patch.y + patch.height;
+          if (patch.format != info.format) {
+            warn("patch[", patchIndex, "] skipped. Requested format ", patch.format, ", expected ", info.format, ".");
+            continue;
+          }
+          if (endX > info.extent.width || endY > info.extent.height) {
+            warn("patch[", patchIndex, "] skipped. Rectangle ", patch.width, "x", patch.height, " at (", patch.x, ", ", patch.y,
+                 ") exceeds the ", info.extent.width, "x", info.extent.height, " image.");
+            continue;
+          }
+
+          // The first write must wait for bindless shader reads of this texture.
+          const VkPipelineStageFlags srcStages = right ? VK_PIPELINE_STAGE_TRANSFER_BIT : info.stages;
+          ctx->updateImage(image, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+                           { static_cast<int32_t>(patch.x), static_cast<int32_t>(patch.y), 0 },
+                           { patch.width, patch.height, 1 }, patch.pixels.data(),
+                           patch.pixels.size() / patch.height, patch.pixels.size(), srcStages);
+
+          left = std::min(left, patch.x);
+          top = std::min(top, patch.y);
+          right = std::max(right, endX);
+          bottom = std::max(bottom, endY);
+        }
+
+        if (!right) {
+          continue;
+        }
+        if (image->getOpacityMicromapSource().markPatched()) {
+          scene.invalidateOpacityMicromapBindings();
+        }
+        if (info.mipLevels > 1) {
+          const VkRect2D dirty = { { static_cast<int32_t>(left), static_cast<int32_t>(top) }, { right - left, bottom - top } };
+          ctx->generateMipmaps(pView, VK_FILTER_LINEAR, getMipReductionMode(*purpose), dirty);
+        }
+      }
+    });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
@@ -2080,36 +2200,41 @@ namespace {
   remixapi_ErrorCode REMIXAPI_CALL remixapi_SetConfigVariable(
     const char* key,
     const char* value) {
-    std::lock_guard lock { s_mutex };
-
     if (!key || key[0] == '\0' || !value) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
 
-    std::string strKey = std::string{ key };
+    switch (dxvk::RtxOptionManager::setValueFromString(std::string{ key }, std::string{ value })) {
+    case dxvk::DynamicOptionResult::Success:
+      return REMIXAPI_ERROR_CODE_SUCCESS;
+    case dxvk::DynamicOptionResult::InvalidArgument:
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    default:
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
+    }
+  }
 
-    dxvk::RtxOptionImpl* option = dxvk::RtxOptionImpl::getOptionByFullName(strKey);
-    if (!option || option->isDynamic()) {
-      switch (dxvk::RtxOptionManager::queueDynamicValue(strKey, value)) {
-      case dxvk::DynamicOptionResult::Success:
-        return REMIXAPI_ERROR_CODE_SUCCESS;
-      case dxvk::DynamicOptionResult::InvalidArgument:
-        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
-      default:
-        return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
-      }
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_GetConfigVariableResolved(
+    remixapi_ConfigVariableResolvedInfo* inout_info) {
+    if (!inout_info || inout_info->sType != REMIXAPI_STRUCT_TYPE_CONFIG_VARIABLE_RESOLVED_INFO ||
+        !inout_info->key || inout_info->key[0] == '\0') {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+    if (!dxvk::RtxOptionImpl::isInitialized()) {
+      return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
     }
 
-    dxvk::Config newSetting;
-    newSetting.setOptionMove(std::move(strKey), std::string{ value });
-    {
-      // readOption() writes the option's layer values and the global dirty-option map, which the CS thread
-      // reads and clears under this mutex in RtxOptionManager::applyPendingValues(). Lock order: s_mutex first.
-      std::lock_guard<std::mutex> optionLock(dxvk::RtxOptionImpl::getUpdateMutex());
-      option->readOption(newSetting, dxvk::RtxOptionLayer::getUserLayer());
+    std::string value;
+    switch (dxvk::RtxOptionManager::getResolvedValueAsString(inout_info->key, value)) {
+    case dxvk::DynamicOptionResult::Success:
+      break;
+    case dxvk::DynamicOptionResult::InvalidArgument:
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    default:
+      return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
     }
 
-    return REMIXAPI_ERROR_CODE_SUCCESS;
+    return dxvk::copyTextToBuffer(value, inout_info->value, &inout_info->valueSize);
   }
 
   remixapi_ErrorCode REMIXAPI_CALL remixapi_AcquireConfigLayer(
@@ -2481,9 +2606,9 @@ namespace {
     std::lock_guard lock { s_mutex };
 
     // Pass in the backbuffer incase we need it
-    IDirect3DSurface9* pSurface = nullptr;
+    dxvk::Com<IDirect3DSurface9> pSurface;
     remixDevice->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &pSurface);
-    dxvk::D3D9Surface* backBufferSurface = static_cast<dxvk::D3D9Surface*>(pSurface);
+    dxvk::D3D9Surface* backBufferSurface = static_cast<dxvk::D3D9Surface*>(pSurface.ptr());
     dxvk::Rc<dxvk::DxvkImage> backbuffer0 = backBufferSurface->GetCommonTexture()->GetImage();
 
     auto copyTask = [cDest = std::move(destImage),
@@ -2499,18 +2624,18 @@ namespace {
         srcImage = cBackbuffer;
         break;
       case REMIXAPI_DXVK_COPY_RENDERING_OUTPUT_TYPE_DEPTH:
-        srcImage = rtOutput.m_primaryDepth.image;
+        srcImage = rtOutput.m_downscaled.primaryDepth.image;
         break;
       case REMIXAPI_DXVK_COPY_RENDERING_OUTPUT_TYPE_NORMALS:
         // The compacted GBuffer stores normals in compacted order, so it also writes a dense copy for this.
         if (rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off) {
-          srcImage = rtOutput.m_primaryWorldShadingNormalDense.image;
+          srcImage = rtOutput.m_downscaled.primaryWorldShadingNormalDense.image;
         } else {
-          srcImage = rtOutput.m_primaryWorldShadingNormal.image;
+          srcImage = rtOutput.m_downscaled.primaryWorldShadingNormal.image;
         }
         break;
       case REMIXAPI_DXVK_COPY_RENDERING_OUTPUT_TYPE_OBJECT_PICKING:
-        srcImage = rtOutput.m_primaryObjectPicking.image;
+        srcImage = rtOutput.m_downscaled.primaryObjectPicking.image;
         break;
       case REMIXAPI_DXVK_COPY_RENDERING_OUTPUT_TYPE_GUI: {
         dxvk::DxvkRenderTargets renderTargets;
@@ -2738,9 +2863,9 @@ namespace {
     }
 
     if (windowWidth > 0 && windowHeight > 0) {
-      IDirect3DSwapChain9* swapchain = nullptr;
+      dxvk::Com<IDirect3DSwapChain9> swapchain;
       hr = remixDevice->GetSwapChain(0, &swapchain);
-      if (FAILED(hr) || !swapchain) {
+      if (FAILED(hr) || swapchain.ptr() == nullptr) {
         return REMIXAPI_ERROR_CODE_GENERAL_FAILURE;
       }
       D3DPRESENT_PARAMETERS presentParams{};
@@ -2847,8 +2972,10 @@ extern "C"
       interf.SetConfigLayerBlending = remixapi_SetConfigLayerBlending;
       interf.ReleaseConfigLayer = remixapi_ReleaseConfigLayer;
       interf.CreateTextureFromMemory = remixapi_CreateTextureFromMemory;
+      interf.UpdateTextureFromMemory = remixapi_UpdateTextureFromMemory;
+      interf.GetConfigVariableResolved = remixapi_GetConfigVariableResolved;
     }
-    static_assert(sizeof(interf) == 296, "Add/remove function registration");
+    static_assert(sizeof(interf) == 39 * sizeof(void*), "Add/remove function registration");
 
     remixapi_version::writeClientInterface(interf, info->version, out_result);
     return REMIXAPI_ERROR_CODE_SUCCESS;

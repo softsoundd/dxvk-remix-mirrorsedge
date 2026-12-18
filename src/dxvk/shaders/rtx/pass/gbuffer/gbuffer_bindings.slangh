@@ -30,9 +30,11 @@
 layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_SKY_ATTENUATION_OUTPUT)
 RWTexture2D<uint> PrimarySkyAttenuation;
 
-// Foreground radiance in front of the first surface, for the smooth view-distance fade.
-layout(r32ui, binding = GBUFFER_BINDING_VIEW_DISTANCE_FOREGROUND_OUTPUT)
-RWTexture2D<uint> ViewDistanceForeground;
+// Radiance and attenuation of the transparent surfaces in front of the first opaque surface
+layout(rgba16f, binding = GBUFFER_BINDING_PRIMARY_FOREGROUND_RADIANCE_OUTPUT)
+RWTexture2D<float4> PrimaryForegroundRadiance;
+layout(r32ui, binding = GBUFFER_BINDING_PRIMARY_FOREGROUND_ATTENUATION_OUTPUT)
+RWTexture2D<uint> PrimaryForegroundAttenuation;
 
 // Inputs
 
@@ -296,7 +298,7 @@ uniform struct AliasedData0
 } aliasedData0;
 
 // NOTE: these are split into 2x32 textures because they are all re-used for other data after the PSR pass is complete.
-// See rtx_resources.cpp's use of `m_gbufferPSRData` for details.
+// See rtx_resources.cpp's use of `gbufferPSRData` for details.
 layout(rg32ui, binding = GBUFFER_BINDING_REFLECTION_PSR_DATA_STORAGE_1)
 RWTexture2D<uint2> ReflectionPSRData1;     // Output/Input
 

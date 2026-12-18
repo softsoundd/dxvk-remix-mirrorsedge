@@ -1141,7 +1141,7 @@ void RtxAtmosphere::dispatchAerialPerspective(RtxContext& ctx, const Resources::
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, VK_ACCESS_SHADER_WRITE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
-  dispatchAerialPerspectiveTileDepth(ctx, rtOutput.m_primaryLinearViewZ.view);
+  dispatchAerialPerspectiveTileDepth(ctx, rtOutput.m_downscaled.primaryLinearViewZ.view);
   ctx.emitMemoryBarrier(0,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);

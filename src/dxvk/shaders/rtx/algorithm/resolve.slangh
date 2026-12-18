@@ -1222,9 +1222,10 @@ float resolveVertexUnorderedParticles<
       continue;
     }
 
+    // The approximations read only albedo, opacity, emission and position, so these hits skip tangents, motion and POM.
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
+      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
     }
 
     if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, cb.camera, surfaceInteraction.position) || isSurfaceClipped(surface, surfaceInteraction))
@@ -1257,9 +1258,9 @@ float resolveVertexUnorderedParticles<
       }
       else
       {
-        // Displacement or eye materials: the full material interaction
+        // Displacement or eye materials: the full material interaction. Particles do not use POM.
         const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-          opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction);
+          opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, false);
 
         evaluateOpaqueApproximations(
           resolveMode | resolveModeForceOpacityLightingApprox,
@@ -1629,6 +1630,7 @@ void resolveVertexUnordered<
     // evaluate every particle along the ray only to discard it).
     const bool isDecal = isTriangle && surfaceIsDecal(surface);
 
+    // Without particles only decals are handled, and without decals only particles are, so skip the rest before their interactions are built.
     if ((isDecal && !ENABLE_DECALS) || (!isDecal && !ENABLE_PARTICLES))
     {
       continue;
@@ -1645,7 +1647,8 @@ void resolveVertexUnordered<
 
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
+      // Decals need tangents for their normals and displacement.
+      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceGenerateTangents>(surface, rayInteraction, ray);
     }
 
     // Test the hit surface against view distance and ignored surface clipping
@@ -1691,9 +1694,9 @@ void resolveVertexUnordered<
       }
       else
       {
-        // Decals, and the particles the particle path does not cover, through the full material interaction
+        // Decals use POM. Other hits only feed the approximations.
         const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-          opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction);
+          opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction, isDecal);
 
         if (ENABLE_DECALS && isDecal)
         {

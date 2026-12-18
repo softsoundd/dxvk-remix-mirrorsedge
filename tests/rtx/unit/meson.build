@@ -22,7 +22,8 @@
 
 test_unit_deps = [ dxvk_deps, dxvk_extradep, util_dep, tracy_dep ]
 
-test_env = environment({'MALLOC_PERTURB_': '0'})
+# No unit test needs the RTX shader prewarm, and with a cold driver cache it slows device shutdown.
+test_env = environment({'MALLOC_PERTURB_': '0', 'RTX_ASYNC_SHADER_PREWARMING': '0'})
 
 # include remix deps on the search path
 foreach external_dll : external_dll_paths
@@ -31,6 +32,17 @@ endforeach
 test_env.append('PATH', nrc_dll_path, nrd_lib_path, join_paths(usd_lib_path, 'bin'))
 
 tests = []
+
+# Tests that link dxvk statically look for the shader package next to their executable.
+# An embedded package lives only inside the d3d9 DLL, so the package file is copied for every packaged build.
+if package_shaders
+  shader_package_copy = custom_target('unit_tests_shader_package',
+    input : rtx_shaders[0],
+    output : fs.name(rtx_shaders[0].full_path()),
+    command : [join_paths(global_src_root_norm, 'scripts-common/install_file_in_dir.bat'), '@INPUT@', '@OUTDIR@'],
+    build_by_default : true)
+  tests += shader_package_copy
+endif
 
 # Compile the production Slang projection helper to CPU code for numerical regression tests.
 render_target_motion_cpu = custom_target('render_target_motion_cpu',
@@ -114,6 +126,10 @@ exe = executable('test_pending_slot_queues',  files('test_pending_slot_queues.cp
 test('test_pending_slot_queues', exe, env: test_env)
 tests += exe
 
+exe = executable('test_blas_build_budget',  files('test_blas_build_budget.cpp'), include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_blas_build_budget', exe, env: test_env)
+tests += exe
+
 exe = executable('test_capture_termination_guard',  files('test_capture_termination_guard.cpp'), include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_capture_termination_guard', exe, env: test_env)
 tests += exe
@@ -194,6 +210,7 @@ exe = executable('test_replacement_graph_lifetime', files('test_replacement_grap
   include_directories : test_include_path, dependencies : [ test_unit_deps, d3d9_dep ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
 test('test_replacement_graph_lifetime', exe, env: test_env)
 test('test_replacement_graph_submission', exe, args : ['--submit'], env : test_env, suite : 'gpu')
+test('test_replacement_graph_budget', exe, args : ['--budget'], env : test_env, suite : 'gpu')
 tests += exe
 
 exe = executable('test_hot_reload', files('test_hot_reload.cpp'),
@@ -254,6 +271,7 @@ tests += exe
 exe = executable('test_config_layer_api',  files('test_config_layer_api.cpp'),
   include_directories : [ test_include_path, remix_api_include_path ], dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ] , win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_config_layer_api', exe, env: test_env)
+test('test_config_menu_api', exe, args: ['--menu'], env: test_env, suite: 'gpu', timeout: 120)
 tests += exe
 
 exe = executable('test_f16tof32',  files('test_f16tof32.cpp'),  include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
@@ -273,6 +291,7 @@ camera_reprojection_test_header = custom_target('camera_reprojection_test_header
   output : 'camera_reprojection_test_spv.h',
   command : [python_interpreter, files('../../../scripts-common/shader_xxd.py'), '-i', '@INPUT@', '-o', '@OUTPUT@'])
 exe = executable('test_camera_reprojection_gpu', files('test_camera_reprojection_gpu.cpp'), camera_reprojection_test_header,
+  cpp_args : ['-DRTX_TEST_SHADER_SOURCE_FORCE_EMBED'],
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_camera_reprojection_gpu', exe, env: test_env, suite: 'gpu', timeout: 60)
 tests += exe
@@ -382,6 +401,11 @@ exe = executable('test_remix_api_texture', files('test_remix_api_texture.cpp'),
 test('test_remix_api_texture', exe, env: test_env)
 tests += exe
 
+exe = executable('test_remix_api_texture_gpu', files('test_remix_api_texture_gpu.cpp'),
+  include_directories : [ test_include_path, remix_api_include_path ], dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_remix_api_texture_gpu', exe, env: test_env, suite: 'gpu', timeout: 120)
+tests += exe
+
 exe = executable('test_memory_diagnostics', files('test_memory_diagnostics.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_memory_diagnostics', exe, env: test_env)
@@ -420,7 +444,7 @@ add_test_setup('ngx_memory')
 
 exe = executable('test_shader_manager_sharing', files('test_shader_manager_sharing.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_shader_manager_sharing', exe, env: test_env, suite : 'gpu')
+test('test_shader_manager_sharing', exe, env: test_env, suite : 'gpu', timeout : 60)
 tests += exe
 
 if dxvk_is_x64 and get_option('remix_with_shim')
@@ -455,6 +479,11 @@ endif
 exe = executable('test_particle_system_lookup', files('test_particle_system_lookup.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_particle_system_lookup', exe, env: test_env)
+tests += exe
+
+exe = executable('test_instance_manager_gc', files('test_instance_manager_gc.cpp'),
+  include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_instance_manager_gc', exe, env: test_env)
 tests += exe
 
 exe = executable('test_visible_set_serialize', files('test_visible_set_serialize.cpp'), include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])

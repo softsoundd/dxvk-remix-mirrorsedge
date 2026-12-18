@@ -1275,12 +1275,14 @@ void opaqueSurfaceMaterialParticleResolve(
   emissiveRadiance = emissiveBlendOverrideInfluence * emissiveColor * opaqueSurfaceMaterial.emissiveIntensity + highlightGlow;
 }
 
-// Note: EnablePom can be set to false by callers that do not need the parallax-displaced texture coordinates, such as visibility rays.
-OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreateImpl<let EnablePom : bool>(
+// Note: enablePom can be false for callers that do not need the parallax-displaced texture coordinates, such as visibility rays.
+// A constant false removes the POM code once the shader is optimized.
+OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
   Surface surface,
   inout SurfaceInteraction surfaceInteraction,
-  MinimalRayInteraction minimalRayInteraction)
+  MinimalRayInteraction minimalRayInteraction,
+  bool enablePom = true)
 {
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction;
   // Note: need initialize the flags explicitely to get rid of garbage data.
@@ -1301,7 +1303,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreateImpl<let 
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
 
 #ifdef OPAQUE_MATERIAL_USE_POM
-  if (EnablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
+  if (enablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
   {
     // Note: The rows of the inverse of the matrix with columns T, B and N are these cross products divided by its determinant.
     // The division is needed because normalize does not remove the sign of a negative determinant.
@@ -1346,8 +1348,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreateImpl<let 
     const float pomRayHeight = cb.pomMode == DisplacementMode::RaymarchPOM ? 1.0f - pomHit.z : pomHit.z;
     // The height of the march changes at the inverse of the basis z rate and that differs from the cosine of geometryNormal when that normal is interpolated
     const float pomHeightRate = dot(tangentCrossBitangent, viewDirection) / basisDeterminant;
+    // Texture coordinate bounds scale the height of the march, see pomCalculateTexcoord.
+    const float pomHeightScale =
+      surfaceInteraction.rawTangentScale * pomGetTextureCoordinateDepthScale(surfaceInteraction.textureCoordinateBounds);
     surfaceInteraction.pomRayDistance = pomHeightRate > 0.01f ?
-      sanitize((opaqueSurfaceMaterial.displaceIn - pomRayHeight * pomTotalHeight) * surfaceInteraction.rawTangentScale * heightTangentScale / pomHeightRate, 0.0f) :
+      sanitize((opaqueSurfaceMaterial.displaceIn - pomRayHeight * pomTotalHeight) * pomHeightScale * heightTangentScale / pomHeightRate, 0.0f) :
       0.0f;
 
     // WAR for REMIX-3709 - POM sometimes produces NaNs.
@@ -1857,15 +1862,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreateImpl<let 
   }
 
   return opaqueSurfaceMaterialInteraction;
-}
-
-OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
-  OpaqueSurfaceMaterial opaqueSurfaceMaterial,
-  Surface surface,
-  inout SurfaceInteraction surfaceInteraction,
-  MinimalRayInteraction minimalRayInteraction)
-{
-  return opaqueSurfaceMaterialInteractionCreateImpl<true>(opaqueSurfaceMaterial, surface, surfaceInteraction, minimalRayInteraction);
 }
 
 OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction)

@@ -816,17 +816,24 @@ namespace dxvk {
         resetScreenResolution(outputExtent);
       }
 
-      RtxParticleSystemManager& particles = m_device->getCommon()->metaParticleSystem();
-      particles.submitDrawState(this);
+      {
+        ScopedGpuProfileZone(this, "Particle Draw State");
+        RtxParticleSystemManager& particles = m_device->getCommon()->metaParticleSystem();
+        particles.submitDrawState(this);
+      }
 
       this->spillRenderPass(false);
 
-      // GPU-resident Remix API materials register their textures here,
-      // so texture upload and bindless descriptor generation see the same texture table this frame.
-      getSceneManager().prepareSceneResources();
-      getCommonObjects()->getTextureManager().submitTexturesToDeviceLocal(this, m_execBarriers, m_execAcquires);
+      {
+        ScopedGpuProfileZone(this, "Texture Upload");
 
-      m_execBarriers.recordCommands(m_cmd);
+        // GPU-resident Remix API materials register their textures here,
+        // so texture upload and bindless descriptor generation see the same texture table this frame.
+        getSceneManager().prepareSceneResources();
+        getCommonObjects()->getTextureManager().submitTexturesToDeviceLocal(this, m_execBarriers, m_execAcquires);
+
+        m_execBarriers.recordCommands(m_cmd);
+      }
 
       ScopedGpuProfileZone(this, "InjectRTX");
 
@@ -862,13 +869,13 @@ namespace dxvk {
         Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
         // The queues are empty while frame generation is off, see Resources::createDlfgResourceQueues.
-        if (rtOutput.m_dlfgDepthQueue[1].isValid()) {
-          rtOutput.m_dlfgScreenSpaceMotionVectorQueue.next();
-          rtOutput.m_dlfgDepthQueue.next();
+        if (rtOutput.m_downscaled.dlfgDepthQueue[1].isValid()) {
+          rtOutput.m_downscaled.dlfgScreenSpaceMotionVectorQueue.next();
+          rtOutput.m_downscaled.dlfgDepthQueue.next();
         }
 
-        rtOutput.m_dlfgScreenSpaceMotionVector = rtOutput.m_dlfgScreenSpaceMotionVectorQueue.get();
-        rtOutput.m_dlfgDepth = rtOutput.m_dlfgDepthQueue.get();
+        rtOutput.m_downscaled.dlfgScreenSpaceMotionVector = rtOutput.m_downscaled.dlfgScreenSpaceMotionVectorQueue.get();
+        rtOutput.m_downscaled.dlfgDepth = rtOutput.m_downscaled.dlfgDepthQueue.get();
 
         getCommonObjects()->getTextureManager().prepareSamplerFeedback(this);
 
@@ -891,13 +898,13 @@ namespace dxvk {
         m_common->metaReSTIRGIRayQuery().dispatch(this, rtOutput);
         
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("baseReflectivity", rtOutput.m_primaryBaseReflectivity.image(Resources::AccessType::Read));
+          takeScreenshot("baseReflectivity", rtOutput.m_downscaled.primaryBaseReflectivity.image(Resources::AccessType::Read));
           // The subsurface buffers only exist while the scene has subsurface or thin opaque materials, see Resources::onFrameBegin.
-          if (rtOutput.m_sharedSubsurfaceData.isValid()) {
-            takeScreenshot("sharedSubsurfaceData", rtOutput.m_sharedSubsurfaceData.image);
+          if (rtOutput.m_downscaled.sharedSubsurfaceData.isValid()) {
+            takeScreenshot("sharedSubsurfaceData", rtOutput.m_downscaled.sharedSubsurfaceData.image);
           }
-          if (rtOutput.m_sharedSubsurfaceDiffusionProfileData.isValid()) {
-            takeScreenshot("sharedSubsurfaceDiffusionProfileData", rtOutput.m_sharedSubsurfaceDiffusionProfileData.image);
+          if (rtOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.isValid()) {
+            takeScreenshot("sharedSubsurfaceDiffusionProfileData", rtOutput.m_downscaled.sharedSubsurfaceDiffusionProfileData.image);
           }
         }
 
@@ -906,8 +913,8 @@ namespace dxvk {
 
         // Note: Primary direct diffuse/specular radiance textures noisy and in a demodulated state after demodulation step.
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("noisyDiffuse", rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
-          takeScreenshot("noisySpecular", rtOutput.m_primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("noisyDiffuse", rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("noisySpecular", rtOutput.m_downscaled.primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
         }
 
         // Denoising
@@ -915,8 +922,8 @@ namespace dxvk {
 
         // Note: Primary direct diffuse/specular radiance textures denoised but in a still demodulated state after denoising step.
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("denoisedDiffuse", rtOutput.m_primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
-          takeScreenshot("denoisedSpecular", rtOutput.m_primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("denoisedDiffuse", rtOutput.m_downscaled.primaryDirectDiffuseRadiance.image(Resources::AccessType::Read));
+          takeScreenshot("denoisedSpecular", rtOutput.m_downscaled.primaryDirectSpecularRadiance.image(Resources::AccessType::Read));
         }
 
         // The cloud layer along every camera ray, bounded by the scene the G-buffer pass found.
@@ -935,7 +942,7 @@ namespace dxvk {
         dispatchReplaceCompositeWithDebugView(rtOutput);
         
         if (captureScreenImage && captureDebugImage) {
-          takeScreenshot("rtxImagePostComposite", rtOutput.m_compositeOutput.resource(Resources::AccessType::Read).image);
+          takeScreenshot("rtxImagePostComposite", rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::Read).image);
         }
 
         getCommonObjects()->getTextureManager().copySamplerFeedbackToHost(this);
@@ -963,10 +970,10 @@ namespace dxvk {
             rtOutput.m_finalOutput.resource(Resources::AccessType::Write).image,
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             { 0, 0, 0 },
-            rtOutput.m_compositeOutput.image(Resources::AccessType::Read),
+            rtOutput.m_downscaled.compositeOutput.image(Resources::AccessType::Read),
             { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
             { 0, 0, 0 },
-            rtOutput.m_compositeOutputExtent);
+            rtOutput.m_downscaled.compositeOutputExtent);
         }
 
         // Updates the temporal variance map from the linear HDR output of DLSS-RR, and evaluates the signal importance.
@@ -1092,10 +1099,10 @@ namespace dxvk {
       }
       
       if (captureDebugImage) {
-        takeScreenshot("albedo", rtOutput.m_primaryAlbedo.image);
-        takeScreenshot("worldNormals", rtOutput.m_primaryWorldShadingNormal.image);
-        takeScreenshot("worldMotion", rtOutput.m_primaryVirtualMotionVector.image(Resources::AccessType::Read));
-        takeScreenshot("linearZ", rtOutput.m_primaryLinearViewZ.image);
+        takeScreenshot("albedo", rtOutput.m_downscaled.primaryAlbedo.image);
+        takeScreenshot("worldNormals", rtOutput.m_downscaled.primaryWorldShadingNormal.image);
+        takeScreenshot("worldMotion", rtOutput.m_downscaled.primaryVirtualMotionVector.image(Resources::AccessType::Read));
+        takeScreenshot("linearZ", rtOutput.m_downscaled.primaryLinearViewZ.image);
       }
     }
 
@@ -1665,8 +1672,8 @@ namespace dxvk {
     constants.hairCardRoughnessScale = RtxOptions::hairCardRoughnessScale();
 
     constants.upscaleFactor = float2 {
-      rtOutput.m_compositeOutputExtent.width / static_cast<float>(rtOutput.m_finalOutputExtent.width),
-      rtOutput.m_compositeOutputExtent.height / static_cast<float>(rtOutput.m_finalOutputExtent.height) };
+      rtOutput.m_downscaled.compositeOutputExtent.width / static_cast<float>(rtOutput.m_finalOutputExtent.width),
+      rtOutput.m_downscaled.compositeOutputExtent.height / static_cast<float>(rtOutput.m_finalOutputExtent.height) };
 
     constants.terrainArgs = getSceneManager().getTerrainBaker().getTerrainArgs();
 
@@ -1764,14 +1771,14 @@ namespace dxvk {
 
     // Enable object picking only when resource was created
     // TODO: should be a spec.const
-    constants.enableObjectPicking = bool { rtOutput.m_primaryObjectPicking.isValid() };
-    constants.enableFirstHitSurfaceIndex = rtOutput.m_primaryFirstHitSurfaceIndex.isValid();
+    constants.enableObjectPicking = bool { rtOutput.m_downscaled.primaryObjectPicking.isValid() };
+    constants.enableFirstHitSurfaceIndex = rtOutput.m_downscaled.primaryFirstHitSurfaceIndex.isValid();
 
     constants.rawAovMask = (rtOutput.m_primaryWorldPositionRaw.isValid() ? kRawAovWorldPosition : 0u)
                         | (rtOutput.m_primaryTexcoordsRaw.isValid() ? kRawAovTexcoords : 0u)
                         | (rtOutput.m_primaryNormalF32.isValid() ? kRawAovNormal : 0u);
     constants.enableCoverageAov = rtOutput.m_primaryCoverage.isValid() ? 1u : 0u;
-    constants.enableDlfgMotionOutput = rtOutput.m_dlfgScreenSpaceMotionVector.isValid() && rtOutput.m_dlfgDepth.isValid();
+    constants.enableDlfgMotionOutput = rtOutput.m_downscaled.dlfgScreenSpaceMotionVector.isValid() && rtOutput.m_downscaled.dlfgDepth.isValid();
     constants.enableDlfgFirstHitMotion = DxvkDLFG::useFirstHitMotionAndDepth();
 
     // Debug View
@@ -1920,6 +1927,10 @@ namespace dxvk {
     constants.enableDLSSRR = useRR;
     constants.setLogValueForDisocclusionMaskForDLSSRR = DxvkRayReconstruction::enableDisocclusionMaskBlur();
     constants.invalidateHistoryForAnimatedWater = DxvkRayReconstruction::invalidateHistoryForAnimatedWater();
+    const auto& guideDebugView = m_common->metaDebugView();
+    constants.writeColorBeforeTransparencyGuide = useRR && rtOutput.m_colorBeforeTransparency.isValid()
+      && !RtxOptions::useDenoiserReferenceMode()
+      && !(guideDebugView.isActive() && guideDebugView.shouldRunDispatchPostCompositePass());
 
     // The denoising normals are consumed only by NRD. dispatchDenoise reads these back rather than
     // recomputing the condition, so the GBuffer never writes a guide nothing will read.
@@ -2005,10 +2016,10 @@ namespace dxvk {
     Rc<DxvkBuffer> previousLightBuffer = getSceneManager().getLightManager().getPreviousLightBuffer();
     Rc<DxvkBuffer> lightMappingBuffer = getSceneManager().getLightManager().getLightMappingBuffer();
     Rc<DxvkBuffer> lightIdentityBuffer = getSceneManager().getLightManager().getLightIdentityBuffer();
-    Rc<DxvkBuffer> gpuPrintBuffer = getResourceManager().getRaytracingOutput().m_gpuPrintBuffer;
+    Rc<DxvkBuffer> gpuPrintBuffer = getResourceManager().getRaytracingOutput().m_downscaled.gpuPrintBuffer;
     Rc<DxvkImageView> valueNoiseLut = getResourceManager().getValueNoiseLut(this);
     Rc<DxvkSampler> linearSampler = getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-    Rc<DxvkBuffer> samplerFeedbackBuffer = getResourceManager().getRaytracingOutput().m_samplerFeedbackDevice;
+    Rc<DxvkBuffer> samplerFeedbackBuffer = getResourceManager().getRaytracingOutput().m_downscaled.samplerFeedbackDevice;
 
     DebugView& debugView = getCommonObjects()->metaDebugView();
 
@@ -2301,12 +2312,12 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Primary Direct Denoising");
       
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_primaryDirectDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_primaryDirectSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
-      denoiseInput.linearViewZ = &rtOutput.m_primaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_primaryVirtualMotionVector.resource(Resources::AccessType::Read);
-      denoiseInput.disocclusionThresholdMix = &rtOutput.m_primaryDisocclusionThresholdMix;
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.primaryDirectDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.primaryDirectSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.primaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.primaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.disocclusionThresholdMix = &rtOutput.m_downscaled.primaryDisocclusionThresholdMix;
       denoiseInput.reset = m_resetHistory;
 
       if (RtxOptions::useRTXDI() && m_common->metaRtxdiRayQuery().getEnableDenoiserConfidence(*this)) {
@@ -2314,8 +2325,8 @@ namespace dxvk {
       }
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_primaryDirectDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_primaryDirectSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.primaryDirectDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.primaryDirectSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser0, referenceDenoiserSecondLobe0, denoiseInput, denoiseOutput);
     }
@@ -2326,17 +2337,17 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Primary Indirect Denoising");
 
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_primaryIndirectSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
-      denoiseInput.linearViewZ = &rtOutput.m_primaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_primaryVirtualMotionVector.resource(Resources::AccessType::Read);
-      denoiseInput.disocclusionThresholdMix = &rtOutput.m_primaryDisocclusionThresholdMix;
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.primaryIndirectSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.primaryVirtualWorldShadingNormalPerceptualRoughnessDenoising.resource(Resources::AccessType::Read);
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.primaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.primaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.disocclusionThresholdMix = &rtOutput.m_downscaled.primaryDisocclusionThresholdMix;
       denoiseInput.reset = m_resetHistory;
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_primaryIndirectSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.primaryIndirectDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.primaryIndirectSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser1, referenceDenoiserSecondLobe1, denoiseInput, denoiseOutput);
     } else {
@@ -2349,16 +2360,16 @@ namespace dxvk {
       ScopedGpuProfileZone(this, "Secondary Combined Denoising");
 
       DxvkDenoise::Input denoiseInput = {};
-      denoiseInput.diffuse_hitT = &rtOutput.m_secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.specular_hitT = &rtOutput.m_secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Read);
-      denoiseInput.normal_roughness = &rtOutput.m_secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising;
-      denoiseInput.linearViewZ = &rtOutput.m_secondaryLinearViewZ;
-      denoiseInput.motionVector = &rtOutput.m_secondaryVirtualMotionVector.resource(Resources::AccessType::Read);
+      denoiseInput.diffuse_hitT = &rtOutput.m_downscaled.secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.specular_hitT = &rtOutput.m_downscaled.secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Read);
+      denoiseInput.normal_roughness = &rtOutput.m_downscaled.secondaryVirtualWorldShadingNormalPerceptualRoughnessDenoising;
+      denoiseInput.linearViewZ = &rtOutput.m_downscaled.secondaryLinearViewZ;
+      denoiseInput.motionVector = &rtOutput.m_downscaled.secondaryVirtualMotionVector.resource(Resources::AccessType::Read);
       denoiseInput.reset = m_resetHistory;
 
       DxvkDenoise::Output denoiseOutput;
-      denoiseOutput.diffuse_hitT = &rtOutput.m_secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Write);
-      denoiseOutput.specular_hitT = &rtOutput.m_secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.diffuse_hitT = &rtOutput.m_downscaled.secondaryCombinedDiffuseRadiance.resource(Resources::AccessType::Write);
+      denoiseOutput.specular_hitT = &rtOutput.m_downscaled.secondaryCombinedSpecularRadiance.resource(Resources::AccessType::Write);
 
       runDenoising(denoiser2, referenceDenoiserSecondLobe2, denoiseInput, denoiseOutput);
     }
@@ -2403,8 +2414,8 @@ namespace dxvk {
         getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),
         mainCamera.getShaderConstants().resolution,
         jitterOffset,
-        rtOutput.m_compositeOutput.resource(Resources::AccessType::Read),
-        rtOutput.m_primaryScreenSpaceMotionVector,
+        rtOutput.m_downscaled.compositeOutput.resource(Resources::AccessType::Read),
+        rtOutput.m_downscaled.primaryScreenSpaceMotionVector,
         rtOutput.m_finalOutput.resource(Resources::AccessType::Write),
         true);
     }
@@ -2614,7 +2625,7 @@ namespace dxvk {
     if (debugView.gpuPrint.enable()) {
       // Read from the oldest element as it is guaranteed to be written on the GPU by now
       VkDeviceSize offset = ((frameIdx + 1) % kMaxFramesInFlight) * sizeof(GpuPrintBufferElement);
-      GpuPrintBufferElement* gpuPrintElement = reinterpret_cast<GpuPrintBufferElement*>(rtOutput.m_gpuPrintBuffer->mapPtr(offset));
+      GpuPrintBufferElement* gpuPrintElement = reinterpret_cast<GpuPrintBufferElement*>(rtOutput.m_downscaled.gpuPrintBuffer->mapPtr(offset));
 
       if (gpuPrintElement && gpuPrintElement->isValid()) {
         static std::string previousString = "";
@@ -2747,7 +2758,7 @@ namespace dxvk {
 
   void RtxContext::dispatchFirstHitSurfaceIndexReadback(Resources::RaytracingOutput& rtOutput, const VkExtent3D& srcExtent) {
     ObjectPicking& picking = m_common->metaDebugView().ObjectPicking;
-    Resources::Resource& surfaceIndexSrc = rtOutput.m_primaryFirstHitSurfaceIndex;
+    Resources::Resource& surfaceIndexSrc = rtOutput.m_downscaled.primaryFirstHitSurfaceIndex;
 
     erase_if(m_objectPickingReadback.surfaceIndexTasks, [](std::future<void>& f) {
       return !f.valid() || f.wait_for(std::chrono::duration<int> { 0 }) == std::future_status::ready;
@@ -2836,9 +2847,9 @@ namespace dxvk {
 
     dispatchFirstHitSurfaceIndexReadback(rtOutput, srcExtent);
 
-    if (rtOutput.m_primaryObjectPicking.isValid()) {
+    if (rtOutput.m_downscaled.primaryObjectPicking.isValid()) {
       if (enoughTimeHasPassedToDestroy()) {
-        rtOutput.m_primaryObjectPicking = {};
+        rtOutput.m_downscaled.primaryObjectPicking = {};
         Logger::debug("Object picking image was destroyed");
         return;
       }
@@ -2848,7 +2859,7 @@ namespace dxvk {
       if (!enoughTimeHasPassedToDestroy()) {
         // create and schedule picking to the next frame
         auto thisRef = Rc<DxvkContext> { this };
-        rtOutput.m_primaryObjectPicking = Resources::createObjectPickingImage(thisRef, srcExtent);
+        rtOutput.m_downscaled.primaryObjectPicking = Resources::createObjectPickingImage(thisRef, srcExtent);
         Logger::debug("Object picking image was created");
       }
       return;
@@ -2863,7 +2874,7 @@ namespace dxvk {
     });
 
 
-    const Resources::Resource& objectPickingSrc = rtOutput.m_primaryObjectPicking;
+    const Resources::Resource& objectPickingSrc = rtOutput.m_downscaled.primaryObjectPicking;
     assert(srcExtent == objectPickingSrc.image->info().extent);
     const float downscale[] = {
       srcExtent.width / static_cast<float>(targetExtent.width),
@@ -3007,8 +3018,8 @@ namespace dxvk {
 
     Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
-    const Resources::Resource& motionVector = rtOutput.m_dlfgScreenSpaceMotionVector;
-    const Resources::Resource& depth = rtOutput.m_dlfgDepth;
+    const Resources::Resource& motionVector = rtOutput.m_downscaled.dlfgScreenSpaceMotionVector;
+    const Resources::Resource& depth = rtOutput.m_downscaled.dlfgDepth;
 
     // Frame generation can turn on after the queues are allocated at frame begin.
     if (!motionVector.isValid() || !depth.isValid()) {

@@ -125,6 +125,8 @@ struct CompositeArgs {
 
   uint isZUp;
   uint enableCoverageAov;
+  uint writeColorBeforeTransparencyGuide;
+  uint startInMediumMaterialIndex;
 };
 
 #ifdef __cplusplus

@@ -74,11 +74,13 @@
 #define COMPOSITE_PRIMARY_SURFACE_FLAGS_INPUT                       32
 #define COMPOSITE_SKY_PROBE_TEXTURE                                 33
 #define COMPOSITE_PRIMARY_SKY_ATTENUATION_INPUT                     34
-#define COMPOSITE_VIEW_DISTANCE_FOREGROUND_INPUT                    35
+#define COMPOSITE_PRIMARY_FOREGROUND_RADIANCE_INPUT                 35
+#define COMPOSITE_PRIMARY_FOREGROUND_ATTENUATION_INPUT              36
+#define COMPOSITE_SURFACE_MATERIAL_DATA_INPUT                       37
 
 #define COMPOSITE_ATMOSPHERE_AERIAL_PERSPECTIVE_INPUT               72
 // Signed first-bounce length from the indirect integrator, for reflections PSR declined.
-#define COMPOSITE_INDIRECT_REFLECTION_SEGMENT_INPUT                 61
+#define COMPOSITE_INDIRECT_REFLECTION_SEGMENT_INPUT                 71
 #define COMPOSITE_SKY_HEMISPHERE_MEAN_INPUT                         62
 
 // These hold the atmosphere LUTs that march the aerial perspective of the segment a mirror (PSR) pixel reflects.
@@ -108,3 +110,4 @@
 #define COMPOSITE_PRIMARY_COVERAGE_OUTPUT                           56
 #define COMPOSITE_DLSS_NR_CONTROL_MASK_OUTPUT                       59
 #define COMPOSITE_NOISELESS_LUMINANCE_OUTPUT                        60
+#define COMPOSITE_COLOR_BEFORE_TRANSPARENCY_OUTPUT                  61

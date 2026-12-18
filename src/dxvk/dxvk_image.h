@@ -154,6 +154,30 @@ namespace dxvk {
     VkImage     image = VK_NULL_HANDLE;
     DxvkMemory  memory;
   };
+
+  // NV-DXVK start: Track in-place changes to opacity micromap inputs.
+  class OpacityMicromapSource {
+  public:
+    bool isPatched() const { return m_state == State::Patched; }
+
+    void markBound() {
+      if (m_state == State::Unused) {
+        m_state = State::Bound;
+      }
+    }
+
+    // Only the first patch can invalidate a micromap already attached to geometry.
+    bool markPatched() {
+      const bool wasBound = m_state == State::Bound;
+      m_state = State::Patched;
+      return wasBound;
+    }
+
+  private:
+    enum class State : uint8_t { Unused, Bound, Patched };
+    State m_state = State::Unused;
+  };
+  // NV-DXVK end
   
   /**
    * \brief DXVK image
@@ -373,6 +397,10 @@ namespace dxvk {
     }
     // NV-DXVK end
 
+    // NV-DXVK start: All views share the same opacity pixels.
+    OpacityMicromapSource& getOpacityMicromapSource() { return m_opacityMicromapSource; }
+    // NV-DXVK end
+
     VkDeviceMemory getMemory() const {
       return m_image.memory.memory();
     }
@@ -397,6 +425,12 @@ namespace dxvk {
      * \returns The shared handle with the type given by DxvkSharedHandleInfo::type
      */
     HANDLE sharedHandle() const;
+
+    // NV-DXVK start: Device that created the image
+    const DxvkDevice* device() const {
+      return m_device;
+    }
+    // NV-DXVK end
     
   private:
     
@@ -409,6 +443,9 @@ namespace dxvk {
     XXH64_hash_t          m_hash = 0;
     XXH64_hash_t          m_descriptorHash = 0;
     XXH64_hash_t          m_resolutionAgnosticDescriptorHash = 0;
+    // NV-DXVK end
+    // NV-DXVK start: Track in-place changes to opacity micromap inputs.
+    OpacityMicromapSource m_opacityMicromapSource;
     // NV-DXVK end
     bool m_shared = false;
 
