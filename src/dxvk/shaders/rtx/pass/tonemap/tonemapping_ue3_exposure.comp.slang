@@ -30,9 +30,14 @@
 // of the game's (skipped) exposure pass. Remix's radiance is scaled into the game's scene units
 // by one calibration factor first.
 //
-// The meter, key and clamps are the shipped ones. The adaptation is Faithful Luma's: movement in
-// stops at a fixed speed per second, easing in exponentially inside transitionStops of the
-// target. A cleared state (0) or a reset starts on the target.
+// The clamp, luminosity, key and floor are the shipped ones.
+// Two parts compensate for path-traced interiors, as "Interior compensation" in UE3Compatibility.md describes.
+// The clamped samples are averaged with a power mean of exponent meanExponent,
+// and the exposure may rise above the Scene_ExposureHigh ceiling by up to ceilingHeadroomStops.
+//
+// The adaptation is Faithful Luma's: movement in stops at a fixed speed per second, easing in
+// exponentially inside transitionStops of the target. A cleared state (0) or a reset starts on
+// the target.
 
 #include "rtx/pass/tonemap/tonemapping_ue3_exposure.h"
 #include "rtx/utility/math.slangh"
@@ -60,6 +65,9 @@ void main(uint2 threadId : SV_GroupThreadID, uint linearIndex : SV_GroupIndex)
   InColorBuffer.GetDimensions(dims.x, dims.y);
   const float2 dimsF = float2(max(dims, uint2(1, 1)));
 
+  // The shipped arithmetic mean is summed without pow, so it stays exact.
+  const bool powerMean = cb.meanExponent != 1.0f;
+
   // Each thread averages a 16x16 block of a 256x256 grid of sample points laid over the image.
   float3 sum = float3(0.0f);
   for (uint j = 0; j < UE3_EXPOSURE_METER_SAMPLES_PER_THREAD; ++j)
@@ -74,7 +82,8 @@ void main(uint2 threadId : SV_GroupThreadID, uint linearIndex : SV_GroupIndex)
       c = (any(isnan(c)) || any(isinf(c))) ? float3(0.0f) : c;
       // The shipped downsample chain is fixed point: every channel is clamped at 1.0 before it
       // is averaged, so a bright source cannot dominate the mean.
-      sum += saturate(c);
+      c = saturate(c);
+      sum += powerMean ? pow(c, float3(cb.meanExponent)) : c;
     }
   }
 
@@ -95,7 +104,11 @@ void main(uint2 threadId : SV_GroupThreadID, uint linearIndex : SV_GroupIndex)
     return;
   }
 
-  const float3 mean = g_sum[0] / kSampleCount;
+  float3 mean = g_sum[0] / kSampleCount;
+  if (powerMean)
+  {
+    mean = pow(mean, float3(1.0f / cb.meanExponent));
+  }
   float luminosity = dot(mean, kShippedLuminosityWeights);
   // The shipped pass replaces a NaN, and an exact black, mean with 0.25 (a target of E = 1).
   if (!(luminosity > 0.0f) && !(luminosity < 0.0f))
@@ -103,20 +116,21 @@ void main(uint2 threadId : SV_GroupThreadID, uint linearIndex : SV_GroupIndex)
     luminosity = 0.25f;
   }
 
-  // Shipped key and clamps; the clamps apply to sqrt(E)
-  const float targetSqrt = sqrt(0.25f / clamp(luminosity, 1e-7f, 5000.0f));
+  // The key and the floor are the shipped ones, and the clamps apply to sqrt(E).
   const float low = max(cb.exposureLow, 1e-3f);
   const float high = max(cb.exposureHigh, low);
-  const float clampedSqrt = clamp(targetSqrt, low, high);
-  const float target = clampedSqrt * clampedSqrt;
+  const float wantedSqrt = max(sqrt(0.25f / clamp(luminosity, 1e-7f, 5000.0f)), low);
+  const float wanted = wantedSqrt * wantedSqrt;
+  const float ceiling = high * high;
+  const float target = calcUe3MeterTarget(wanted, ceiling, cb.ceilingHeadroomStops);
 
-  // The previous exposure is clamped into the current range as shipped, so entering an area
-  // with a different range snaps into it and then adapts toward the target.
-  const float previous = InOutExposure[0];
+  // The previous exposure is clamped into the current range as shipped, with its top raised by the headroom.
+  // Entering an area with a different range therefore snaps into it, and then adapts toward the target.
+  const float previous = InOutExposure[UE3_EXPOSURE_METER_TEXEL_EXPOSURE];
   float current = target;
   if (cb.resetHistory == 0 && previous > 0.0f)
   {
-    current = clamp(previous, low * low, high * high);
+    current = clamp(previous, low * low, calcUe3MeterExtendedCeiling(ceiling, cb.ceilingHeadroomStops));
   }
 
   // Faithful Luma adaptation: stops per second toward the target, easing in exponentially with
@@ -131,5 +145,8 @@ void main(uint2 threadId : SV_GroupThreadID, uint linearIndex : SV_GroupIndex)
   const float stepStops = min((gapStops > transition) ? linearStops : easedStops, gapStops);
   const float direction = toLight ? -1.0f : 1.0f;
 
-  InOutExposure[0] = current * exp2(direction * stepStops);
+  InOutExposure[UE3_EXPOSURE_METER_TEXEL_EXPOSURE] = current * exp2(direction * stepStops);
+  InOutExposure[UE3_EXPOSURE_METER_TEXEL_LUMINOSITY] = luminosity;
+  InOutExposure[UE3_EXPOSURE_METER_TEXEL_WANTED] = wanted;
+  InOutExposure[UE3_EXPOSURE_METER_TEXEL_TARGET] = target;
 }

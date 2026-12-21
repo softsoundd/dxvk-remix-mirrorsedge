@@ -24,6 +24,10 @@
 
 #include "rtx/utility/shader_types.h"
 
+#ifdef __cplusplus
+#include "rtx/utility/cpu_gpu_compat.h"
+#endif
+
 #define TONEMAPPING_UE3_EXPOSURE_COLOR_INPUT  0
 #define TONEMAPPING_UE3_EXPOSURE_OUTPUT       1
 
@@ -33,8 +37,16 @@
 #define UE3_EXPOSURE_METER_SAMPLES_PER_THREAD 16
 #define UE3_EXPOSURE_METER_GRID               (UE3_EXPOSURE_METER_THREADS_PER_AXIS * UE3_EXPOSURE_METER_SAMPLES_PER_THREAD)
 
-// Mirror's Edge (TdToneMapExposure) exposure model run on Remix's radiance. The state texel
-// holds E as the game's shader does (before Scene_ExposureManual), and persists across frames.
+// These index the texels of the meter's state texture.
+// The tone mapper reads only the exposure, which persists across frames.
+// The other texels hold the meter's view of the frame for the settings UI.
+#define UE3_EXPOSURE_METER_TEXEL_EXPOSURE     0  // Holds E as the game's shader stores it, before Scene_ExposureManual.
+#define UE3_EXPOSURE_METER_TEXEL_LUMINOSITY   1  // Holds the metered luminosity in the game's scene units.
+#define UE3_EXPOSURE_METER_TEXEL_WANTED       2  // Holds the exposure the key asks for, floored at Scene_ExposureLow^2.
+#define UE3_EXPOSURE_METER_TEXEL_TARGET       3  // Holds the adaptation's target, after the ceiling and its headroom.
+#define UE3_EXPOSURE_METER_TEXEL_COUNT        4
+
+// Mirror's Edge (TdToneMapExposure) exposure model run on Remix's radiance.
 struct ToneMappingUe3ExposureArgs {
   float sceneScale;          // Remix linear radiance -> the game's scene units (exp2 of the calibration EV)
   float deltaTimeSeconds;    // frame time for the adaptation
@@ -45,6 +57,47 @@ struct ToneMappingUe3ExposureArgs {
   float speedToDark;         // stops per second while it rises
   float transitionStops;     // distance from the target inside which the movement eases in exponentially
   uint resetHistory;         // 1 = start on the target (camera cut / history reset)
+
+  // Is the exponent of the power mean the clamped samples are averaged with. 1 is the shipped arithmetic mean.
+  float meanExponent;
+  // Is how many stops the exposure may rise above Scene_ExposureHigh^2. 0 is the shipped hard ceiling.
+  float ceilingHeadroomStops;
+  float pad0;
+  float pad1;
 };
+
+#ifdef __cplusplus
+namespace dxvk {
+#endif
+
+// Returns the highest exposure the meter can reach, which is the ceiling raised by the headroom.
+inline float calcUe3MeterExtendedCeiling(float ceiling, float headroomStops)
+{
+  return ceiling * exp2(max(headroomStops, 0.0f));
+}
+
+// Returns the exposure the meter adapts toward, from the exposure the key asks for.
+// Returns the wanted exposure when it is at or below the ceiling.
+// Returns the ceiling for anything above it when there is no headroom, which is the shipped hard clamp.
+// Otherwise the target leaves the ceiling with the meter's own slope and approaches headroomStops above it.
+// See "Interior compensation" in UE3Compatibility.md.
+inline float calcUe3MeterTarget(float wanted, float ceiling, float headroomStops)
+{
+  if (wanted <= ceiling || headroomStops <= 0.0f)
+  {
+    return min(wanted, ceiling);
+  }
+
+  const float excessStops = log2(wanted / ceiling);
+  return ceiling * exp2(headroomStops * (1.0f - exp(-excessStops / headroomStops)));
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
+#include "rtx/utility/cpu_gpu_compat_undef.h"
+#endif
 
 #endif  // TONEMAPPING_UE3_EXPOSURE_H

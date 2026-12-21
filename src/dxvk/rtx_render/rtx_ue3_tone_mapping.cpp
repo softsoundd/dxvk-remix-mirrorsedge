@@ -79,7 +79,10 @@ namespace dxvk {
     };
 
     constexpr VkExtent3D kCurveTextureExtent = { kUe3CurveSegmentCount, 1, 1 };
-    constexpr VkExtent3D kMeterTextureExtent = { 1, 1, 1 };
+    constexpr VkExtent3D kMeterTextureExtent = { UE3_EXPOSURE_METER_TEXEL_COUNT, 1, 1 };
+
+    // The meter readback keeps running for this many frames after the settings UI was last drawn.
+    constexpr uint32_t kMeterReadoutHoldFrames = 60;
 
     // The engine uploads dt * min(Scene_ExposureSpeedUp, 2.5) and dt * min(Scene_ExposureSpeedDown, 3.0);
     // dividing by our own frame time and the cap recovers the level's speed relative to the cap.
@@ -164,6 +167,42 @@ namespace dxvk {
     ctx->bindResourceView(SCENE_UNIT_SCALE_COLOR, color.view, nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SceneUnitScaleShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  void DxvkUe3ToneMapping::readBackMeter(Rc<RtxContext> ctx) {
+    const uint32_t slot = m_meterReadbackCount % kMeterReadbackRing;
+    const uint32_t oldestSlot = (m_meterReadbackCount + 1) % kMeterReadbackRing;
+
+    // The slot after this frame's was written kMeterReadbackRing - 1 frames ago, long enough for the GPU to have finished.
+    if (m_meterReadbackCount + 1 >= kMeterReadbackRing && m_meterReadback[oldestSlot] != nullptr) {
+      const float* texels = reinterpret_cast<const float*>(m_meterReadback[oldestSlot]->mapPtr(0));
+
+      if (texels != nullptr) {
+        m_meterReadout.valid = true;
+        m_meterReadout.exposure = texels[UE3_EXPOSURE_METER_TEXEL_EXPOSURE];
+        m_meterReadout.luminosity = texels[UE3_EXPOSURE_METER_TEXEL_LUMINOSITY];
+        m_meterReadout.wanted = texels[UE3_EXPOSURE_METER_TEXEL_WANTED];
+        m_meterReadout.target = texels[UE3_EXPOSURE_METER_TEXEL_TARGET];
+      }
+    }
+
+    if (m_meterReadback[slot] == nullptr) {
+      DxvkBufferCreateInfo info {};
+      info.size = sizeof(float) * UE3_EXPOSURE_METER_TEXEL_COUNT;
+      info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+      info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+      m_meterReadback[slot] = device()->createBuffer(info,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        DxvkMemoryStats::Category::RTXBuffer, "UE3 Exposure Meter Readback");
+    }
+
+    const VkImageSubresourceLayers subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    ctx->copyImageToBuffer(m_meterReadback[slot], 0, 0, 0, m_meterExposure.image, subresource,
+                           VkOffset3D { 0, 0, 0 }, kMeterTextureExtent);
+    ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    m_meterReadbackCount++;
   }
 
   void DxvkUe3ToneMapping::uploadMsBsTexels(Rc<RtxContext> ctx,
@@ -264,6 +303,10 @@ namespace dxvk {
     float meterManual = manualExposureManual();
     float meterSpeedFactorUp = 1.f;
     float meterSpeedFactorDown = 1.f;
+    float meterHeadroom = 0.f;
+
+    uint32_t readoutFramesLeft = m_meterReadoutFramesLeft.load(std::memory_order_relaxed);
+    const bool readOutMeter = usingMeter && readoutFramesLeft > 0;
 
     if (usingMeter) {
       const float deltaTimeSeconds = meterDeltaTimeSeconds(frameTimeMilliseconds);
@@ -292,7 +335,10 @@ namespace dxvk {
       meterArgs.speedToDark = std::max(meterSpeedToDark(), 0.f) * meterSpeedFactorUp;
       meterArgs.transitionStops = std::max(meterTransitionStops(), 1e-3f);
       meterArgs.resetHistory = m_meterResetPending ? 1u : 0u;
+      meterArgs.meanExponent = std::clamp(meterMeanExponent(), 0.1f, 1.f);
+      meterArgs.ceilingHeadroomStops = std::max(meterCeilingHeadroom(), 0.f);
       m_meterResetPending = false;
+      meterHeadroom = meterArgs.ceilingHeadroomStops;
 
       {
         ScopedGpuProfileZone(ctx, "Mirror's Edge Exposure Meter");
@@ -304,7 +350,18 @@ namespace dxvk {
         ctx->dispatch(1, 1, 1);
       }
 
+      if (readOutMeter) {
+        m_meterReadoutFramesLeft.compare_exchange_strong(readoutFramesLeft, readoutFramesLeft - 1, std::memory_order_relaxed);
+        readBackMeter(ctx);
+      }
+
       exposureViewToBind = m_meterExposure.view;
+    }
+
+    // The ring's slots go stale while the readback is stopped, so it is refilled before it is read again.
+    if (!readOutMeter) {
+      m_meterReadbackCount = 0;
+      m_meterReadout = MeterReadout {};
     }
 
     // The meter's texel is E as the game's shader stores it; Scene_ExposureManual, the scene
@@ -374,6 +431,8 @@ namespace dxvk {
       m_status.meterManual = meterManual;
       m_status.meterSpeedFactorUp = meterSpeedFactorUp;
       m_status.meterSpeedFactorDown = meterSpeedFactorDown;
+      m_status.meterHeadroom = meterHeadroom;
+      m_status.meterReadout = m_meterReadout;
       m_status.capturedState = m_capture;
     }
   }
@@ -405,17 +464,46 @@ namespace dxvk {
     const bool meterSelected = exposureModel() == Ue3ExposureModel::MirrorsEdgeMeter;
     RemixGui::DragFloat(meterSelected ? "Scene Calibration (EV)" : "Exposure Bias (EV)", &exposureBiasObject(), 0.01f, -6.f, 6.f);
     if (meterSelected) {
+      m_meterReadoutFramesLeft.store(kMeterReadoutHoldFrames, std::memory_order_relaxed);
+
       ImGui::Indent();
       if (status.usingMeter) {
+        const float floorExposure = status.meterLow * status.meterLow;
+        const float ceilingExposure = status.meterHigh * status.meterHigh;
         ImGui::Text("Clamps: Low %.3f  High %.3f  ->  E in [%.3f, %.3f]  (%s)  Manual %.3f",
-                    status.meterLow, status.meterHigh,
-                    status.meterLow * status.meterLow, status.meterHigh * status.meterHigh,
+                    status.meterLow, status.meterHigh, floorExposure, ceilingExposure,
                     status.meterClampsFromCapture ? "captured from the current volume" : "manual",
                     status.meterManual);
+        if (status.meterHeadroom > 0.f) {
+          ImGui::Text("Headroom: up to E %.3f (+%.2f stops over the ceiling)",
+                      calcUe3MeterExtendedCeiling(ceilingExposure, status.meterHeadroom), status.meterHeadroom);
+        }
         if (status.meterClampsFromCapture && meterHonourLevelSpeeds()) {
           ImGui::Text("Level speed factors: up %.2f  down %.2f", status.meterSpeedFactorUp, status.meterSpeedFactorDown);
         }
+
+        const MeterReadout& readout = status.meterReadout;
+        if (!readout.valid) {
+          ImGui::TextDisabled("Meter: waiting for readback");
+        } else {
+          if (readout.wanted > ceilingExposure * 1.0001f) {
+            ImGui::Text("Meter: L %.4f  ->  wants E %.3f, %.2f stops over the ceiling",
+                        readout.luminosity, readout.wanted, log2f(readout.wanted / ceilingExposure));
+          } else if (readout.wanted <= floorExposure * 1.0001f) {
+            ImGui::Text("Meter: L %.4f  ->  wants E %.3f, at the floor", readout.luminosity, readout.wanted);
+          } else {
+            ImGui::Text("Meter: L %.4f  ->  wants E %.3f", readout.luminosity, readout.wanted);
+          }
+          if (readout.target > ceilingExposure * 1.0001f) {
+            ImGui::Text("Target E %.3f, %.2f stops of headroom  |  current E %.3f",
+                        readout.target, log2f(readout.target / ceilingExposure), readout.exposure);
+          } else {
+            ImGui::Text("Target E %.3f  |  current E %.3f", readout.target, readout.exposure);
+          }
+        }
       }
+      RemixGui::DragFloat("Mean Exponent", &meterMeanExponentObject(), 0.01f, 0.1f, 1.f);
+      RemixGui::DragFloat("Ceiling Headroom (stops)", &meterCeilingHeadroomObject(), 0.01f, 0.f, 4.f);
       RemixGui::Checkbox("Use Captured Exposure Settings", &meterUseCapturedSettingsObject());
       RemixGui::DragFloat("Manual Scene_ExposureLow", &manualExposureLowObject(), 0.005f, 0.05f, 4.f);
       RemixGui::DragFloat("Manual Scene_ExposureHigh", &manualExposureHighObject(), 0.005f, 0.05f, 4.f);

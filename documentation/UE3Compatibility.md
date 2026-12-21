@@ -194,8 +194,8 @@ Post-process settings in Mirror's Edge are authored per area: the persistent lev
 
 `rtx.tonemap.ue3.exposureModel = MirrorsEdgeMeter` (default) runs the game's own exposure model on Remix's radiance, in a small compute pass before the display transform:
 
-- **Meter.** Remix's linear radiance is scaled into the game's scene units by `rtx.tonemap.ue3.exposureBias` (a scene calibration in EV), then averaged over a 256x256 grid of samples with every channel clamped at 1.0 first, as the shipped fixed-point downsample chain does. Luminosity uses the shipped `0.3 / 0.59 / 0.11` weights; an exact black or NaN mean is replaced with 0.25 as shipped.
-- **Key and clamps.** `sqrt(E) = clamp(sqrt(0.25 / L), Low, High)` with `Low`, `High` and `Scene_ExposureManual` from the live capture of the current volume (`rtx.tonemap.ue3.meterUseCapturedSettings`), or from `rtx.tonemap.ue3.manualExposureLow/High/Manual` (PostProcessVolume defaults 0.85 / 1.65 / 1.0) when no capture is available. The previous exposure is clamped into the current range as shipped, so entering an area with a different range snaps into it and then adapts.
+- **Meter.** Remix's linear radiance is scaled into the game's scene units by `rtx.tonemap.ue3.exposureBias` (a scene calibration in EV), then sampled on a 256x256 grid with every channel clamped at 1.0, as the shipped fixed-point downsample chain does. The samples are averaged per channel with a power mean, `(mean of x^p)^(1/p)` with `p = rtx.tonemap.ue3.meterMeanExponent`; `p = 1` is the shipped arithmetic mean (see [Interior compensation](#interior-compensation)). Luminosity uses the shipped `0.3 / 0.59 / 0.11` weights; an exact black or NaN mean is replaced with 0.25 as shipped.
+- **Key and clamps.** `sqrt(E) = clamp(sqrt(0.25 / L), Low, High)` with `Low`, `High` and `Scene_ExposureManual` from the live capture of the current volume (`rtx.tonemap.ue3.meterUseCapturedSettings`), or from `rtx.tonemap.ue3.manualExposureLow/High/Manual` (PostProcessVolume defaults 0.85 / 1.65 / 1.0) when no capture is available. Where the key asks for more than `High^2`, `rtx.tonemap.ue3.meterCeilingHeadroom` lets `E` rise above it. The previous exposure is clamped into the current range as shipped (extended by the headroom), so entering an area with a different range snaps into it and then adapts.
 - **Adaptation.** Faithful Luma's law rather than the shipped quadratic step: movement in stops at `rtx.tonemap.ue3.meterSpeedToLight` / `meterSpeedToDark` that eases in exponentially inside `meterTransitionStops` of the target, frame-rate independent. With `meterHonourLevelSpeeds` the speeds are scaled by the level's `Scene_ExposureSpeedUp/Down` relative to the engine caps (2.5 / 3.0), recovered from the captured `dt * min(speed, cap)` uploads divided by Remix's frame time; the PostProcessVolume defaults exceed the caps, so most areas run at full speed, and a zeroed speed holds the exposure as shipped.
 - **Applied exposure** = `E * Scene_ExposureManual * exp2(exposureBias) * exp2(user brightness EV)`. The calibration is set once, on a reference exterior; every other area then follows its authored clamps.
 
@@ -207,9 +207,40 @@ Post-process settings in Mirror's Edge are authored per area: the persistent lev
 | `rtx.tonemap.ue3.exposureBias` | 0 | Scene calibration in EV (meter), or a plain bias (Remix auto exposure) |
 | `rtx.tonemap.ue3.meterUseCapturedSettings` | True | Take `Low` / `High` / `Manual` from the capture; off or no capture = the manual values |
 | `rtx.tonemap.ue3.manualExposureLow` / `High` / `Manual` | 0.85 / 1.65 / 1.0 | PostProcessVolume defaults |
+| `rtx.tonemap.ue3.meterMeanExponent` | 0.5 | Exponent of the power mean of the clamped samples; 1 = the shipped arithmetic mean |
+| `rtx.tonemap.ue3.meterCeilingHeadroom` | 1.0 | Stops `E` may rise above `High^2` where the key asks for more; 0 = the shipped ceiling |
 | `rtx.tonemap.ue3.meterSpeedToLight` / `meterSpeedToDark` | 12 / 6 | Adaptation in stops per second, exposure falling / rising |
 | `rtx.tonemap.ue3.meterTransitionStops` | 1.5 | Distance from the target inside which the adaptation eases in exponentially |
 | `rtx.tonemap.ue3.meterHonourLevelSpeeds` | True | Scale the speeds by the level's `Scene_ExposureSpeedUp/Down` relative to the engine caps |
+
+### Interior compensation
+
+The levels' clamps, and the arithmetic mean they were tuned against, assume the game's own lighting: Beast-baked interiors, whose baked bounce and fill light kept them close to their windows. Path-traced interiors carry no baked fill and sit further below the exterior, which defeats the shipped meter in two ways:
+
+- **The ceiling.** A room darker than its volume's `High` can expose to the key stays at `High^2` however dark it is. In the Prologue's interior volume that is `E` 2.72, 3.4 stops over the rooftop floor.
+- **The mean.** Clamped at 1.0, a window or a lamp still counts in full in an arithmetic mean. With a room at 0.03 in scene units and a window filling a tenth of the view, `L` is 0.127, 0.1 of it the window, so the meter settles at `E` 1.97, under the ceiling, and the room stays dark.
+
+Two options compensate, both on by default:
+
+- `rtx.tonemap.ue3.meterMeanExponent` (0.5) averages with a power mean, which lies between the arithmetic mean (1) and the geometric mean (toward 0). The window above then gives `L` 0.065 instead of 0.127. Bright exteriors, whose samples mostly clamp, move little. A view with 85% of its samples clamped and the rest at 0.3 is exposed 0.04 stops brighter, and a high-contrast one, such as a shaded alley with 40% clamped and the rest at 0.2, 0.22 stops brighter.
+- `rtx.tonemap.ue3.meterCeilingHeadroom` (1 stop) lets the target rise above the ceiling as `High^2 * exp2(H * (1 - exp(-excess / H)))`, where `excess` is how many stops over `High^2` the key asks for and `H` is the headroom. The target leaves the ceiling with the meter's own slope and approaches `H` stops above it, and the stored exposure is clamped to `[Low^2, High^2 * 2^H]`. Areas bright enough to stay under the ceiling, exteriors among them, never reach it.
+
+With the defaults, a windowless room at `L` 0.02 moves from `E` 2.72 to 5.0 (+0.9 stops) and the room with the window from 1.97 to 3.56 (+0.85 stops). A dark interior still reads darker than the exterior, as authored, only by less. `meterMeanExponent = 1` with `meterCeilingHeadroom = 0` is the shipped meter.
+
+While the meter section of the Tonemapping panel is open, the runtime reads the meter back for it: the metered `L`, the exposure the key asks for (noting when that is at the floor, or how many stops over the ceiling), the target after the headroom, and the current `E`. The readout is seven frames old, because its readback ring reads each copy seven frames after it was made. The pass writes these values to texels 1 to 3 of its state texture (`UE3_EXPOSURE_METER_TEXEL_*`), after the exposure in texel 0, which is the only texel the display transform reads. The rule for the ceiling and its headroom is implemented once, in `calcUe3MeterTarget` in `tonemapping_ue3_exposure.h`, which the shader calls and `test_ue3_exposure_meter` checks against the examples above.
+
+### Interiors that still read dark
+
+Start from the meter readout:
+
+- **Over the ceiling with the headroom used up.** The room is darker than any exposure its volume allows. Raise `meterCeilingHeadroom`, or add light.
+- **Under the ceiling and still dark.** Something bright in view sets the exposure. Lower `meterMeanExponent`, or find what is so bright.
+- **On its target and still dark.** The lighting is dark:
+  - A one-sided exterior shell around the rooms blocks the sun through their windows in shadow and NEE rays (see [Direct sun through wrapping-mesh windows](#direct-sun-through-wrapping-mesh-windows)). Tag the shell, or try `rtx.d3d9.ue3AutoCullEnclosingMeshShadowBackfaces`.
+  - Glass that the game alpha blends passes `1 - opacity` of the sun and sky light reaching it in shadow rays, as `rtx.enableDirectAlphaBlendShadows` and `rtx.enableIndirectAlphaBlendShadows` are on by default. Turning them off for a moment shows how much light the windows take.
+  - The game's light fixtures emit nothing unless a replacement material emits (see [Emission from the bake](#emission-from-the-bake)) or the mod places lights there.
+
+`exposureBias` is not the fix for a dark interior: it brightens a floor-clamped exterior and a ceiling-clamped interior alike, so their balance stays. The range compression shapes how bright lit walls look at a given exposure. Neutwo, the default, compresses from mid grey up, so exposed 0.5 and 0.8 encode to 171 and 202 where the shipped clip gave 180 and 228, while `FaithfulLumaShoulder` keeps the shipped values below its knee (0.8).
 
 ### Shipped behaviour
 
@@ -226,7 +257,7 @@ Facts about `TdToneMappingPixelShader.usf` that the transform reproduces (with `
 Path-traced radiance is unbounded where the original renderer clipped at exposed 1.0, so `rtx.tonemap.ue3.faithfulLuma` is on by default. It keeps the shipped grade, gamma and curve math and changes the shipped shader only where it loses information:
 
 - **Range compression.** The shipped grade is applied without its clip, then the per-channel clip is replaced by a per-channel curve chosen with `rangeCompression`:
-  - `Neutwo` (default) is the `x / sqrt(x^2 + 1)` family in RenoDX's display-peak / white-clip form, `f(x) = c * x / sqrt(x^2 * (c^2 - 1) + c^2)` with `c = neutwoWhiteClip`: slope 1 at black, near-identity at mid grey, compressing gradually from there and exactly white at `c` (100 by default, effectively the asymptotic curve; lower values give hot sources a true white sooner). `neutwoContrast` is RenoDRT's contrast, a power around mid grey applied to luminance before the curve with chromaticity kept. The curve spends its compression from mid grey up, which suits path-traced radiance: Remix's sky and lights run far past the 3x white the game's raster scene rarely exceeded.
+  - `Neutwo` (default) is the `x / sqrt(x^2 + 1)` family in RenoDX's display-peak / white-clip form, `f(x) = c * x / sqrt(x^2 * (c^2 - 1) + c^2)` with `c = neutwoWhiteClip`: slope 1 at black, near-identity at mid grey, compressing gradually from there and exactly white at `c` (100 by default, effectively the asymptotic curve; lower values give hot sources a true white sooner). `neutwoContrast` is a power around mid grey applied to luminance before the curve, with chromaticity kept, as RenoDX's contrast grade does. The white clip is raised by the same power, as in RenoDRT, so the same scene value still lands on display white. The curve spends its compression from mid grey up, which suits path-traced radiance: Remix's sky and lights run far past the 3x white the game's raster scene rarely exceeded.
   - `FaithfulLumaShoulder` is the reference shaders' curve, sized for the game's own range: identity below `softClipKnee` (0.8), slope-continuous at it, exactly 1.0 at `softClipWhite` (3.0), white above, so below the knee the image is the shipped image. All of its compression sits in the last two stops.
 
   Encoded 8-bit values at gamma 2.0 for the same exposed value:
@@ -234,7 +265,7 @@ Path-traced radiance is unbounded where the original renderer clipped at exposed
   | Exposed | Shipped clip | Shoulder (0.8 / 3.0) | Neutwo (clip 100) |
   | ---: | ---: | ---: | ---: |
   | 0.18 | 108 | 108 | 107 |
-  | 0.50 | 180 | 180 | 170 |
+  | 0.50 | 180 | 180 | 171 |
   | 1.00 | 255 | 242 | 214 |
   | 2.00 | 255 | 252 | 241 |
   | 4.00 | 255 | 255 | 251 |
