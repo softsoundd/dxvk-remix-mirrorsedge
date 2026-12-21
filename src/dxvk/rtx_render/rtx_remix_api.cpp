@@ -759,8 +759,9 @@ namespace {
       if (flags & REMIXAPI_INSTANCE_CATEGORY_BIT_SLUDGE)                    { result.set(InstanceCategories::Sludge); }
       if (flags & REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL)                { result.set(InstanceCategories::ViewModel); }
       if (flags & REMIXAPI_INSTANCE_CATEGORY_BIT_CULL_BACKFACES_IN_SHADOWS) { result.set(InstanceCategories::CullBackfacesInShadows); }
+      if (flags & REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS)              { result.set(InstanceCategories::GlassPanels); }
       
-      static_assert((int)InstanceCategories::Count == 28, "Instance categories changed, please update Remix SDK");
+      static_assert((int)InstanceCategories::Count == 29, "Instance categories changed, please update Remix SDK");
       return result;
     }
 

@@ -68,6 +68,7 @@ struct AssetReplacer;
 class OpacityMicromapManager;
 class TerrainBaker;
 class Ue3CompositeBaker;
+class GlassPanels;
 class RtxSkyCompositor;
 
 // The resource cache can be *searched* by other users
@@ -222,6 +223,7 @@ public:
   std::unique_ptr<AssetReplacer>& getAssetReplacer() { return m_pReplacer; }
   TerrainBaker& getTerrainBaker() { return *m_terrainBaker.get(); }
   Ue3CompositeBaker& getUe3CompositeBaker() { return *m_ue3CompositeBaker.get(); }
+  GlassPanels& getGlassPanels() { return *m_glassPanels.get(); }
   RtxSkyCompositor& getSkyCompositor() { return *m_skyCompositor; }
 
   // Scene utility functions
@@ -505,6 +507,8 @@ private:
   std::unique_ptr<GpuResidentScene> m_gpuResidentScene;
 
   std::unique_ptr<Ue3CompositeBaker> m_ue3CompositeBaker;
+
+  std::unique_ptr<GlassPanels> m_glassPanels;
 
   FogState m_fog;
   fast_unordered_cache<FogState> m_fogStates;

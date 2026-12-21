@@ -130,6 +130,12 @@ namespace dxvk {
                                                     "Parameterize via:\n"
                                                     "Debug Knob [0]: num texels per checker box [Default: 64]\n"
                                                     "Debug Knob [1]: checkers overlay strength [Default: 0.5]"},
+        {DEBUG_VIEW_GLASS_PANEL_COORDINATES, "Glass Panels: Pane Coordinates",
+                                             "The hit's place in its glass pane as red (U) and green (V), and the distortion's strength as blue.\n"
+                                             "Frames and rough areas stay black."},
+        {DEBUG_VIEW_GLASS_PANEL_IDS, "Glass Panels: Pane IDs",
+                                     "A random color for each glass pane, scaled by the distortion's strength.\n"
+                                     "Each pane between two frames should show a single color."},
         {DEBUG_VIEW_ROUGHNESS, "Isotropic Roughness"},
         {DEBUG_VIEW_INDIRECT_FIRST_HIT_PERCEPTUAL_ROUGHNESS, "Indirect First Hit Perceptual Roughness"},
         {DEBUG_VIEW_PRIMARY_PERCEPTUAL_ROUGHNESS, "Primary Perceptual Roughness"},

@@ -75,7 +75,7 @@
 
 #define REMIXAPI_VERSION_MAJOR 0
 #define REMIXAPI_VERSION_MINOR 7
-#define REMIXAPI_VERSION_PATCH 4
+#define REMIXAPI_VERSION_PATCH 5
 
 
 // External
@@ -686,6 +686,7 @@ extern "C" {
     REMIXAPI_INSTANCE_CATEGORY_BIT_VIEW_MODEL                = 1 << 26,
     REMIXAPI_INSTANCE_CATEGORY_BIT_SLUDGE                    = 1 << 27,
     REMIXAPI_INSTANCE_CATEGORY_BIT_CULL_BACKFACES_IN_SHADOWS = 1 << 28,
+    REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS              = 1 << 29,
   } remixapi_InstanceCategoryBit;
 
   typedef uint32_t remixapi_InstanceCategoryFlags;

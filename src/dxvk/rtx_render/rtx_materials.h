@@ -787,7 +787,9 @@ struct RtOpaqueSurfaceMaterial {
     uint16_t samplerFeedbackStamp,
     uint32_t secondaryTextureIndex = 0, bool albedoOpacityIsRenderTarget = false,
     uint32_t maskLayerIndex = SURFACE_INDEX_INVALID,
-    uint32_t flowLayerIndex = SURFACE_INDEX_INVALID
+    uint32_t flowLayerIndex = SURFACE_INDEX_INVALID,
+    bool isGlassPanel = false,
+    uint32_t glassPaneMapTextureIndex = kSurfaceMaterialInvalidTextureIndex
   ) :
     m_albedoOpacityTextureIndex{ albedoOpacityTextureIndex }, m_secondaryTextureIndex{secondaryTextureIndex}, m_normalTextureIndex{ normalTextureIndex },
     m_tangentTextureIndex { tangentTextureIndex }, m_heightTextureIndex { heightTextureIndex }, m_roughnessTextureIndex{ roughnessTextureIndex },
@@ -804,8 +806,8 @@ struct RtOpaqueSurfaceMaterial {
     m_dlssControlMaskToneStrength{ dlssControlMaskToneStrength },
     m_dlssControlMaskStructuralStrength{ dlssControlMaskStructuralStrength },
     m_subsurfaceMaterialIndex(subsurfaceMaterialIndex), m_isRaytracedRenderTarget(isRaytracedRenderTarget),
-    m_isHairCard(isHairCard), m_samplerFeedbackStamp{ samplerFeedbackStamp }, m_maskLayerIndex{ maskLayerIndex },
-    m_flowLayerIndex{ flowLayerIndex }
+    m_isHairCard(isHairCard), m_isGlassPanel(isGlassPanel), m_samplerFeedbackStamp{ samplerFeedbackStamp }, m_maskLayerIndex{ maskLayerIndex },
+    m_flowLayerIndex{ flowLayerIndex }, m_glassPaneMapTextureIndex{ glassPaneMapTextureIndex }
   {
     updateCachedData();
     updateCachedHash();
@@ -846,6 +848,10 @@ struct RtOpaqueSurfaceMaterial {
 
     if (m_isHairCard) {
       flags |= OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
+    }
+
+    if (m_isGlassPanel) {
+      flags |= OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL;
     }
 
     // data[27] holds the mask layer's extension index in 16 bits, so a mask layer indexed past them is left off.
@@ -925,7 +931,8 @@ struct RtOpaqueSurfaceMaterial {
     // data[30]
     writeGPUHelperExplicit<2>(data, offset, hasFlowLayer ? m_flowLayerIndex : 0u);
 
-    writeGPUPadding<2>(data, offset);
+    // data[31]
+    writeGPUHelperExplicit<2>(data, offset, m_glassPaneMapTextureIndex);
     assert(offset - oldOffset == kSurfaceMaterialGPUSize);
   }
 
@@ -1044,12 +1051,13 @@ struct RtOpaqueSurfaceMaterial {
     fn(m_roughnessTextureIndex);
     fn(m_metallicTextureIndex);
     fn(m_emissiveColorTextureIndex);
+    fn(m_glassPaneMapTextureIndex);
   }
 
 private:
   void updateCachedHash() {
     static_assert(
-      sizeof(*this) == 152,
+      sizeof(*this) == 160,
       "add new member for hashing if needed: add a MEMBER into the struct + add a VALUE into the list-init"
     );
     struct HashStruct {
@@ -1083,6 +1091,8 @@ private:
       uint32_t albedoOpacityIsRenderTarget;
       uint32_t maskLayerIndex;
       uint32_t flowLayerIndex;
+      uint32_t isGlassPanel;              // NOTE: uint32_t to avoid padding
+      uint32_t glassPaneMapTextureIndex;
       // NOTE: There must be NO padding between members, as the struct is used for hashing
     };
     HashStruct hashData = HashStruct{
@@ -1116,6 +1126,8 @@ private:
       m_albedoOpacityIsRenderTarget,
       m_maskLayerIndex,
       m_flowLayerIndex,
+      m_isGlassPanel,
+      m_glassPaneMapTextureIndex,
     };
     m_cachedHash = hashStructByMemory<HashStruct,
       &HashStruct::albedoOpacityTextureIndex,
@@ -1147,7 +1159,9 @@ private:
       &HashStruct::secondaryTextureIndex,
       &HashStruct::albedoOpacityIsRenderTarget,
       &HashStruct::maskLayerIndex,
-      &HashStruct::flowLayerIndex>(hashData);
+      &HashStruct::flowLayerIndex,
+      &HashStruct::isGlassPanel,
+      &HashStruct::glassPaneMapTextureIndex>(hashData);
   }
 
   void updateCachedData() {
@@ -1205,6 +1219,7 @@ private:
 
   bool m_isRaytracedRenderTarget;
   bool m_isHairCard;
+  bool m_isGlassPanel;
 
   uint16_t m_samplerFeedbackStamp;
 
@@ -1212,6 +1227,8 @@ private:
   uint32_t m_maskLayerIndex;
   // Indexes an RtFlowLayerMaterial in the surface material extensions, or is SURFACE_INDEX_INVALID.
   uint32_t m_flowLayerIndex;
+  // Indexes the pane map of a glass panel's roughness texture, or is kSurfaceMaterialInvalidTextureIndex.
+  uint32_t m_glassPaneMapTextureIndex;
 
   XXH64_hash_t m_cachedHash;
 

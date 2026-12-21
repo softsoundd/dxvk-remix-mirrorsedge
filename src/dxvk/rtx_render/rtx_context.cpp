@@ -34,6 +34,7 @@
 #include "rtx_bindless_resource_manager.h"
 #include "rtx_opacity_micromap_manager.h"
 #include "rtx_asset_replacer.h"
+#include "rtx_glass_panels.h"
 #include "rtx_terrain_baker.h"
 #include "rtx_texture_manager.h"
 #include "rtx_neural_radiance_cache.h"
@@ -1838,6 +1839,7 @@ namespace dxvk {
     TranslucentMaterialOptions::fillShaderParams(constants.translucentMaterialArgs);
     m_common->metaWaterSim().fillShaderParams(constants.waterSimArgs);
     constants.waterSimArgs.sludgeWaterMaterialIndex = getSceneManager().getSludgeWaterMaterialIndex();
+    GlassPanels::fillShaderParams(constants.glassPanelArgs);
     ViewDistanceOptions::fillShaderParams(constants.viewDistanceArgs, RtxOptions::getMeterToWorldUnitScale());
     constants.alphaBlendSurfacePackMult = RtxOptions::getMeterToWorldUnitScale();
 

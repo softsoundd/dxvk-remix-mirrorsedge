@@ -54,6 +54,7 @@
 #include "rtx_render/rtx_options.h"
 #include "rtx_render/rtx_terrain_baker.h"
 #include "rtx_render/rtx_ue3_composite.h"
+#include "rtx_render/rtx_glass_panels.h"
 #include "rtx_render/rtx_neural_radiance_cache.h"
 #include "rtx_render/rtx_ray_reconstruction.h"
 #include "rtx_render/rtx_xess.h"
@@ -212,6 +213,7 @@ namespace dxvk {
     {"terraintextures", "Terrain Texture", &RtxOptions::terrainTexturesObject()},
     {"watertextures", "Water Texture (optional)", &RtxOptions::animatedWaterTexturesObject()},
     {"sludgetextures", "Sludge Texture (optional)", &RtxOptions::sludgeTexturesObject()},
+    {"glasspaneltextures", "Glass Panels (optional)", &RtxOptions::glassPanelTexturesObject()},
     {"antiCullingTextures", "Anti-Culling Texture (optional)", &RtxOptions::antiCullingTexturesObject()},
     {"motionBlurMaskOutTextures", "Motion Blur Mask-Out Textures (optional)", &RtxOptions::motionBlurMaskOutTexturesObject()},
     {"playermodeltextures", "Player Model Texture (optional)", &RtxOptions::playerModelTexturesObject()},
@@ -4491,6 +4493,12 @@ namespace dxvk {
         RemixGui::Checkbox("Over-modulate Blending", &RtxOptions::terrainAsDecalsAllowOverModulateObject());
       }
 
+      ImGui::Unindent();
+    }
+
+    if (RemixGui::CollapsingHeader("Glass Panels", collapsingHeaderClosedFlags)) {
+      ImGui::Indent();
+      GlassPanels::showImguiSettings();
       ImGui::Unindent();
     }
 

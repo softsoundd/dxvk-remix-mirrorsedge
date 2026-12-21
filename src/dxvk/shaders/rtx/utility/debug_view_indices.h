@@ -372,6 +372,11 @@
 // Shows the fraction of the configured PSR refractor weight assigned at each pixel.
 #define DEBUG_VIEW_SPARSE_RENDERING_PSR_REFRACTOR_FACTOR 938
 
+// Shows the hit's place in its glass pane (rtx.glassPanelTextures) as red and green, and the distortion's strength as blue.
+#define DEBUG_VIEW_GLASS_PANEL_COORDINATES 950
+// Shows a random color for each glass pane, scaled by the distortion's strength.
+#define DEBUG_VIEW_GLASS_PANEL_IDS 951
+
 enum class CompositeDebugView : uint32_t {
   Disabled = 0,
   FinalRenderWithMaterialProperties,

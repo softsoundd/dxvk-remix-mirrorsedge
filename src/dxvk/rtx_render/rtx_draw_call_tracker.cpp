@@ -22,6 +22,7 @@
 #include "rtx_draw_call_tracker.h"
 #include "rtx_options.h"
 #include "rtx_asset_replacer.h"
+#include "rtx_glass_panels.h"
 #include "rtx_instance_manager.h"
 #include "rtx_ray_portal_manager.h"
 #include "rtx_intersection_test.h"
@@ -108,6 +109,8 @@ namespace dxvk {
       uint32_t categories;
       // Packed: cameraType (bits 0-7), texgenMode (bits 8-15), isUsingRaytracedRenderTarget (bit 16).
       uint32_t miscFlags;
+      // Changes when a glass panel's pane map is baked, so that its material picks the pane map up.
+      uint64_t glassPanelGeneration;
     };
 
     // {} value-initializes the entire object.
@@ -136,6 +139,9 @@ namespace dxvk {
     data.miscFlags = static_cast<uint32_t>(drawCallState.cameraType)
         | (static_cast<uint32_t>(drawCallState.getTransformData().texgenMode) << 8)
         | (drawCallState.isUsingRaytracedRenderTarget ? (1u << 16) : 0u);
+    if (drawCallState.testCategoryFlags(InstanceCategories::GlassPanels)) {
+      data.glassPanelGeneration = GlassPanels::getGeneration();
+    }
 
     return hashStructByMemory<IdentityHashData,
         &IdentityHashData::geoHash,
@@ -148,7 +154,8 @@ namespace dxvk {
         &IdentityHashData::xform,
         &IdentityHashData::textureTransform,
         &IdentityHashData::categories,
-        &IdentityHashData::miscFlags>(data);
+        &IdentityHashData::miscFlags,
+        &IdentityHashData::glassPanelGeneration>(data);
   }
 
   void DrawCallTracker::eraseFromSpatialMap(

@@ -59,6 +59,7 @@ namespace dxvk {
     { "remix_category:sludge",                    "Sludge",                    "rtx.sludgeTextures" },
     { "remix_category:view_model",                "View Model",                "rtx.viewModelTextures" },
     { "remix_category:cull_backfaces_in_shadows", "Cull Backfaces in Shadows", "rtx.cullBackfacesInShadowTextures" },
+    { "remix_category:glass_panels",              "Glass Panels",              "rtx.glassPanelTextures" },
   };
   // NV-DXVK end
 }

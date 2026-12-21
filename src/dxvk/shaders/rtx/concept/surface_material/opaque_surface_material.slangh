@@ -39,7 +39,8 @@ OpaqueSurfaceMaterial opaqueSurfaceMaterialCreate(MemoryPolymorphicSurfaceMateri
     opaqueSurfaceMaterial.anisotropy = 0.h;
     opaqueSurfaceMaterial.emissiveColorConstant = 0.h;
     opaqueSurfaceMaterial.emissiveIntensity = 0.h;
-    opaqueSurfaceMaterial.flags &= uint16_t(~OPAQUE_SURFACE_MATERIAL_FLAG_HAS_FLOW_LAYER);
+    opaqueSurfaceMaterial.flags &= uint16_t(~(OPAQUE_SURFACE_MATERIAL_FLAG_HAS_FLOW_LAYER | OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL));
+    opaqueSurfaceMaterial.glassPaneMapTextureIndex = BINDING_INDEX_INVALID;
     return opaqueSurfaceMaterial;
   }
   else

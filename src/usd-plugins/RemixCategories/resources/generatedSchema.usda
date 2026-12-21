@@ -149,4 +149,9 @@ class "RemixInstanceCategoryAPI" (
         displayGroup = "Remix Categories"
         displayName = "Cull Backfaces in Shadows"
     )
+    bool remix_category:glass_panels = 0 (
+        doc = "Textures on draw calls whose mirror-like glass should reflect like real building glass panels.\nWhere a tagged opaque material's roughness is near zero, its reflections are warped by procedural pane pillowing, per-pane tilt, roller waves and waviness (rtx.glassPanels.*).\nPanes are found in the material's roughness texture, so the glass should be separated by rougher frames or mullions. Translucent materials are not affected."
+        displayGroup = "Remix Categories"
+        displayName = "Glass Panels"
+    )
 }

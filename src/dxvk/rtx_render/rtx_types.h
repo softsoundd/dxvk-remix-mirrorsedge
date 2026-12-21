@@ -774,6 +774,7 @@ enum class InstanceCategories : uint32_t {
   Sludge,
   ViewModel,
   CullBackfacesInShadows,
+  GlassPanels,
 
   Count,
 };
@@ -818,6 +819,7 @@ inline bool isCategoryCapturedWhenFalse(InstanceCategories category) {
   case InstanceCategories::HairCards:
   case InstanceCategories::Sludge:
   case InstanceCategories::CullBackfacesInShadows:
+  case InstanceCategories::GlassPanels:
   case InstanceCategories::Count:
     return false; // Category is saved as 'EMPTY' if not set. Add new categories here, so existing captures stay unchanged.
   }

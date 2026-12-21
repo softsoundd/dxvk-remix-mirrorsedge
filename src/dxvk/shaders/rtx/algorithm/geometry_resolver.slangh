@@ -1251,6 +1251,36 @@ void geometryResolverVertexOutputDebugView(
   default:
   case DEBUG_VIEW_DISABLED:
     break;
+  case DEBUG_VIEW_GLASS_PANEL_COORDINATES:
+  case DEBUG_VIEW_GLASS_PANEL_IDS:
+  {
+    // These show the first hit only, as the distortion also runs on the glass that PSR reflects.
+    vec3 glassColor = vec3(0.0f);
+    const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
+    if (materialType == surfaceMaterialTypeOpaque && memoryPolymorphicSurfaceMaterial.isOpaque())
+    {
+      const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
+      if ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL) != 0)
+      {
+        const OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
+          opaqueSurfaceMaterialInteractionCreate(polymorphicSurfaceMaterialInteraction);
+        const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
+        const vec2 roughnessRepeats = (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_ROUGHNESS) != 0
+          ? bakeSpace.surfaceRepeats
+          : vec2(1.0f);
+        // The resolved surface interaction holds the coordinates parallax occlusion mapping moved, and this one those at the hit.
+        const SurfaceInteraction hitSurfaceInteraction =
+          surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+        const GlassPanelEvaluation glassPanel = glassPanelEvaluate(
+          opaqueSurfaceMaterial, surface, surfaceInteraction, surfaceInteraction.textureCoordinates * roughnessRepeats,
+          hitSurfaceInteraction.textureCoordinates * roughnessRepeats, roughnessRepeats, rayInteraction,
+          sqrt(opaqueSurfaceMaterialInteraction.isotropicRoughness), opaqueSurfaceMaterialInteraction.shadingNormal);
+        glassColor = glassPanelDebugViewColor(glassPanel, cb.debugView);
+      }
+    }
+    storeInDebugView(pixelCoordinate, glassColor);
+    break;
+  }
   case DEBUG_VIEW_PORTAL_SPACE:
   {
     vec3 typeColor = vec3(0.0f);

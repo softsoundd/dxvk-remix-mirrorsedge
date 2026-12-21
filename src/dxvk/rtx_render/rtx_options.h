@@ -338,6 +338,10 @@ namespace dxvk {
     RTX_OPTION("rtx", fast_unordered_set, sludgeTextures, {},
                   "Sludge textures: opaque until the water simulation clears them into water where disturbed (rtx.waterSim.sludge.enable).\n"
                   "Needs geometry beneath the layer; without it, the holes show empty space.");
+    RTX_OPTION("rtx", fast_unordered_set, glassPanelTextures, {},
+                  "Textures on draw calls whose mirror-like glass should reflect like real building glass panels.\n"
+                  "Where a tagged opaque material's roughness is near zero, its reflections are warped by procedural pane pillowing, per-pane tilt, roller waves and waviness (rtx.glassPanels.*).\n"
+                  "Panes are found in the material's roughness texture, so the glass should be separated by rougher frames or mullions. Translucent materials are not affected.");
     RTX_OPTION("rtx", fast_unordered_set, ignoreBakedLightingTextures, {},
                   "Textures for which to ignore two types of baked lighting, Texture Factors and Vertex Color.\n\n"
                   "Texture Factor disablement:\n"

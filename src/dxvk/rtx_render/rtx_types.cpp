@@ -470,6 +470,7 @@ namespace dxvk {
       { InstanceCategories::ViewModel, &RtxOptions::viewModelTextures() },
       { InstanceCategories::CullBackfacesInShadows, &RtxOptions::cullBackfacesInShadowTextures() },
       { InstanceCategories::SmoothNormals, &RtxOptions::smoothNormalsTextures() },
+      { InstanceCategories::GlassPanels, &RtxOptions::glassPanelTextures() },
     };
 
     // Under the option mutex: the CS thread assigns whole sets (RtxOptionImpl::copyValue) under it
@@ -544,6 +545,7 @@ namespace dxvk {
     setCategory(InstanceCategories::ViewModel, matched(InstanceCategories::ViewModel));
     setCategory(InstanceCategories::CullBackfacesInShadows, matched(InstanceCategories::CullBackfacesInShadows));
     setCategory(InstanceCategories::SmoothNormals, matched(InstanceCategories::SmoothNormals));
+    setCategory(InstanceCategories::GlassPanels, matched(InstanceCategories::GlassPanels));
   }
 
   void DrawCallState::setupCategoriesForGeometry() {

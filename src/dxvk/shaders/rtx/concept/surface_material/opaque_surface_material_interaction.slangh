@@ -24,6 +24,7 @@
 #include "opaque_surface_material_blending.slangh"
 #include "mask_layer_blend.slangh"
 #include "rtx/external/simplex_noise.slangh"
+#include "glass_panel.slangh"
 
 // Opaque Surface Material Interaction Constants
 
@@ -1301,6 +1302,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialInteraction.flags |= thinFilmEnabled ? OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_USE_THIN_FILM_LAYER : 0;
 
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
+  // Glass panels find each pane's center from the coordinates at the hit's position, which parallax occlusion mapping replaces.
+  const vec2 hitTextureCoordinates = surfaceInteraction.textureCoordinates;
 
 #ifdef OPAQUE_MATERIAL_USE_POM
   if (enablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
@@ -1760,6 +1763,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   }
     
   metallic = saturate(metallic * cb.opaqueMaterialArgs.metallicScale + cb.opaqueMaterialArgs.metallicBias);
+
+  if ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL) != 0)
+  {
+    const vec2 roughnessRepeats = (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_ROUGHNESS) != 0
+      ? bakeSpace.surfaceRepeats
+      : vec2(1.0f);
+    normal = glassPanelDistortNormal(
+      opaqueSurfaceMaterial, surface, surfaceInteraction, roughnessInteraction.textureCoordinates,
+      hitTextureCoordinates * roughnessRepeats, roughnessRepeats, minimalRayInteraction, roughness, normal);
+  }
 
   // Transform to desired Opaque Material Interaction values
 

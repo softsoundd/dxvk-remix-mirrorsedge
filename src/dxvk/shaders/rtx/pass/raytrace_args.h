@@ -36,6 +36,7 @@
 #include "rtx/pass/volume_args.h"
 #include "rtx/pass/material_args.h"
 #include "rtx/pass/water_sim/water_sim_args.h"
+#include "rtx/pass/glass_panel_args.h"
 #include "rtx/pass/view_distance_args.h"
 #include "rtx/pass/atmosphere/atmosphere_args.h"
 #include "rtx/pass/clouds/cloud_args.h"
@@ -169,6 +170,7 @@ struct RaytraceArgs {
   OpaqueMaterialArgs opaqueMaterialArgs;
   TranslucentMaterialArgs translucentMaterialArgs;
   WaterSimArgs waterSimArgs;
+  GlassPanelArgs glassPanelArgs;
   ViewDistanceArgs viewDistanceArgs;
 
   LightRangeInfo lightRanges[lightTypeCount];

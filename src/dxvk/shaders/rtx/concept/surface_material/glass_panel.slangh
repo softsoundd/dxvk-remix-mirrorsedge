@@ -1,0 +1,312 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// Distorts the mirror-like glass of glass panel materials (rtx.glassPanelTextures) by tilting the shading normal.
+// See "Distortion" in GlassPanels.md.
+
+#include "rtx/pass/glass_panels/glass_pane_map.h"
+#include "rtx/external/simplex_noise.slangh"
+
+// Describes the pane of a glass panel that a hit lies in.
+struct GlassPanelPane
+{
+  // Holds the hit's place in the pane, from 0 to 1 along the roughness texture's U and V axes.
+  vec2 coordinates;
+  // Holds the pane's size in roughness texture coordinates.
+  vec2 size;
+  // Holds the roughness texture coordinate of the pane's first texel, in the repeat of the texture that the pane starts in.
+  vec2 origin;
+  // Holds how far into the pane, in pane coordinates, the distortion fades in from the frame.
+  vec2 borderFade;
+  // Is false where the hit lies on a frame or a rough area.
+  bool valid;
+};
+
+// Describes how the glass of a glass panel lies at a hit.
+struct GlassPanelEvaluation
+{
+  GlassPanelPane pane;
+  // Seeds the pane's random values.
+  uvec4 paneKey;
+  // Holds how strongly the glass distorts, from 0 where it is not mirror-like glass to 1.
+  float weight;
+
+  // These hold the glass's slopes along the pane's U and V axes, and those axes in world space.
+  vec2 slope;
+  vec3 tangent;
+  vec3 bitangent;
+};
+
+// Returns the repeat of the texture as the pane, for a glass panel without a roughness texture to find panes in.
+GlassPanelPane glassPanelTilePane(vec2 textureCoordinates)
+{
+  GlassPanelPane pane;
+  pane.origin = floor(textureCoordinates);
+  pane.coordinates = textureCoordinates - pane.origin;
+  pane.size = vec2(1.0f);
+  pane.borderFade = vec2(0.02f);
+  pane.valid = true;
+  return pane;
+}
+
+// Returns the pane of the pane map that a roughness texture coordinate lies in.
+// Returns an invalid pane where the pane map holds no glass.
+GlassPanelPane glassPanelFindPane(uint16_t paneMapTextureIndex, vec2 textureCoordinates)
+{
+  GlassPanelPane pane;
+  pane.valid = false;
+  pane.coordinates = vec2(0.0f);
+  pane.size = vec2(1.0f);
+  pane.origin = floor(textureCoordinates);
+  pane.borderFade = vec2(0.0f);
+
+  uvec2 mapSize;
+  textures[nonuniformEXT(uint(paneMapTextureIndex))].GetDimensions(mapSize.x, mapSize.y);
+
+  // The pane map repeats as its roughness texture does.
+  const vec2 tile = floor(textureCoordinates);
+  const vec2 point = (textureCoordinates - tile) * vec2(mapSize);
+  const uvec2 texel = min(uvec2(point), mapSize - 1u);
+  const vec4 encoded = textures[nonuniformEXT(uint(paneMapTextureIndex))].Load(ivec3(ivec2(texel), 0));
+  const uvec4 counts = uvec4(round(encoded * GLASS_PANE_MAP_UNORM_SCALE));
+
+  GlassPaneRun runU;
+  runU.start = counts.x;
+  runU.length = counts.y;
+  GlassPaneRun runV;
+  runV.start = counts.z;
+  runV.length = counts.w;
+  if (runU.length == 0u || runV.length == 0u)
+  {
+    return pane;
+  }
+
+  pane.coordinates = vec2(glassPaneRunCoordinate(runU, mapSize.x, point.x), glassPaneRunCoordinate(runV, mapSize.y, point.y));
+  pane.size = vec2(float(runU.length), float(runV.length)) / vec2(mapSize);
+  // A run that continues past the texture's edge started in the previous repeat.
+  const vec2 wrapped = vec2(texel.x < runU.start ? 1.0f : 0.0f, texel.y < runV.start ? 1.0f : 0.0f);
+  pane.origin = tile + vec2(float(runU.start), float(runV.start)) / vec2(mapSize) - wrapped;
+  // The fade spans the pane map texel at each frame, where the pane map and the full resolution roughness can disagree.
+  pane.borderFade = min(vec2(2.0f) / vec2(float(runU.length), float(runV.length)), vec2(0.25f));
+  pane.valid = true;
+  return pane;
+}
+
+// Returns 1 for a feature at least 4 pixel footprints across, fading to 0 at 2, so that it does not alias.
+float glassPanelFootprintFade(float featureSize, float footprint)
+{
+  return saturate(featureSize / footprint * 0.5f - 1.0f);
+}
+
+// Returns how the glass of a glass panel lies at a hit: each pane's bow and tilt, its roller waves and its waviness.
+// Returns a weight of 0 where the material is not mirror-like glass.
+// The roughness texture reads at roughnessTextureCoordinates, which are roughnessRepeats times the surface's.
+// Parallax occlusion mapping can move them away from hitTextureCoordinates, the roughness texture's coordinates at the hit's position.
+GlassPanelEvaluation glassPanelEvaluate(
+  OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  Surface surface,
+  SurfaceInteraction surfaceInteraction,
+  vec2 roughnessTextureCoordinates,
+  vec2 hitTextureCoordinates,
+  vec2 roughnessRepeats,
+  MinimalRayInteraction minimalRayInteraction,
+  float perceptualRoughness,
+  vec3 normal)
+{
+  GlassPanelEvaluation evaluation;
+  evaluation.pane.coordinates = vec2(0.0f);
+  evaluation.pane.size = vec2(1.0f);
+  evaluation.pane.origin = vec2(0.0f);
+  evaluation.pane.borderFade = vec2(0.0f);
+  evaluation.pane.valid = false;
+  evaluation.paneKey = uvec4(0u);
+  evaluation.weight = 0.0f;
+  evaluation.slope = vec2(0.0f);
+  evaluation.tangent = surfaceInteraction.geometryTangent;
+  evaluation.bitangent = surfaceInteraction.geometryBitangent;
+
+  const GlassPanelArgs args = cb.glassPanelArgs;
+  const float glassWeight = 1.0f - smoothstep(0.5f * args.roughnessThreshold, args.roughnessThreshold, perceptualRoughness);
+  if (!args.enable || glassWeight <= 0.0f || surfaceInteraction.rawTangentScale <= 0.0f)
+  {
+    return evaluation;
+  }
+
+  if (opaqueSurfaceMaterial.roughnessTextureIndex == BINDING_INDEX_INVALID)
+  {
+    evaluation.pane = glassPanelTilePane(roughnessTextureCoordinates);
+  }
+  else if (opaqueSurfaceMaterial.glassPaneMapTextureIndex != BINDING_INDEX_INVALID)
+  {
+    evaluation.pane = glassPanelFindPane(opaqueSurfaceMaterial.glassPaneMapTextureIndex, roughnessTextureCoordinates);
+  }
+
+  // A material whose pane map is not baked yet picks it up on the frame after the bake.
+  if (!evaluation.pane.valid)
+  {
+    return evaluation;
+  }
+
+  const GlassPanelPane pane = evaluation.pane;
+
+  // These are the world space offsets of a unit step along the roughness texture's U and V.
+  const vec3 dPdu = surfaceInteraction.rawTangent * (surfaceInteraction.rawTangentScale / roughnessRepeats.x);
+  const vec3 dPdv = surfaceInteraction.rawBitangent * (surfaceInteraction.rawTangentScale / roughnessRepeats.y);
+  const vec2 paneLength = pane.size * vec2(length(dPdu), length(dPdv));
+  if (!(min(paneLength.x, paneLength.y) > 0.0f))
+  {
+    return evaluation;
+  }
+
+  const vec2 coordinates = pane.coordinates;
+  const vec2 border = smoothstep(vec2(0.0f), pane.borderFade, coordinates) * smoothstep(vec2(0.0f), pane.borderFade, 1.0f - coordinates);
+  evaluation.weight = glassWeight * border.x * border.y;
+
+  // Each pane takes its random values from its center, in world space while it is static and in object space while it moves.
+  // The center is found from the hit's own coordinates, as parallax occlusion mapping moves the roughness reads per pixel.
+  // The cells are half as wide as the pane's shorter side, so that no two panes share one.
+  // Their offset keeps the centers of regular layouts off the cell borders.
+  const vec2 paneCenter = pane.origin + 0.5f * pane.size;
+  const vec3 worldCenter = surfaceInteraction.position +
+    dPdu * (paneCenter.x - hitTextureCoordinates.x) +
+    dPdv * (paneCenter.y - hitTextureCoordinates.y);
+  vec3 center = worldCenter;
+  float centerScale = 1.0f;
+  if (!surface.isStatic)
+  {
+    const mat4x3 objectToWorld = surface.objectToWorld;
+    const mat3 linearPart = mat3(objectToWorld[0].xyz, objectToWorld[1].xyz, objectToWorld[2].xyz);
+    center = mul(inverse(linearPart), worldCenter - mul(objectToWorld, vec4(0.0f, 0.0f, 0.0f, 1.0f)));
+    const vec3 axisScales = vec3(
+      length(vec3(linearPart[0][0], linearPart[1][0], linearPart[2][0])),
+      length(vec3(linearPart[0][1], linearPart[1][1], linearPart[2][1])),
+      length(vec3(linearPart[0][2], linearPart[1][2], linearPart[2][2])));
+    centerScale = max(max(axisScales.x, axisScales.y), axisScales.z);
+  }
+  const float cellSize = 0.5f * min(paneLength.x, paneLength.y) / max(centerScale, 1e-6f);
+  const ivec3 cell = ivec3(floor(center / cellSize + 0.371f));
+  evaluation.paneKey = uvec4(asuint(cell), 0x9e3779b9u);
+
+  // Each component fades out as its features shrink towards the pixel footprint, and is skipped once it has faded out.
+  const float footprint = max(2.0f * minimalRayInteraction.coneRadius, 1e-6f);
+  const float paneFade = args.pillowDepth > 0.0f || args.paneTilt > 0.0f
+    ? glassPanelFootprintFade(min(paneLength.x, paneLength.y), footprint)
+    : 0.0f;
+  const float waveFade = args.rollerWaveAmplitude > 0.0f ? glassPanelFootprintFade(0.5f * args.rollerWaveLength, footprint) : 0.0f;
+  const float wavinessFade = args.waviness > 0.0f ? glassPanelFootprintFade(0.5f * args.wavinessScale, footprint) : 0.0f;
+  if (paneFade <= 0.0f && waveFade <= 0.0f && wavinessFade <= 0.0f)
+  {
+    return evaluation;
+  }
+
+  const uvec4 paneKey = evaluation.paneKey;
+  const vec3 tangent = safeNormalize(dPdu - normal * dot(normal, dPdu), surfaceInteraction.geometryTangent);
+  const vec3 bitangent = safeNormalize(dPdv - normal * dot(normal, dPdv) - tangent * dot(tangent, dPdv), cross(normal, tangent));
+
+  // Holds the slopes of the glass's height above the pane along U and V, in world units per world unit.
+  vec2 slope = vec2(0.0f);
+
+  if (paneFade > 0.0f)
+  {
+    // The bow of a plate clamped at its edges is level at the frame and at the middle.
+    const float randomBow = randomFloat(paneKey + uvec4(0u, 0u, 0u, 1u));
+    const float randomDirection = randomFloat(paneKey + uvec4(0u, 0u, 0u, 2u));
+    const vec2 profile = 16.0f * coordinates * coordinates * (1.0f - coordinates) * (1.0f - coordinates);
+    const vec2 profileSlope = 32.0f * coordinates * (1.0f - coordinates) * (1.0f - 2.0f * coordinates);
+    const float bowDirection = randomDirection < args.pillowOutwardFraction ? 1.0f : -1.0f;
+    const float bowDepth = args.pillowDepth * bowDirection * (0.5f + 0.5f * randomBow);
+    slope += bowDepth * vec2(profileSlope.x * profile.y / paneLength.x, profile.x * profileSlope.y / paneLength.y);
+
+    const vec2 randomTilt = 2.0f * vec2(randomFloat(paneKey + uvec4(0u, 0u, 0u, 3u)), randomFloat(paneKey + uvec4(0u, 0u, 0u, 4u))) - 1.0f;
+    slope += args.paneTilt * randomTilt;
+    slope *= paneFade;
+  }
+
+  if (waveFade > 0.0f)
+  {
+    // The waves run across the pane's most vertical axis for horizontal crests.
+    const vec3 up = cb.isZUp ? vec3(0.0f, 0.0f, 1.0f) : vec3(0.0f, 1.0f, 0.0f);
+    const bool vIsVertical = abs(dot(bitangent, up)) >= abs(dot(tangent, up));
+    const bool wavesAlongV = args.rollerWaveAxis == GlassPanelRollerWaveAxis::Horizontal ? vIsVertical : !vIsVertical;
+    const float wavePosition = wavesAlongV ? coordinates.y * paneLength.y : coordinates.x * paneLength.x;
+    const float waveFrequency = twoPi / args.rollerWaveLength;
+    const float randomPhase = randomFloat(paneKey + uvec4(0u, 0u, 0u, 5u));
+    const float waveSlope = args.rollerWaveAmplitude * waveFrequency * cos(waveFrequency * wavePosition + twoPi * randomPhase) * waveFade;
+    slope += wavesAlongV ? vec2(0.0f, waveSlope) : vec2(waveSlope, 0.0f);
+  }
+
+  if (wavinessFade > 0.0f)
+  {
+    // Simplex noise changes by at most about 2 per unit, so half its gradient keeps the steepest slope near the waviness.
+    const vec3 noiseOffset = 1024.0f * randomFloat3(paneKey.xyz ^ (paneKey.w + 6u));
+    const vec3 noisePosition = vec3(coordinates * paneLength / args.wavinessScale, 0.0f) + noiseOffset;
+    const float noiseStep = 0.05f;
+    const float noiseAtHit = simplexNoise3D(noisePosition);
+    const vec2 noiseGradient = vec2(
+      simplexNoise3D(noisePosition + vec3(noiseStep, 0.0f, 0.0f)) - noiseAtHit,
+      simplexNoise3D(noisePosition + vec3(0.0f, noiseStep, 0.0f)) - noiseAtHit) / noiseStep;
+    slope += 0.5f * args.waviness * noiseGradient * wavinessFade;
+  }
+
+  evaluation.slope = slope;
+  evaluation.tangent = tangent;
+  evaluation.bitangent = bitangent;
+  return evaluation;
+}
+
+// Returns the normal tilted by the distortion of a glass panel.
+// Returns the normal unchanged where the material is not mirror-like glass.
+vec3 glassPanelDistortNormal(
+  OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  Surface surface,
+  SurfaceInteraction surfaceInteraction,
+  vec2 roughnessTextureCoordinates,
+  vec2 hitTextureCoordinates,
+  vec2 roughnessRepeats,
+  MinimalRayInteraction minimalRayInteraction,
+  float perceptualRoughness,
+  vec3 normal)
+{
+  const GlassPanelEvaluation evaluation = glassPanelEvaluate(
+    opaqueSurfaceMaterial, surface, surfaceInteraction, roughnessTextureCoordinates, hitTextureCoordinates,
+    roughnessRepeats, minimalRayInteraction, perceptualRoughness, normal);
+  if (evaluation.weight <= 0.0f)
+  {
+    return normal;
+  }
+  return normalize(normal - evaluation.weight * (evaluation.slope.x * evaluation.tangent + evaluation.slope.y * evaluation.bitangent));
+}
+
+// Returns the color of the DEBUG_VIEW_GLASS_PANEL_COORDINATES or DEBUG_VIEW_GLASS_PANEL_IDS debug view for an evaluation.
+vec3 glassPanelDebugViewColor(GlassPanelEvaluation evaluation, uint debugView)
+{
+  if (evaluation.weight <= 0.0f)
+  {
+    return vec3(0.0f);
+  }
+  if (debugView == DEBUG_VIEW_GLASS_PANEL_COORDINATES)
+  {
+    return vec3(evaluation.pane.coordinates, evaluation.weight);
+  }
+  return randomFloat3(evaluation.paneKey.xyz ^ evaluation.paneKey.w) * evaluation.weight;
+}

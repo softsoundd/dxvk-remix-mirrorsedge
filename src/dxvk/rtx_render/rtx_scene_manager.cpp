@@ -43,6 +43,7 @@
 #include "rtx_texture_manager.h"
 #include "rtx_texture.h"
 #include "rtx_ue3_composite.h"
+#include "rtx_glass_panels.h"
 #include "rtx_xess.h"
 #include "rtx_geometry_initializer.h"
 
@@ -158,6 +159,7 @@ namespace dxvk {
     , m_skyCompositor(new RtxSkyCompositor(device))
     , m_gpuResidentScene(gpuResidentScene() ? std::make_unique<GpuResidentScene>(device) : nullptr)
     , m_ue3CompositeBaker(new Ue3CompositeBaker())
+    , m_glassPanels(new GlassPanels())
     , m_cameraManager(device)
     , m_uniqueObjectSearchDistance(RtxOptions::uniqueObjectDistance()) {
     InstanceEventHandler instanceEvents(this);
@@ -460,6 +462,7 @@ namespace dxvk {
     m_drawCallCache.clear();
     textureManager.clear();
     m_textureCacheGenerationValidForPreserve = textureManager.getTextureCacheGeneration();
+    m_glassPanels->clear(m_device->getCurrentFrameId());
 
     m_previousFrameSceneAvailable = false;
     m_startInMediumMaterialIndex = SURFACE_INDEX_INVALID;
@@ -868,6 +871,7 @@ namespace dxvk {
 
     m_terrainBaker->onFrameEnd(ctx);
     m_ue3CompositeBaker->onFrameEnd(ctx, m_device->getCurrentFrameId());
+    m_glassPanels->onFrameEnd(ctx, m_device->getCurrentFrameId());
 
     if (m_opacityMicromapManager) {
       m_opacityMicromapManager->onFrameEnd();
@@ -2690,6 +2694,17 @@ namespace dxvk {
     preCreationHash = XXH64(&albedoOpacityIsRenderTarget, sizeof(albedoOpacityIsRenderTarget), preCreationHash);
     const bool isHairCard = drawCallState.testCategoryFlags(InstanceCategories::HairCards);
     preCreationHash = XXH64(&isHairCard, sizeof(isHairCard), preCreationHash);
+    // A glass panel's material holds the pane map baked from its roughness texture (see GlassPanels.md).
+    const bool isGlassPanel = renderMaterialDataType == MaterialDataType::Opaque &&
+      drawCallState.testCategoryFlags(InstanceCategories::GlassPanels) && GlassPanels::enable();
+    TextureRef glassPaneMap;
+    if (isGlassPanel) {
+      glassPaneMap = m_glassPanels->getPaneMap(renderMaterialData.getOpaqueMaterialData().getRoughnessTexture(),
+                                               m_device->getCurrentFrameId());
+    }
+    const XXH64_hash_t glassPaneMapHash = glassPaneMap.getImageHash();
+    preCreationHash = XXH64(&isGlassPanel, sizeof(isGlassPanel), preCreationHash);
+    preCreationHash = XXH64(&glassPaneMapHash, sizeof(glassPaneMapHash), preCreationHash);
 
     // For Opaque materials, fold in a bitmask of which texture slots are populated. MaterialData::getHash()
     // sums TextureRef::getImageHash() across slots, but render-target-backed TextureRefs (notably
@@ -2943,6 +2958,11 @@ namespace dxvk {
         flowLayerIndex = m_surfaceMaterialExtensionCache.track(*flowLayerMaterial);
       }
 
+      uint32_t glassPaneMapTextureIndex = kSurfaceMaterialInvalidTextureIndex;
+      if (glassPaneMap.isValid()) {
+        trackTexture(glassPaneMap, glassPaneMapTextureIndex, hasTexcoords, false);
+      }
+
       const RtOpaqueSurfaceMaterial opaqueSurfaceMaterial{
         albedoOpacityTextureIndex, normalTextureIndex,
         tangentTextureIndex, heightTextureIndex, roughnessTextureIndex,
@@ -2960,7 +2980,8 @@ namespace dxvk {
         subsurfaceMaterialIndex, isUsingRaytracedRenderTarget, isHairCard,
         samplerFeedbackStamp,
         secondaryTextureIndex, albedoOpacityIsRenderTarget,
-        maskLayerIndex, flowLayerIndex
+        maskLayerIndex, flowLayerIndex,
+        isGlassPanel, glassPaneMapTextureIndex
       };
 
       surfaceMaterial.emplace(opaqueSurfaceMaterial);

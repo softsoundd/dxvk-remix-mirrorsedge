@@ -111,8 +111,10 @@ struct OpaqueSurfaceMaterial
 
   // Todo: Fixed function blend state info here in the future (Actually this should go on a Legacy Material, or some sort of non-PBR Legacy Surface)
 
-  // padding (to keep size matching with MemoryPolymorphicSurfaceMaterial)
-  uint16_t data[1];
+  // 31
+  // Indexes the pane map baked from the roughness texture when OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL is set.
+  // See "Pane maps" in GlassPanels.md.
+  uint16_t glassPaneMapTextureIndex;
 
   bool hasValidDisplacement() {
     return flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_DISPLACEMENT;
