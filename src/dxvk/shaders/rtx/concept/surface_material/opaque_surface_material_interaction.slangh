@@ -1300,6 +1300,9 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   const float materialLodBias = isHairCardMaterial ? cb.hairCardMipBias : 0.0f;
 
   opaqueSurfaceMaterialInteraction.flags |= thinFilmEnabled ? OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_USE_THIN_FILM_LAYER : 0;
+  opaqueSurfaceMaterialInteraction.flags |= (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL) != 0
+    ? OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL
+    : 0;
 
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
   // Glass panels find each pane's center from the coordinates at the hit's position, which parallax occlusion mapping replaces.
@@ -2585,8 +2588,10 @@ SurfaceMaterialInteractionPSRSample opaqueSurfaceMaterialInteractionCalcPSRRefle
 
   // Note: Indicate reflection PSR should occur only if no diffuse lobe is present (to prevent
   // the need to split paths) and if a specular dirac lobe is present.
+  // A glass panel's diffuse lobe is the interior behind the glass, which the diffuse layer approximation lights instead.
+  const bool isGlassPanel = (opaqueSurfaceMaterialInteraction.flags & OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL) != 0;
   if (
-    lobeInformation.diffuseReflectionPresent ||
+    (lobeInformation.diffuseReflectionPresent && !isGlassPanel) ||
     !lobeInformation.specularReflectionPresent ||
     !lobeInformation.specularReflectionDirac ||
     any(opaqueSurfaceMaterialInteraction.emissiveRadiance > 0.0)
@@ -2694,12 +2699,20 @@ void opaqueSurfaceMaterialInteractionCalcPSRSample(
   inout float selectedIntegrationSurfacePdf,
   inout bool insideMedium, inout bool penetrateSurface)
 {
-  unused(diffuseLayerWeight);
-  
   // Sample Reflection PSR
 
   surfaceMaterialInteractionReflectionPSRSample = opaqueSurfaceMaterialInteractionCalcPSRReflectionSample(
     opaqueSurfaceMaterialInteraction, minimalRayInteraction);
+
+  // A glass panel that takes reflection PSR lights its diffuse lobe, the interior behind the glass, with the diffuse layer approximation.
+  // As with the diffuse layer of a translucent material, the reflection's Fresnel does not attenuate it.
+  if (
+    surfaceMaterialInteractionReflectionPSRSample.performPSR &&
+    (opaqueSurfaceMaterialInteraction.flags & OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL) != 0
+  )
+  {
+    diffuseLayerWeight = opaqueSurfaceMaterialInteraction.albedo * cb.glassPanelArgs.interiorBrightness;
+  }
 
   // Sample Transmission PSR
 

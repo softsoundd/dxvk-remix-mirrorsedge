@@ -51,8 +51,9 @@ struct GlassPanelArgs {
   // Is the steepest slope of the waviness.
   float waviness;
   float wavinessScale;
+  // Scales the diffuse layer approximation that lights the interior behind a glass panel under its PSR reflection.
+  float interiorBrightness;
   uint pad0;
-  uint pad1;
 };
 
 #ifdef __cplusplus

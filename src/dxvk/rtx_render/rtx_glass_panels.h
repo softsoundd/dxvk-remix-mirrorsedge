@@ -85,6 +85,11 @@ namespace dxvk {
     RTX_OPTION_ARGS("rtx.glassPanels", float, wavinessScaleMeters, 1.5f,
                     "The size of the warps of the waviness, in meters.",
                     args.minValue = 0.01f, args.maxValue = 100.0f);
+    RTX_OPTION_ARGS("rtx.glassPanels", float, interiorBrightness, 1.0f,
+                    "Scales the brightness of the interior seen through glass panels. The diffuse color that metallic below 1 leaves on mirror-like glass "
+                    "stands for that interior. Glass panels keep their mirror reflections over it, which other materials lose with any diffuse color, "
+                    "and light it from the volumetric lighting, so it stays free of noise. 0 shows no interior.",
+                    args.minValue = 0.0f, args.maxValue = 100.0f);
 
     struct Status {
       uint32_t paneMapCount = 0;

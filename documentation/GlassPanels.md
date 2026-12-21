@@ -12,6 +12,17 @@ Mirror reflections (PSR) need a perceptual roughness of about 0.03 or less, so t
 
 Tag a material in the developer menu's texture list with the **Glass Panels** category, which writes its hash to `rtx.glassPanelTextures`. Replacement meshes can also carry `remix_category:glass_panels`, and the Remix API has `REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS`.
 
+### Reflection strength and interior
+
+Other materials lose their mirror reflections (PSR) as soon as their glass has any diffuse color, which is why mirror-like glass is often authored fully metallic. Glass panels keep them. The diffuse color that metallic below 1 leaves on the glass stands for the interior seen through it. That interior is lit from the volumetric lighting, so it stays free of noise, and `rtx.glassPanels.interiorBrightness` scales it.
+
+In the glass areas, with albedo in linear terms:
+
+- the head-on reflectance is `0.04 * (1 - metallic) + albedo * metallic`,
+- the interior is `albedo * (1 - metallic)`.
+
+Real glass reflects about 8% head-on as a single pane, 12–15% as clear double glazing and 20–40% as mirrored office glass. Every kind rises towards 100% at grazing angles, which the renderer does on its own. For example, metallic 0.79 (201 in the texture) with an albedo of 0.14 (sRGB 105) reflects 12% over an interior of 0.03. Fully metallic glass reflects its albedo at every angle, which looks like a mirror rather than glass. The glass still needs a perceptual roughness below about 0.03 for mirror reflections.
+
 ### Tuning
 
 **Rendering > Glass Panels** in the developer menu holds the settings. Lengths are at real-world scale (`rtx.sceneScale` converts them).
@@ -29,6 +40,7 @@ Tag a material in the developer menu's texture list with the **Glass Panels** ca
 | `rtx.glassPanels.rollerWaveAxis` | Horizontal | Which way the crests run. |
 | `rtx.glassPanels.wavinessMilliradians` | 0.5 | The steepest slope of the slow, irregular warping. |
 | `rtx.glassPanels.wavinessScaleMeters` | 1.5 | The size of those warps. |
+| `rtx.glassPanels.interiorBrightness` | 1 | Scales the brightness of the interior seen through the glass. |
 | `rtx.glassPanels.paneMapResolution` | 512 | The resolution panes are found at. Raise it when thin frames do not separate panes. |
 | `rtx.glassPanels.speckSize` | 16 | The size, in pane map texels, up to which rough specks and scratches inside the glass count as glass instead of splitting their pane. |
 
@@ -44,6 +56,7 @@ Common problems:
 
 - A pane that shows several colors, often as thin lines through a black dot, is split by rough specks or scratches in the roughness texture, which then count as frames. Raise `rtx.glassPanels.speckSize` above the specks' size, raise the roughness threshold above their roughness, or clean the roughness texture. The dots themselves stay black, because the glass is rough there.
 - Two panes that share a color are separated by a frame thinner than one pane map texel. Raise `rtx.glassPanels.paneMapResolution`.
+- A mirror reflection that turns smudged where the glass has a diffuse color belongs to a material that is not tagged, or `rtx.glassPanels.enable` is off. Emissive glass also loses its mirror reflections.
 - Glass that stays black is at least as rough as the roughness threshold, or its pane map has not been baked yet. A pane map bakes once its roughness texture has streamed in, at most 120 frames after its material first appears.
 
 ## How it works
@@ -105,6 +118,15 @@ Static draws on the preserve path keep their material without calling `createSur
   - Waviness: the gradient of simplex noise over the pane, offset per pane, scaled so its steepest slope is near `waviness`.
 - **Fades.** A border fade spans about two pane map texels inside each frame, which hides where the pane map and the full-resolution roughness disagree. Each component also fades out between 4 and 2 pixel footprints (`2 * coneRadius`) across, so it does not shimmer at a distance. A component that has faded out, or whose option is 0, is skipped, which spares distant hits and secondary bounces most of the cost.
 - **Result.** The normal tilts by the summed slopes along the surface's U and V directions, made orthogonal to the normal, times the glass weight and border fade.
+
+### Reflections over an interior
+
+Opaque reflection PSR normally requires that the material has no diffuse lobe, so that the path does not have to split (`opaqueSurfaceMaterialInteractionCalcPSRReflectionSample`). Glass panels lift that requirement:
+
+- `opaqueSurfaceMaterialInteractionCreate` sets `OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL` for a glass panel material. The G-buffer keeps it among the flag bits of the opaque material data, so the PSR prepare pass sees it as well as the inline path.
+- A glass panel takes reflection PSR despite a diffuse lobe. `opaqueSurfaceMaterialInteractionCalcPSRSample` then returns its diffuse albedo times `interiorBrightness` as the diffuse layer weight, as a translucent material returns its diffuse layer.
+- `approximateDiffuseLayerRadiance` lights that weight from the volumetric radiance cache. Both paths add the result to the surface's radiance before the reflection's attenuation, so it is noise free and needs no extra rays.
+- Emissive glass panels still skip PSR, like other emissive opaque surfaces.
 
 ### Extending it
 

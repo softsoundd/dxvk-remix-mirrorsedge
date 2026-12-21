@@ -309,6 +309,7 @@ namespace dxvk {
     args.rollerWaveAxis = rollerWaveAxis();
     args.waviness = wavinessMilliradians() * 0.001f * strength;
     args.wavinessScale = wavinessScaleMeters() * meterToWorld;
+    args.interiorBrightness = interiorBrightness();
   }
 
   void GlassPanels::showImguiSettings() {
@@ -336,6 +337,9 @@ namespace dxvk {
     RemixGui::Separator();
     RemixGui::DragFloat("Waviness (mrad)##glassPanels", &wavinessMilliradiansObject(), 0.05f, 0.0f, 50.0f, "%.2f", sliderFlags);
     RemixGui::DragFloat("Waviness Scale (m)##glassPanels", &wavinessScaleMetersObject(), 0.05f, 0.01f, 100.0f, "%.2f", sliderFlags);
+
+    RemixGui::Separator();
+    RemixGui::DragFloat("Interior Brightness##glassPanels", &interiorBrightnessObject(), 0.01f, 0.0f, 100.0f, "%.2f", sliderFlags);
 
     RemixGui::Separator();
     RemixGui::DragInt("Pane Map Resolution##glassPanels", &paneMapResolutionObject(), 1.0f, 64, GLASS_PANE_MAP_MAX_SIZE, "%d", sliderFlags);
