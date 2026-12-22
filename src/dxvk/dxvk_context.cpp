@@ -975,40 +975,52 @@ namespace dxvk {
   }
 
 
+  // NV-DXVK start: first-use uploads from staging
   void DxvkContext::copyBuffer(
     const Rc<DxvkBuffer>&       dstBuffer,
           VkDeviceSize          dstOffset,
     const Rc<DxvkBuffer>&       srcBuffer,
           VkDeviceSize          srcOffset,
-          VkDeviceSize          numBytes) {
+          VkDeviceSize          numBytes,
+          BufferCopyMode        mode) {
+    // NV-DXVK end
+
     // NV-DXVK start: built-in pass timer - attribute GPU work recorded outside the RTX passes
     ScopedGpuProfileZone(this, "DxvkContext::copyBuffer");
     // NV-DXVK end
-    // When overwriting small buffers, we can allocate a new slice in order to
-    // avoid suspending the current render pass or inserting barriers. The source
-    // buffer must be read-only since otherwise we cannot schedule the copy early.
-    bool srcIsReadOnly = DxvkBarrierSet::getAccessTypes(srcBuffer->info().access) == DxvkAccess::Read;
-    bool replaceBuffer = srcIsReadOnly && this->tryInvalidateDeviceLocalBuffer(dstBuffer, numBytes);
 
-    auto srcSlice = srcBuffer->getSliceHandle(srcOffset, numBytes);
-    auto dstSlice = dstBuffer->getSliceHandle(dstOffset, numBytes);
+    // NV-DXVK start: first-use uploads from staging
+    const bool srcIsReadOnly = DxvkBarrierSet::getAccessTypes(srcBuffer->info().access) == DxvkAccess::Read;
+    bool useInitBuffer;
+    if (mode == BufferCopyMode::Initialize) {
+      // An init copy would run ahead of earlier writes to the source and any earlier use of the destination.
+      useInitBuffer = srcIsReadOnly && srcBuffer->info().usage == VK_BUFFER_USAGE_TRANSFER_SRC_BIT &&
+                      srcBuffer->mapPtr(0) != nullptr && !srcBuffer->isInUse(DxvkAccess::Write) &&
+                      !dstBuffer->isInUse();
+    } else {
+      // A full overwrite of a small buffer can use a fresh slice instead.
+      useInitBuffer = srcIsReadOnly && this->tryInvalidateDeviceLocalBuffer(dstBuffer, numBytes);
+    }
 
-    if (!replaceBuffer) {
+    const DxvkCmdBuffer cmdBuffer = useInitBuffer ? DxvkCmdBuffer::InitBuffer : DxvkCmdBuffer::ExecBuffer;
+    auto& barriers = useInitBuffer ? m_initBarriers : m_execBarriers;
+
+    const auto srcSlice = srcBuffer->getSliceHandle(srcOffset, numBytes);
+    const auto dstSlice = dstBuffer->getSliceHandle(dstOffset, numBytes);
+
+    if (!useInitBuffer) {
       this->spillRenderPass(true);
 
-      if (m_execBarriers.isBufferDirty(srcSlice, DxvkAccess::Read)
-       || m_execBarriers.isBufferDirty(dstSlice, DxvkAccess::Write))
-        m_execBarriers.recordCommands(m_cmd);
+      if (barriers.isBufferDirty(srcSlice, DxvkAccess::Read) || barriers.isBufferDirty(dstSlice, DxvkAccess::Write)) {
+        barriers.recordCommands(m_cmd);
+      }
     }
+    // NV-DXVK end
 
     // NV-DXVK start: Extra safety against common copyBuffer misuse (Caught by validation layers too)
     // Note: Copy buffer region size must not be zero
     assert(dstSlice.length != 0ULL);
     // NV-DXVK end
-
-    DxvkCmdBuffer cmdBuffer = replaceBuffer
-      ? DxvkCmdBuffer::InitBuffer
-      : DxvkCmdBuffer::ExecBuffer;
 
     VkBufferCopy bufferRegion;
     bufferRegion.srcOffset = srcSlice.offset;
@@ -1017,10 +1029,6 @@ namespace dxvk {
 
     m_cmd->cmdCopyBuffer(cmdBuffer,
       srcSlice.handle, dstSlice.handle, 1, &bufferRegion);
-
-    auto& barriers = replaceBuffer
-      ? m_initBarriers
-      : m_execBarriers;
 
     barriers.accessBuffer(srcSlice,
       VK_PIPELINE_STAGE_TRANSFER_BIT,

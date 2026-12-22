@@ -130,6 +130,13 @@ exe = executable('test_blas_build_budget',  files('test_blas_build_budget.cpp'),
 test('test_blas_build_budget', exe, env: test_env)
 tests += exe
 
+exe = executable('test_index_cache_gpu', files('test_index_cache_gpu.cpp'),
+  include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with : [ d3d9_dll, dxvk_lib ],
+  win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+test('test_index_cache_gpu', exe, env : test_env, suite : 'gpu', timeout : 60,
+  depends : package_shaders ? [shader_package_copy] : [])
+tests += exe
+
 exe = executable('test_capture_termination_guard',  files('test_capture_termination_guard.cpp'), include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_capture_termination_guard', exe, env: test_env)
 tests += exe

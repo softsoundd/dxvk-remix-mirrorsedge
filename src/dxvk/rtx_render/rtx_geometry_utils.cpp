@@ -756,13 +756,15 @@ namespace dxvk {
 
   bool RtxGeometryUtils::cacheIndexDataOnGPU(const Rc<DxvkContext>& ctx, const RasterGeometry& input, RaytraceGeometry& output) {
     ScopedCpuProfileZone();
-    // Handle index buffer replacement - since the BVH builder does not support legacy primitive topology
-    if (input.isTopologyRaytraceReady()) {
-      ScopedGpuProfileZone(ctx, "RT geometry copy");
-      ctx->copyBuffer(output.indexCacheBuffer, 0, input.indexBuffer.buffer(), input.indexBuffer.offset() + input.indexBuffer.offsetFromSlice(), input.indexCount * input.indexBuffer.stride());
-    } else {
+    if (!input.isTopologyRaytraceReady()) {
       return RtxGeometryUtils::generateTriangleList(ctx, input, output.indexCacheBuffer);
     }
+
+    ScopedGpuProfileZone(ctx, "RT geometry copy");
+    const RasterBuffer& indices = input.indexBuffer;
+    const VkDeviceSize size = VkDeviceSize(input.indexCount) * indices.stride();
+    ctx->copyBuffer(output.indexCacheBuffer, 0, indices.buffer(), indices.offset() + indices.offsetFromSlice(),
+                    size, DxvkContext::BufferCopyMode::Initialize);
     return true;
   }
 

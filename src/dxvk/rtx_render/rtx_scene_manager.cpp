@@ -690,7 +690,7 @@ namespace dxvk {
         // Make sure we're not stomping something else...
         assert(output.indexCacheBuffer == nullptr && output.historyBuffer[0] == nullptr);
 
-        DxvkBufferCreateInfo info;
+        DxvkBufferCreateInfo info = {};
         info.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
         info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
         info.access = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -701,8 +701,16 @@ namespace dxvk {
           output.indexCacheBuffer = indices.buffer();
           output.indexBuffer = RaytraceBuffer(DxvkBufferSlice(indices), indices.offsetFromSlice(), indices.stride(), indices.indexType());
         } else {
-          info.size = align(output.indexCount * indexStride, CACHE_LINE_SIZE);
-          output.indexCacheBuffer = m_device->createBuffer(info, memoryProperty, memoryCategory, "Index Cache Buffer");
+          auto indexInfo = info;
+          indexInfo.size = align(output.indexCount * indexStride, CACHE_LINE_SIZE);
+          if (layout.indicesReadableInPlace) {
+            // The init barrier must make copied indices visible to the smooth normals pass and BLAS builds.
+            indexInfo.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            indexInfo.access |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+          }
+          output.indexCacheBuffer = m_device->createBuffer(
+            indexInfo, memoryProperty, memoryCategory, "Index Cache Buffer");
 
           if (!RtxGeometryUtils::cacheIndexDataOnGPU(ctx, input, output)) {
             ONCE(Logger::err("processGeometryInfo: failed to cache index data on GPU"));

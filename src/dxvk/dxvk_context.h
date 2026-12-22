@@ -413,6 +413,12 @@ namespace dxvk {
             VkImageAspectFlags    aspect,
             VkClearValue          value);
     
+    // NV-DXVK start: first-use uploads from staging
+    enum class BufferCopyMode {
+      Normal,
+      Initialize,
+    };
+
     /**
      * \brief Copies data from one buffer to another
      * 
@@ -422,13 +428,16 @@ namespace dxvk {
      * \param [in] srcBuffer Source buffer
      * \param [in] srcOffset Source data offset
      * \param [in] numBytes Number of bytes to copy
+     * \param [in] mode Use \c Initialize for the first upload to a new buffer without changing its device address.
      */
     void copyBuffer(
       const Rc<DxvkBuffer>&       dstBuffer,
             VkDeviceSize          dstOffset,
       const Rc<DxvkBuffer>&       srcBuffer,
             VkDeviceSize          srcOffset,
-            VkDeviceSize          numBytes);
+            VkDeviceSize          numBytes,
+            BufferCopyMode        mode = BufferCopyMode::Normal);
+    // NV-DXVK end
     
     /**
      * \brief Copies overlapping buffer region
