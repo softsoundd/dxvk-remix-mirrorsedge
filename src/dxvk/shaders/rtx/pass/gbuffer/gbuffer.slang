@@ -86,7 +86,7 @@ void main()
 }
 #else
 [shader("compute")]
-[numthreads(16, 8, 1)]
+[numthreads(GBUFFER_CS_DIMENSIONS)]
 void main(uint2 threadIndex : SV_DispatchThreadID)
 {
   if (any(threadIndex >= cb.camera.resolution))

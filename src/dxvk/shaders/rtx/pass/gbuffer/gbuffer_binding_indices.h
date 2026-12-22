@@ -27,6 +27,16 @@
 // Use 32 bit ray direction for gbuffer pass
 #define USE_32BIT_RAY_DIRECTION 1
 
+// The preparation passes share the primary ray grid. Only the separate PSR resolve uses smaller groups.
+#define GBUFFER_PRIMARY_CS_DIMENSIONS 16, 8, 1
+#define GBUFFER_PSR_CS_DIMENSIONS 8, 8, 1
+
+#ifdef GBUFFER_PSR
+#define GBUFFER_CS_DIMENSIONS GBUFFER_PSR_CS_DIMENSIONS
+#else
+#define GBUFFER_CS_DIMENSIONS GBUFFER_PRIMARY_CS_DIMENSIONS
+#endif
+
 // Inputs
 #define GBUFFER_BINDING_LINEAR_WRAP_SAMPLER                                     37
 #define GBUFFER_BINDING_SKYPROBE                                                38

@@ -294,7 +294,7 @@ Concepts are core types which represent general ideas for the renderer. They typ
 Algorithms are generally functions which implement commonly used algorithms for rendering, such as various integrators for computing radiance in the scene. A list of some of the current algorithms is as follows:
 
 - Resolver - Handles logic which occurs on the majority of typical ray casts such as particles (separate unordered approximations), ray portals, decals, and creation of various hit structures.
-- Geometry Resolver - Handles various "primary ray" logic to resolve the G-Buffer(s). Includes viewmodel code, [PSR](https://developer.nvidia.com/blog/rendering-perfect-reflections-and-refractions-in-path-traced-games/) and primary/secondary G-Buffer creation.
+- Geometry Resolver - Handles primary rays, view models and [primary surface replacement (PSR)](https://developer.nvidia.com/blog/rendering-perfect-reflections-and-refractions-in-path-traced-games/). When PSR traces both paths, transmission is primary and reflection is secondary. The resolver selects one of them for lighting. Without a split, it selects the primary surface with probability 1.
 - Integrator - Direct/Indirect integration path tracing logic, handles the evaluation of direct lighting (initial hit next event estimation), as well as indirect lighting (material sampling, path continuation, further next event estimation).
 - Volume Integrator - Froxel radiance cache integration logic, handles next event estimation on froxel grid cells.
 
@@ -303,7 +303,7 @@ Algorithms are generally functions which implement commonly used algorithms for 
 Passes are actual ray tracing or compute passes which invoke algorithms or perform other functions and make up the rendering pipeline. Typically they also are responsible for the various inputs and outputs a compute shader may be responsible to read or write data to. A list of the current passes in general order of execution is as follows:
 
 - Froxel Radiance Cache (Volumetrics) - Handles lighting and filtering of the froxel radiance cache for usage in various volume-based lighting techniques. Invokes the volume integrator.
-- G-Buffer - Primarily invokes the geometry resolver, see the Algorithm second for more details.
+- G-Buffer - Runs the [geometry resolver](algorithm/geometry_resolver.slangh). In ray-query compute mode, primary rays and preparation share [workgroup dimensions](pass/gbuffer/gbuffer_binding_indices.h). The PSR resolve uses a separate group size.
 - RTXDI - Handles direct lighting ReSTIR preparation via the RTXDI SDK.
 - Integration - Primarily invokes the integrator, see the Algorithm section for more details.
 - RTXDI Confidence - Computes RTXDI confidence and temporal gradients for usage in denoising.

@@ -975,7 +975,8 @@ namespace dxvk {
       usePSRPrepare,
       rtOutput.m_raytraceArgs.enableRaytracedRenderTarget,
       rtOutput.m_raytraceArgs.enableStochasticAlphaBlend);
-    const VkExtent3D workgroups = util::computeBlockCount(rayDims, VkExtent3D { 16, 8, 1 });
+    const VkExtent3D primaryWorkgroups = util::computeBlockCount(rayDims, VkExtent3D { GBUFFER_PRIMARY_CS_DIMENSIONS });
+
     // TraceRay runs geometryResolverVertex in the closest-hit/miss shaders, which have no
     // GBUFFER_FEATURE_DEBUG_VIEW variant, so the per-hit debug views would stay black there.
     // Debug-view frames take the RayQuery compute path, whose debug variant covers the whole resolver.
@@ -984,49 +985,38 @@ namespace dxvk {
       raytraceMode = RaytraceMode::RayQuery;
     }
 
-    // Binds the Primary Rays or PSR pass of the raytrace mode.
-    auto bindPass = [&](const bool isPSRPass) {
+    GbufferPushConstants pushArgs = {};
+    pushArgs.usePSRPrepare = usePSRPrepare;
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+
+    // Both passes cover the full screen. Compaction only changes where each pixel stores its outputs.
+    auto dispatchPass = [&](bool isPSRPass) {
+      ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
       if (raytraceMode == RaytraceMode::RayQuery) {
+        const VkExtent3D workgroups = isPSRPass
+          ? util::computeBlockCount(rayDims, VkExtent3D { GBUFFER_PSR_CS_DIMENSIONS })
+          : primaryWorkgroups;
         ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getComputeShader(rayQueryFeatureVariant, isPSRPass, nrcEnabled, sharcEnabled, wboitEnabled));
+        ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
       } else {
         ctx->bindRaytracingPipelineShaders(getPipelineShaders(
           pipelineFeatureVariant, isPSRPass, raytraceMode == RaytraceMode::RayQueryRayGen,
           serEnabled, ommEnabled, includePortals, nrcEnabled, sharcEnabled, wboitEnabled));
-      }
-    };
-
-    // Always launched over the screen grid,
-    // because every pixel is resolved and the compacted GBuffer only decides where each pixel stores its outputs.
-    auto dispatchPass = [&]() {
-      if (raytraceMode == RaytraceMode::RayQuery) {
-        ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-      } else {
         ctx->traceRays(rayDims.width, rayDims.height, rayDims.depth);
       }
     };
 
-    GbufferPushConstants pushArgs = {};
-    pushArgs.usePSRPrepare = usePSRPrepare;
-    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-    ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
-
-    // The main GBuffer pass now leaves some uncommon work for small follow-up
-    // passes. This keeps the hot Primary Rays shader variants from carrying
-    // PSR sampling or unordered decal blending when those features are inactive
-    // or rare.
     auto dispatchPSRPrepare = [&]() {
       if (!usePSRPrepare) {
         return;
       }
 
-      // Classify PSR candidate pixels and serialize the PSR payloads used by
-      // the Reflection/Transmission PSR passes. This avoids running the
-      // material-heavy PSR sampling path for every primary hit.
+      // Only candidate pixels need to sample the material and store PSR payloads.
       ScopedGpuProfileZone(ctx, "PSR Prepare");
       pushArgs.usePSRPrepare = 0;
       ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getGbufferPSRPrepareComputeShader());
-      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+      ctx->dispatch(primaryWorkgroups.width, primaryWorkgroups.height, primaryWorkgroups.depth);
     };
 
     auto dispatchDeferredDecals = [&]() {
@@ -1039,7 +1029,7 @@ namespace dxvk {
       // Rays reduces register pressure in the common path.
       ScopedGpuProfileZone(ctx, "Unordered Decal Prepare");
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getGbufferDecalPrepareComputeShader(decalPrepareVariantKey));
-      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+      ctx->dispatch(primaryWorkgroups.width, primaryWorkgroups.height, primaryWorkgroups.depth);
     };
 
     if (raytraceMode >= RaytraceMode::Count) {
@@ -1049,8 +1039,7 @@ namespace dxvk {
 
     {
       ScopedGpuProfileZone(ctx, "Primary Rays");
-      bindPass(false);
-      dispatchPass();
+      dispatchPass(/* isPSRPass = */ false);
     }
 
     dispatchDeferredDecals();
@@ -1066,7 +1055,7 @@ namespace dxvk {
       args.transmissionGuidePerceptualRoughnessThreshold = transmissionGuidePerceptualRoughnessThreshold();
       ctx->pushConstants(0, sizeof(args), &args);
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getGbufferPSRPrepareComputeShader());
-      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+      ctx->dispatch(primaryWorkgroups.width, primaryWorkgroups.height, primaryWorkgroups.depth);
     }
 
     // The reflection and transmission PSR lobes depend on each other's data only at the same pixel,
@@ -1074,9 +1063,7 @@ namespace dxvk {
     {
       ScopedGpuProfileZone(ctx, "PSR");
       ctx->setFramePassStage(RtxFramePassStage::PSR);
-      bindPass(true);
-      ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
-      dispatchPass();
+      dispatchPass(/* isPSRPass = */ true);
     }
   }
 
@@ -1092,7 +1079,7 @@ namespace dxvk {
     const uint32_t blockShift = rtOutput.m_raytraceArgs.sparseRenderingArgs.leanBlockShift;
     const uint32_t blockSize = 1u << blockShift;
     const VkExtent3D launchDims = { (rayDims.width + blockSize - 1) >> blockShift, (rayDims.height + blockSize - 1) >> blockShift, 1 };
-    const VkExtent3D workgroups = util::computeBlockCount(launchDims, VkExtent3D { 16, 8, 1 });
+    const VkExtent3D workgroups = util::computeBlockCount(launchDims, VkExtent3D { GBUFFER_PRIMARY_CS_DIMENSIONS });
 
     // One dispatch resolves the primary ray and both PSR continuations, so the PSR payloads stay in registers.
     GbufferPushConstants pushArgs = {};

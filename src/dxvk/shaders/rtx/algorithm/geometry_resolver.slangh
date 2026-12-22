@@ -348,8 +348,7 @@ float geometryResolverLoadPSRConeRadius(uvec2 pixelCoordinate)
 #endif
 }
 
-// The primary-surface lobe reads the primary GBuffer copy and the secondary lobe reads the secondary copy,
-// because the reflection PSR pass may overwrite the primary copy before the transmission pass reads it.
+// Each lobe starts at the first hit and replaces its own copy of the hit distance.
 float geometryResolverLoadPSRHitDistance(uvec2 pixelCoordinate, bool isSecondarySurface)
 {
 #if GBUFFER_FEATURE_LEAN
@@ -430,10 +429,11 @@ void geometryResolverOutputRawAovs(uvec2 pixelCoordinate, vec4 worldPosition, ve
   }
 }
 
-void geometryResolverOutputMiss<
-  let PRIMARY_SURFACE : bool,
-  let SELECTED_INTEGRATION_SURFACE : bool>(
-  uvec2 pixelCoordinate, uvec2 compactedCoordinate, bool alphaBlendSurfaceStored = true)
+// Primary and secondary surfaces write different buffers. The lighting choice varies within a wave,
+// so only the stores that depend on that choice should branch on it.
+void geometryResolverOutputMiss<let PRIMARY_SURFACE : bool>(
+  bool selectedIntegrationSurface, uvec2 pixelCoordinate, uvec2 compactedCoordinate,
+  bool alphaBlendSurfaceStored = true)
 {
   // The lean variant writes its outputs where the RR guides are written. See leanOutputMiss.
   if (GBUFFER_FEATURE_LEAN)
@@ -472,7 +472,6 @@ void geometryResolverOutputMiss<
     {
       PrimaryHitDistance[compactedCoordinate] = missHitDistance;
 
-      // Note: Always write to stochastic buffers in the primary surface case.
       writeMissToGBuffer(
         pixelCoordinate, pixelCoordinate, compactedCoordinate, true,
         cb.writePrimaryDenoisingNormal, cb.writePrimaryVirtualMotionVector, cb.primaryDirectNrd.missLinearViewZ,
@@ -505,9 +504,8 @@ void geometryResolverOutputMiss<
   {
     SecondaryHitDistance[compactedCoordinate] = missHitDistance;
 
-    // Note: Only write to stochastic buffers if this is the selected surface in the secondary surface case.
     writeMissToGBuffer(
-      pixelCoordinate, compactedCoordinate, compactedCoordinate, SELECTED_INTEGRATION_SURFACE,
+      pixelCoordinate, compactedCoordinate, compactedCoordinate, selectedIntegrationSurface,
       cb.writeSecondaryDenoisingGuides, cb.writeSecondaryDenoisingGuides, cb.secondaryCombinedNrd.missLinearViewZ,
       SecondaryConeRadius, SecondaryLinearViewZ,
       SecondaryVirtualMotionVector,
@@ -517,7 +515,7 @@ void geometryResolverOutputMiss<
   }
 
 #if ENABLE_NRC
-  if (storesGBuffer && SELECTED_INTEGRATION_SURFACE)
+  if (storesGBuffer && selectedIntegrationSurface)
   {
     Nrc::invalidateNrcQueryData(pixelCoordinate, compactedCoordinate);
   }
@@ -529,25 +527,11 @@ void geometryResolverOutputMissDynamic(
 {
   if (primarySurface)
   {
-    if (selectedIntegrationSurface)
-    {
-      geometryResolverOutputMiss<true, true>(pixelCoordinate, compactedCoordinate);
-    }
-    else
-    {
-      geometryResolverOutputMiss<true, false>(pixelCoordinate, compactedCoordinate);
-    }
+    geometryResolverOutputMiss<true>(selectedIntegrationSurface, pixelCoordinate, compactedCoordinate);
   }
   else
   {
-    if (selectedIntegrationSurface)
-    {
-      geometryResolverOutputMiss<false, true>(pixelCoordinate, compactedCoordinate);
-    }
-    else
-    {
-      geometryResolverOutputMiss<false, false>(pixelCoordinate, compactedCoordinate);
-    }
+    geometryResolverOutputMiss<false>(selectedIntegrationSurface, pixelCoordinate, compactedCoordinate);
   }
 }
 
@@ -595,9 +579,8 @@ VirtualHitProjection geometryResolverProjectHit(
 }
 
 // `projection` is geometryResolverProjectHit(pixelCoordinate, virtualHitDistance, virtualMotion, ...).
-void geometryResolverOutputSurface<
-  let PRIMARY_SURFACE : bool,
-  let SELECTED_INTEGRATION_SURFACE : bool>(
+void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
+  bool selectedIntegrationSurface,
   uvec2 pixelCoordinate,
   uvec2 compactedCoordinate,
   Ray ray, RayInteraction rayInteraction,
@@ -743,7 +726,7 @@ void geometryResolverOutputSurface<
   // Written at every pixel, because RTXDI reads the previous frame's value at reprojected pixels that may have been inactive.
   if (cb.shadowTerminatorArgs.enableOffset)
   {
-    if (PRIMARY_SURFACE || SELECTED_INTEGRATION_SURFACE)
+    if (PRIMARY_SURFACE || selectedIntegrationSurface)
     {
       SharedTerminatorFix[pixelCoordinate] = surfaceInteraction.shadowTerminatorOffset;
     }
@@ -788,7 +771,7 @@ void geometryResolverOutputSurface<
       rayInteraction, directionAltered, ivec2(compactedCoordinate),
       PrimaryViewDirection, PrimaryConeRadius);
   }
-  else if (SELECTED_INTEGRATION_SURFACE)
+  else if (selectedIntegrationSurface)
   {
     minimalRayInteractionWriteToGBuffer(
       rayInteraction, directionAltered, ivec2(compactedCoordinate),
@@ -810,7 +793,7 @@ void geometryResolverOutputSurface<
         vec4(gBufferMemoryMinimalSurfaceInteractionCreate(surfaceInteraction).encodedWorldPositionWorldTriangleTBN);
     }
   }
-  else if (SELECTED_INTEGRATION_SURFACE)
+  else if (selectedIntegrationSurface)
   {
     minimalSurfaceInteractionWriteToGBuffer(
       surfaceInteraction, ivec2(compactedCoordinate), ivec2(compactedCoordinate),
@@ -818,20 +801,15 @@ void geometryResolverOutputSurface<
       SecondaryPositionError);
   }
 
-  // Serialize out the Medium Material Index
-  // Note: This is done to share the medium material index with subsequent integration passes as they need to
-  // know which medium the path is currently traveling through.
-
-  if (SELECTED_INTEGRATION_SURFACE)
+  // The integrator reads a single medium index, so only the selected surface can write it.
+  if (selectedIntegrationSurface)
   {
     imageStore(SharedMediumMaterialIndex, compactedCoordinate, mediumMaterialIndex);
   }
 
-  // Serialize out the Surface Material Interaction
-
+  // RTXDI needs the primary material even when the integrator lights the secondary surface.
   if (PRIMARY_SURFACE)
   {
-    // Note: Always write to stochastic buffers in the primary surface case.
     polymorphicSurfaceMaterialInteractionWriteToGBuffer(
       polymorphicSurfaceMaterialInteraction, ivec2(pixelCoordinate),
       ivec2(compactedCoordinate), ivec2(pixelCoordinate), true, cb.writePrimaryDenoisingNormal,
@@ -845,10 +823,10 @@ void geometryResolverOutputSurface<
   }
   else
   {
-    // Note: Only write to stochastic buffers if this is the selected surface in the secondary surface case.
     polymorphicSurfaceMaterialInteractionWriteToGBuffer(
       polymorphicSurfaceMaterialInteraction, ivec2(pixelCoordinate),
-      ivec2(compactedCoordinate), ivec2(compactedCoordinate), SELECTED_INTEGRATION_SURFACE, cb.writeSecondaryDenoisingGuides,
+      ivec2(compactedCoordinate), ivec2(compactedCoordinate),
+      selectedIntegrationSurface, cb.writeSecondaryDenoisingGuides,
       surface, surfaceInteraction, rayInteraction.surfaceIndex,
       directionAltered, accumulatedRotation,
       SecondaryWorldShadingNormal, SecondaryPerceptualRoughness,
@@ -877,45 +855,23 @@ void geometryResolverOutputSurfaceDynamic(
 
   if (primarySurface)
   {
-    if (selectedIntegrationSurface)
-    {
-      geometryResolverOutputSurface<true, true>(
-        pixelCoordinate, compactedCoordinate, ray, rayInteraction, surface, surfaceInteraction,
-        polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
-        mediumMaterialIndex, virtualHitDistance, directionAltered,
-        virtualMotion, projection,
-        useAlternateDisocclusionThreshold, isViewModel);
-    }
-    else
-    {
-      geometryResolverOutputSurface<true, false>(
-        pixelCoordinate, compactedCoordinate, ray, rayInteraction, surface, surfaceInteraction,
-        polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
-        mediumMaterialIndex, virtualHitDistance, directionAltered,
-        virtualMotion, projection,
-        useAlternateDisocclusionThreshold, isViewModel);
-    }
+    geometryResolverOutputSurface<true>(
+      selectedIntegrationSurface, pixelCoordinate, compactedCoordinate,
+      ray, rayInteraction, surface, surfaceInteraction,
+      polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
+      mediumMaterialIndex, virtualHitDistance, directionAltered,
+      virtualMotion, projection,
+      useAlternateDisocclusionThreshold, isViewModel);
   }
   else
   {
-    if (selectedIntegrationSurface)
-    {
-      geometryResolverOutputSurface<false, true>(
-        pixelCoordinate, compactedCoordinate, ray, rayInteraction, surface, surfaceInteraction,
-        polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
-        mediumMaterialIndex, virtualHitDistance, directionAltered,
-        virtualMotion, projection,
-        useAlternateDisocclusionThreshold, isViewModel);
-    }
-    else
-    {
-      geometryResolverOutputSurface<false, false>(
-        pixelCoordinate, compactedCoordinate, ray, rayInteraction, surface, surfaceInteraction,
-        polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
-        mediumMaterialIndex, virtualHitDistance, directionAltered,
-        virtualMotion, projection,
-        useAlternateDisocclusionThreshold, isViewModel);
-    }
+    geometryResolverOutputSurface<false>(
+      selectedIntegrationSurface, pixelCoordinate, compactedCoordinate,
+      ray, rayInteraction, surface, surfaceInteraction,
+      polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
+      mediumMaterialIndex, virtualHitDistance, directionAltered,
+      virtualMotion, projection,
+      useAlternateDisocclusionThreshold, isViewModel);
   }
 }
 
@@ -2262,6 +2218,29 @@ bool evaluatePsrMaxDistanceAllow(float accumulatedHitDistance, uvec2 pixelCoordi
   return getNextSampleBlueNoise(rng) < probability;
 }
 
+void geometryResolverFilterPSRSamples(
+  bool enablePSRR, bool enablePSTR, bool withinPsrMaxDistance,
+  inout SurfaceMaterialInteractionPSRSample reflection,
+  inout SurfaceMaterialInteractionPSRSample transmission,
+  inout float selectedIntegrationSurfacePdf)
+{
+  reflection.performPSR = enablePSRR && withinPsrMaxDistance && reflection.performPSR;
+  transmission.performPSR = enablePSTR && withinPsrMaxDistance && transmission.performPSR;
+
+  // The material can sample both lobes even when the settings or distance limit leave only one surface to light.
+  if (!reflection.performPSR || !transmission.performPSR)
+  {
+    selectedIntegrationSurfacePdf = 1.0f;
+  }
+}
+
+void geometryResolverSelectIntegrationSurface(inout GeometryFlags flags, bool reflectionSelected)
+{
+  // Reflection is secondary only when transmission takes the primary slot.
+  flags.secondarySurfaceMask = flags.hasSecondarySurface();
+  flags.primarySelectedIntegrationSurface = !flags.secondarySurfaceMask || !reflectionSelected;
+}
+
 // Performs SHaRC specific updates on a primary ray miss
 void updateSharcOnGBufferMiss(
   uvec2 pixelCoordinate,
@@ -2678,8 +2657,6 @@ void geometryResolverVertex(
     updateSharcOnGBufferMiss(geometryResolverState.pixelCoordinate, geometryResolverState.compactedCoordinate,
       geometryResolverState.direction, isSkyRadianceValid, skyRadiance);
 
-    // Note: Always write to primary surface for initial misses,
-    // it always will be the selected integrated surface in this case as well.
     if (hasGBufferSlot(geometryResolverState.compactedCoordinate))
     {
       // NV-DXVK start: Match HDR attenuation storage at the final surface.
@@ -2687,7 +2664,8 @@ void geometryResolverVertex(
       // NV-DXVK end
     }
 
-    geometryResolverOutputMiss<true, true>(geometryResolverState.pixelCoordinate,
+    geometryResolverOutputMiss<true>(
+      /* selectedIntegrationSurface = */ true, geometryResolverState.pixelCoordinate,
       geometryResolverState.compactedCoordinate, geometryResolverState.alphaBlendSurfaceStored);
     geometryResolverState.alphaBlendSurfaceStored = true;
 
@@ -2762,11 +2740,7 @@ void geometryResolverVertex(
   SurfaceMaterialInteractionPSRSample surfaceMaterialInteractionReflectionPSRSample;
   SurfaceMaterialInteractionPSRSample surfaceMaterialInteractionTransmissionPSRSample;
 #endif
-  // Note: Set to 0 in case the weight is not set so will be no diffuse layer contribution.
   vec3 diffuseLayerWeight = vec3(0.0f);
-  // Note: Set to 1.0 so if PSR is not sampled 1 will be written out for the integrator to read. We could probably avoid
-  // writing this value out in cases we know the PDF will be 1 (any case where only PSRR or PSTR happen but not both) to
-  // save some writes/reads, but this should be fine for now.
   float selectedIntegrationSurfacePdf = 1.0f;
   const bool oldInsideMedium = geometryResolverState.insideMedium;
   bool pstrPenetrateSurface = false;
@@ -2785,14 +2759,12 @@ void geometryResolverVertex(
       const bool withinPsrMaxDistance = evaluatePsrMaxDistanceAllow(
         geometryResolverState.accumulatedHitDistance, geometryResolverState.pixelCoordinate, 0);
 
-      geometryResolverState.performPSRR =
-        enablePSRR &&
-        withinPsrMaxDistance &&
-        surfaceMaterialInteractionReflectionPSRSample.performPSR;
-      geometryResolverState.performPSTR =
-        enablePSTR &&
-        withinPsrMaxDistance &&
-        surfaceMaterialInteractionTransmissionPSRSample.performPSR;
+      geometryResolverFilterPSRSamples(
+        enablePSRR, enablePSTR, withinPsrMaxDistance,
+        surfaceMaterialInteractionReflectionPSRSample, surfaceMaterialInteractionTransmissionPSRSample,
+        selectedIntegrationSurfacePdf);
+      geometryResolverState.performPSRR = surfaceMaterialInteractionReflectionPSRSample.performPSR;
+      geometryResolverState.performPSTR = surfaceMaterialInteractionTransmissionPSRSample.performPSR;
     }
     else
     {
@@ -2902,9 +2874,9 @@ void geometryResolverVertex(
 
   if (writeFirstHitForPSRPrepare)
   {
-    // Output the first-hit surface now; the PSR prepare pass will replace it only
-    // for pixels that actually sample reflection/transmission replacement.
-    geometryResolverOutputSurface<true, true>(
+    // The first hit stays in the GBuffer unless PSR prepare requests a replacement.
+    geometryResolverOutputSurface<true>(
+      /* selectedIntegrationSurface = */ true,
       geometryResolverState.pixelCoordinate,
       geometryResolverState.compactedCoordinate,
       ray, rayInteraction,
@@ -3077,10 +3049,9 @@ void geometryResolverVertex(
 #endif
   else
   {
-    // Output the Surface if no form of PSR should happen (Standard surface case)
-
-    // Note: Consider this surface the primary surface and the surface to invoke the integrator on when no PSR is done.
-    geometryResolverOutputSurface<true, true>(
+    // Without PSR the primary surface is always the one to light.
+    geometryResolverOutputSurface<true>(
+      /* selectedIntegrationSurface = */ true,
       geometryResolverState.pixelCoordinate,
       geometryResolverState.compactedCoordinate,
       ray, rayInteraction,
@@ -3127,12 +3098,7 @@ void geometryResolverVertex(
 
   if (hasGBufferSlot(geometryResolverState.compactedCoordinate))
   {
-    // Output the Integration Surface PDF
-    // Note: This is written out so the integrator can use this as a starting point due to basing itself off this stochastic choice
-    // if PSR is used. Note this does not need to apply to anything within the g-buffer pass as the PSR continuation logic is non-stochastic
-    // meaning both paths will be evaluated fully without skipping data like the integrator will due to only being able to chose one of the
-    // potential two paths.
-
+    // The integrator divides by this probability. PSR itself traces both paths in full.
     SharedIntegrationSurfacePdf[geometryResolverState.compactedCoordinate] = selectedIntegrationSurfacePdf;
   }
 
@@ -4086,59 +4052,27 @@ void geometryResolver(ivec2 pixelCoordinate) {
     guidesSeedPixel(uvec2(pixelCoordinate));
   }
 
-  // Translate PSR flags and the selected integration surface flag from reflection/transmission to a primary/secondary context
-
-  bool primarySelectedIntegrationSurface;
-  bool secondarySurfaceMask;
-
-  if (geometryResolverState.hasSecondarySurface())
-  {
-    // Note: Transmission preferred as the primary surface when both PSRR and PSTR are done at the same time.
-    primarySelectedIntegrationSurface = !geometryResolverState.reflectionSelectedIntegrationSurface;
-    // Note: Secondary surface used for reflections when both PSRR and PSTR are active.
-    secondarySurfaceMask = true;
-  }
-  else
-  {
-    // Note: Primary surface always the one to integrate off of if only PSRR, PSTR or neither is done.
-    primarySelectedIntegrationSurface = true;
-    // Note: Secondary surface never used if only one type of surface is present.
-    secondarySurfaceMask = false;
-  }
-
-  // Output GBuffer flags
-  // Note: Flags are always outputted so that other passes can read them without needing to know if a miss happened or not
-
-  GeometryFlags geometryFlags;
-
-  geometryFlags.primarySelectedIntegrationSurface = primarySelectedIntegrationSurface;
-  geometryFlags.secondarySurfaceMask = secondarySurfaceMask;
+  // Later passes read the flags even on misses.
+  GeometryFlags geometryFlags = (GeometryFlags)0;
+  geometryFlags.performPSTR = geometryResolverState.performPSTR;
+  geometryFlags.performPSRR = geometryResolverState.performPSRR;
+  geometryResolverSelectIntegrationSurface(geometryFlags, geometryResolverState.reflectionSelectedIntegrationSurface);
   geometryFlags.isViewModel = geometryResolverState.isViewModelSurface;
   geometryFlags.portalSpace = geometryResolverState.portalSpace;
   geometryFlags.objectMask = primaryRayMaskToObjectMask(geometryResolverState.rayMask, geometryResolverState.isViewModelSurface);
-  // Note: Set by direct lighting integrator later, hardcoded to false here.
-  geometryFlags.insideMedium = false;
-  geometryFlags.firstSampledLobeIsSpecular = false;
-  geometryFlags.performPSTR = geometryResolverState.performPSTR;
-  geometryFlags.performPSRR = geometryResolverState.performPSRR;
   geometryFlags.pomOpaqueSurfaceEncountered = geometryResolverState.pomOpaqueSurfaceEncountered;
   // Also set where no decal candidate was seen, which the deferred decal pass skips as well.
   // The flags have no bit to spare for a separate flag.
   geometryFlags.firstHitDecalsResolved = geometryResolverState.firstHitDecalsResolved || !geometryResolverState.decalCandidateSeen;
   geometryFlags.dryUnderWater = geometryResolverState.dryUnderWater;
 
-  // Output miss data for the secondary surface if it is not present
-  // Note: Known to not be the selected surface in this case, hence why false is passed for this.
-  // When PSR will run, SecondaryHitDistance holds camera→first-hit — keep it so
-  // composite does not use the accumulated virtual PSR path. Transmission PSR also seeds from this.
-
-  if (!secondarySurfaceMask && !geometryResolverState.performedAnyPSR())
+  // Even with a single PSR lobe, composite needs the first hit in SecondaryHitDistance for fog.
+  if (!geometryResolverState.performedAnyPSR())
   {
-    geometryResolverOutputMiss<false, false>(geometryResolverState.pixelCoordinate,
-      geometryResolverState.compactedCoordinate);
+    geometryResolverOutputMiss<false>(
+      /* selectedIntegrationSurface = */ false,
+      geometryResolverState.pixelCoordinate, geometryResolverState.compactedCoordinate);
   }
-
-  // Write the geometry flags
 
   geometryResolverWriteFlags(geometryFlags, uvec2(pixelCoordinate), uvec2(geometryResolverState.compactedCoordinate));
 
@@ -4743,12 +4677,11 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate)
     pixelCoordinate, uvec2(pixelCoordinate), PrimaryPerceptualRoughness[pixelCoordinate], decalMaterialInteraction);
 }
 
-void geometryPSRPreparePass(ivec2 pixelCoordinate) {
+void geometryPSRPreparePass(ivec2 pixelCoordinate)
+{
   GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(pixelCoordinate, SharedFlags);
 
-  const bool candidatePSRR = geometryFlags.performPSRR;
-  const bool candidatePSTR = geometryFlags.performPSTR;
-  if (!(candidatePSRR || candidatePSTR))
+  if (!geometryFlags.performedAnyPSR())
   {
     return;
   }
@@ -4780,31 +4713,9 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   surfaceMaterialInteractionMemory.data0 = SharedMaterialData0[pixelCoordinate].x;
   surfaceMaterialInteractionMemory.data1 = SharedMaterialData1[pixelCoordinate].x;
 
-  PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction =
+  // PSR needs no subsurface data. Solid transmission uses the decoded material index as its new medium.
+  const PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction =
     polymorphicSurfaceMaterialInteractionCreate(surfaceMaterialInteractionMemory);
-
-  if (cb.sssArgs.enableThinOpaque || cb.sssArgs.enableDiffusionProfile)
-  {
-    const SubsurfaceMaterialInteraction subsurfaceMaterialInteraction =
-      subSurfaceMaterialReadHelper(
-        SharedSubsurfaceData[pixelCoordinate],
-        SharedSubsurfaceDiffusionProfileData[pixelCoordinate]);
-
-    polymorphicSurfaceMaterialInteraction.fdata5 = subsurfaceMaterialInteraction.measurementDistance;
-    polymorphicSurfaceMaterialInteraction.i32data0 = subsurfaceMaterialInteraction.packedTransmittanceColor;
-    polymorphicSurfaceMaterialInteraction.i32data1 = subsurfaceMaterialInteraction.packedSingleScatteringAlbedo;
-    polymorphicSurfaceMaterialInteraction.bdata1 = subsurfaceMaterialInteraction.volumetricAnisotropy;
-    polymorphicSurfaceMaterialInteraction.bdata2 = subsurfaceMaterialInteraction.maxSampleRadius;
-  }
-  else
-  {
-    polymorphicSurfaceMaterialInteraction.fdata5 = 0.0f;
-    polymorphicSurfaceMaterialInteraction.idata0 = 0;
-    polymorphicSurfaceMaterialInteraction.i32data0 = 0;
-    polymorphicSurfaceMaterialInteraction.i32data1 = 0;
-    polymorphicSurfaceMaterialInteraction.bdata1 = 0;
-    polymorphicSurfaceMaterialInteraction.bdata2 = 0;
-  }
 
   RNG randomState = createRNG(pixelCoordinate, cb.frameIdx);
   SurfaceMaterialInteractionPSRSample reflectionPSRSample;
@@ -4825,8 +4736,12 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   const bool withinPsrMaxDistance = evaluatePsrMaxDistanceAllow(
     PrimaryHitDistance[pixelCoordinate], pixelCoordinate, 0);
 
-  const bool performPSRR = candidatePSRR && withinPsrMaxDistance && reflectionPSRSample.performPSR;
-  const bool performPSTR = candidatePSTR && withinPsrMaxDistance && transmissionPSRSample.performPSR;
+  geometryResolverFilterPSRSamples(
+    geometryFlags.performPSRR, geometryFlags.performPSTR, withinPsrMaxDistance,
+    reflectionPSRSample, transmissionPSRSample, selectedIntegrationSurfacePdf);
+  geometryFlags.performPSRR = reflectionPSRSample.performPSR;
+  geometryFlags.performPSTR = transmissionPSRSample.performPSR;
+  geometryResolverSelectIntegrationSurface(geometryFlags, reflectionSelectedIntegrationSurface);
 
   // Matches the early out in approximateDiffuseLayerRadiance.
   const bool hasDiffuseLayer = !all(diffuseLayerWeight <= 0.0f);
@@ -4835,7 +4750,7 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   vec3 attenuation;
 
   // Loaded before storeReflectionPSRData, which aliases the world position.
-  if (hasDiffuseLayer || performPSRR || performPSTR)
+  if (hasDiffuseLayer || geometryFlags.performedAnyPSR())
   {
     GBufferMemoryMinimalSurfaceInteraction surfaceInteractionMemory;
     surfaceInteractionMemory.encodedWorldPositionWorldTriangleTBN =
@@ -4878,23 +4793,9 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
     SharedIntegrationSurfacePdf[pixelCoordinate] = selectedIntegrationSurfacePdf;
   }
 
-  geometryFlags.performPSRR = performPSRR;
-  geometryFlags.performPSTR = performPSTR;
-
-  if (geometryFlags.hasSecondarySurface())
-  {
-    geometryFlags.primarySelectedIntegrationSurface = !reflectionSelectedIntegrationSurface;
-    geometryFlags.secondarySurfaceMask = true;
-  }
-  else
-  {
-    geometryFlags.primarySelectedIntegrationSurface = true;
-    geometryFlags.secondarySurfaceMask = false;
-  }
-
   if (!geometryFlags.performedAnyPSR())
   {
-    geometryResolverOutputMiss<false, false>(pixelCoordinate, pixelCoordinate);
+    geometryResolverOutputMiss<false>(/* selectedIntegrationSurface = */ false, pixelCoordinate, pixelCoordinate);
     geometryFlagsWriteToGBuffer(geometryFlags, pixelCoordinate, SharedFlags);
     return;
   }
@@ -4923,7 +4824,7 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   const vec4 accumulatedRotation =
     geometryResolverReconstructSinglePortalAccumulatedRotation(geometryFlags.portalSpace);
 
-  if (performPSRR)
+  if (geometryFlags.performPSRR)
   {
     const Ray sampledRay = rayCreateDirection(
       minimalRayInteraction, minimalSurfaceInteraction, primaryRay,
@@ -4942,7 +4843,7 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
       useAlternateDisocclusionThreshold || reflectionPSRSample.useAlternateDisocclusionThreshold;
   }
 
-  if (performPSTR)
+  if (geometryFlags.performPSTR)
   {
     const Ray sampledRay = rayCreateDirection(
       minimalRayInteraction, minimalSurfaceInteraction, primaryRay,
@@ -4961,12 +4862,11 @@ void geometryPSRPreparePass(ivec2 pixelCoordinate) {
   }
 
   SecondaryHitDistance[pixelCoordinate] = PrimaryHitDistance[pixelCoordinate];
-  PrimaryDisocclusionThresholdMix[pixelCoordinate] = useAlternateDisocclusionThreshold ? 1.0f : 0.0f;
 
-  // Keep SecondaryHitDistance as camera→first-hit when PSR will run (see geometryResolver).
-  if (!geometryFlags.secondarySurfaceMask && !geometryFlags.performedAnyPSR())
+  // The first hit already marks animated water and material changes for history rejection.
+  if (useAlternateDisocclusionThreshold)
   {
-    geometryResolverOutputMiss<false, false>(pixelCoordinate, pixelCoordinate);
+    PrimaryDisocclusionThresholdMix[pixelCoordinate] = 1.0f;
   }
 
   geometryFlagsWriteToGBuffer(geometryFlags, pixelCoordinate, SharedFlags);

@@ -114,7 +114,7 @@ void classifyTransmissionGuideRoughness(uint2 pixelCoordinate)
 }
 
 [shader("compute")]
-[numthreads(16, 8, 1)]
+[numthreads(GBUFFER_PRIMARY_CS_DIMENSIONS)]
 void main(uint2 dispatchThreadId : SV_DispatchThreadID)
 {
   if (any(dispatchThreadId >= cb.camera.resolution))

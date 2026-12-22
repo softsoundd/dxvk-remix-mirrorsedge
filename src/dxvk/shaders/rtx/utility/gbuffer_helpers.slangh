@@ -170,8 +170,8 @@ PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteractionReadF
   }
   else
   {
+    // Keep idata0 intact. It identifies the medium for solid transmission.
     polymorphicSurfaceMaterialInteraction.fdata5 = 0.0h;
-    polymorphicSurfaceMaterialInteraction.idata0 = 0;
     polymorphicSurfaceMaterialInteraction.i32data0 = 0;
     polymorphicSurfaceMaterialInteraction.i32data1 = 0;
     polymorphicSurfaceMaterialInteraction.bdata1 = 0;

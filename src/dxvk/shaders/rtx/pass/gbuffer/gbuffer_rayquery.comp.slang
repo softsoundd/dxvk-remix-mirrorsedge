@@ -71,7 +71,7 @@
 #include "rtx/algorithm/geometry_resolver.slangh"
 
 [shader("compute")]
-[numthreads(16, 8, 1)]
+[numthreads(GBUFFER_CS_DIMENSIONS)]
 void main(uint2 dispatchThreadId : SV_DispatchThreadID)
 {
   if (any(dispatchThreadId >= cb.camera.resolution))

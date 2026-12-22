@@ -68,6 +68,20 @@ exe = executable('test_specular_sampling_albedo', files('test_specular_sampling_
 test('test_specular_sampling_albedo', exe, env : test_env)
 tests += exe
 
+translucent_psr_cpu = custom_target('translucent_psr_cpu',
+  input : 'test_translucent_psr.slang',
+  output : 'translucent_psr_cpu.cpp',
+  depfile : 'translucent_psr_cpu.d',
+  command : [slang_compiler, '@INPUT@', '-I', shader_directory,
+    '-I', rtxdi_include_path_string, '-I', rtxcr_include_path_string,
+    '-I', submodules_include_path_string, '-I', volumetrics_include_path_string,
+    '-target', 'cpp', '-entry', 'testTranslucentPsr', '-zero-initialize', '-Wno-30081',
+    '-depfile', '@DEPFILE@', '-o', '@OUTPUT@'])
+exe = executable('test_translucent_psr', files('test_translucent_psr.cpp'), translucent_psr_cpu,
+  win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+test('test_translucent_psr', exe, env : test_env)
+tests += exe
+
 render_target_motion_integration_cpu = custom_target('render_target_motion_integration_cpu',
   input : 'test_render_target_motion_integration.slang',
   output : 'render_target_motion_integration_cpu.cpp',

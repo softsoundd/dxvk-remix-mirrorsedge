@@ -317,8 +317,11 @@ TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteractionCreat
     translucentSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
 
   translucentSurfaceMaterialInteraction.shadingNormal = gBufferMemoryPolymorphicSurfaceMaterialInteraction.worldShadingNormal;
-  // Note: We don't store this in the G-buffer, so set it to 0.
+
+  // The GBuffer omits normal detail and the animated water flag.
   translucentSurfaceMaterialInteraction.normalDetail = 0.0f;
+  translucentSurfaceMaterialInteraction.isAnimatedWater = false;
+
   translucentSurfaceMaterialInteraction.baseReflectivity =
     gBufferMemoryPolymorphicSurfaceMaterialInteraction.baseReflectivity.x;
   translucentSurfaceMaterialInteraction.refractiveIndex = translucentSurfaceMaterial.refractiveIndex;
@@ -793,448 +796,169 @@ void translucentSurfaceMaterialInteractionCalcSample(
   }
 }
 
-// Note: Most this code duplicated from translucentSurfaceMaterialInteractionCalcSpecularReflectionSample,
-// but done so if roughness is ever added to glass this path will exist as a dirac on its own.
-SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSRReflectionSample(
-  TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteraction,
-  MinimalRayInteraction minimalRayInteraction,
+// Both lobes see the same interface. In a thin wall they also share the attenuation between internal reflections.
+void translucentSurfaceMaterialInteractionCalcPSRLobes(
+  TranslucentSurfaceMaterialInteraction material,
+  MinimalRayInteraction ray,
+  inout SurfaceMaterialInteractionPSRSample reflection,
+  inout SurfaceMaterialInteractionPSRSample transmission,
   inout vec3 diffuseLayerWeight,
-  bool insideMedium)
+  inout bool insideMedium,
+  inout bool penetrateSurface)
 {
-  // Determine if Reflection PSR should happen based on the lobe information
+  reflection = (SurfaceMaterialInteractionPSRSample)0;
+  transmission = (SurfaceMaterialInteractionPSRSample)0;
 
-  const SurfaceMaterialInteractionLobeInformation lobeInformation =
-    translucentSurfaceMaterialInteractionGetLobeInformation(translucentSurfaceMaterialInteraction);
+  // A ray from outside sees the diffuse layer even if neither specular path continues.
+  const vec3 inscattering = material.diffuseColor * material.diffuseOpacity;
+  diffuseLayerWeight = insideMedium ? vec3(0.0f) : inscattering;
 
-  // Note: Indicate reflection PSR should occur only if no diffuse lobe is present (to prevent
-  // the need to split paths) and if a specular dirac lobe is present.
-  if (
-    lobeInformation.diffuseReflectionPresent ||
-    !lobeInformation.specularReflectionPresent ||
-    !lobeInformation.specularReflectionDirac
-  )
+  const vec3 normal = normalize(vec3(material.shadingNormal));
+  const vec3 view = normalize(vec3(ray.viewDirection));
+  const float normalDotView = dot(view, normal);
+
+  // A positive cosine also rules out NaNs from a degenerate normal or view direction.
+  if (!(normalDotView > 0.0f))
   {
-    SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-    materialPSRSample.performPSR = false;
-
-    return materialPSRSample;
+    return;
   }
 
-  float outsideRelativeRefractiveIndex;
-  float insideRelativeRefractiveIndex;
+  const SurfaceMaterialInteractionLobeInformation lobes =
+    translucentSurfaceMaterialInteractionGetLobeInformation(material);
+  const vec3 reflected = reflect(-view, normal);
+  const bool canReflect = !lobes.diffuseReflectionPresent && lobes.specularReflectionPresent &&
+    lobes.specularReflectionDirac && dot(reflected, normal) > 0.0f;
+  bool canTransmit = lobes.specularTransmissionPresent && lobes.specularTransmissionDirac;
 
-  translucentSurfaceMaterialInteractionCalcRelativeRefractiveIndices(
-    translucentSurfaceMaterialInteraction, insideMedium,
-    outsideRelativeRefractiveIndex, insideRelativeRefractiveIndex);
+  float outsideIndex;
+  float insideIndex;
+  translucentSurfaceMaterialInteractionCalcRelativeRefractiveIndices(material, insideMedium, outsideIndex, insideIndex);
+  const vec3 refracted = refract(-view, normal, outsideIndex);
+  const float outsideFresnel = evalTranslucentSchlickFresnelTIR(material.baseReflectivity, outsideIndex, normalDotView);
+  const bool thinWalled = translucentSurfaceMaterialInteractionIsThinWalled(material);
 
-  // Set up relevant input vectors
+  vec3 reflectedWeight = outsideFresnel.xxx;
+  vec3 transmittedWeight = (1.0f - outsideFresnel).xxx;
 
-  const vec3 normal = normalize(vec3(translucentSurfaceMaterialInteraction.shadingNormal));
-  const vec3 outputDirection = normalize(vec3(minimalRayInteraction.viewDirection));
-
-  // Calculate the microfacet normal
-  // Note: Typically the microfacet normal would be sampled from so this would be known upfront in a sampling
-  // method, due to being a dirac distribution though we always know it'll be the same as the normal.
-
-  const vec3 microfacetNormal = normal;
-
-  // Reflect the output direction across the microfacet normal to get the input direction
-
-  const vec3 inputDirection = reflect(-outputDirection, microfacetNormal);
-
-  // Calculate the refracted direction into the thin surface for the inside Fresnel evaluation
-  // Note: This should never result in a TIR case since it's always done from the outside of the surface
-
-  const vec3 refractedDirection = refract(-outputDirection, microfacetNormal, outsideRelativeRefractiveIndex);
-
-  // Todo: Sanity check if inputDirection is facing the wrong direction (Into the surface), currently this does not have much
-  // effect and getting the triangle normal here requires a fairly high memory bandwidth cost, so for now it is not done
-
-  // Calculate dot products used for evaluation
-  // Note: Dot products against tangent space basis vectors are single components of the other vector
-
-  const float /* v.h */ outputDirectionDotMicrofacetNormal = dot(outputDirection, microfacetNormal);
-  const float /* n.v */ normalDotOutputDirection = outputDirectionDotMicrofacetNormal;
-  const float /* n.l */ normalDotInputDirection = dot(inputDirection, normal);
-  // Note: Negative as refracted direction always points into surface
-  const float /* r.h */ refractedDirectionDotMicrofacetNormal = dot(-refractedDirection, microfacetNormal);
-
-  if (normalDotOutputDirection <= 0.f || normalDotInputDirection <= 0.f)
+  if (thinWalled)
   {
-    SurfaceMaterialInteractionPSRSample materialPSRSample;
+    const float refractedCosine = dot(-refracted, normal);
+    const float insideFresnel =
+      evalTranslucentSchlickFresnelTIR(material.baseReflectivity, insideIndex, refractedCosine);
 
-    materialPSRSample.performPSR = false;
-
-    return materialPSRSample;
-  }
-
-  // Calculate the fresnel of the sample
-
-  const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
-    translucentSurfaceMaterialInteraction.baseReflectivity, outsideRelativeRefractiveIndex, abs(outputDirectionDotMicrofacetNormal));
-  const float insideFresnel = evalTranslucentSchlickFresnelTIR(
-    translucentSurfaceMaterialInteraction.baseReflectivity, insideRelativeRefractiveIndex, refractedDirectionDotMicrofacetNormal);
-
-  // Calculate the attenuation of the sample
-
-  vec3 attenuation;
-
-  const bool isThinWalled = translucentSurfaceMaterialInteractionIsThinWalled(translucentSurfaceMaterialInteraction);
-
-  if (!isThinWalled)
-  {
-    attenuation = outsideFresnel.xxx;
+    // Only the direct reflection escapes if the ray cannot cross the far side.
+    if (!(refractedCosine > 0.0f) || insideFresnel == 1.0f)
+    {
+      canTransmit = false;
+    }
+    else
+    {
+      // Thin walls measure transmittance over a unit distance.
+      const float thickness = translucentSurfaceMaterialInteractionGetThinWallThickness(material);
+      const float distance = evalThinAttenuationDistance(thickness, normal, refracted);
+      const vec3 coefficient = transmittanceToAttenuationCoefficient(material.transmittanceColor, 1.0f);
+      const vec3 attenuation = evalBeerLambertAttenuation(coefficient, distance);
+      reflectedWeight = evalThinReflectionGeometricSeriesThroughput(outsideFresnel, insideFresnel, attenuation);
+      transmittedWeight = evalThinTransmissionGeometricSeriesThroughput(outsideFresnel, insideFresnel, attenuation);
+    }
   }
   else
   {
-    // Note: Check for "fiber optic" case where light never escapes from inside the thin surface.
-    const bool thinWalledTIR = (insideFresnel == float(1.0f));
+    canTransmit = canTransmit && outsideFresnel != 1.0f && dot(refracted, -normal) > 0.0f;
+  }
 
-    if (refractedDirectionDotMicrofacetNormal <= 0.0f || thinWalledTIR)
+  if (material.flags & TRANSLUCENT_SURFACE_MATERIAL_FLAG_USE_DIFFUSE_LAYER)
+  {
+    const vec3 diffuseAttenuation = mix(vec3(1.0f), material.diffuseColor, material.diffuseOpacity);
+    const vec3 twoCrossings = diffuseAttenuation * diffuseAttenuation;
+
+    // A reflection from outside crosses the layer on the way in and again on the way out.
+    if (canReflect && !insideMedium)
     {
-      // Note: In this case the material acts like a fiber optic cable and infiniately reflects inside,
-      // or the vector is parallel to the plane which causes issues when trying to solve, so only the
-      // direct reflected contribution should be considered.
-      attenuation = outsideFresnel.xxx;
+      diffuseLayerWeight += diffuseAttenuation * reflectedWeight * inscattering;
+      reflectedWeight *= twoCrossings;
     }
-    else
+
+    // A transmitted ray crosses both sides of a thin wall but only one side of a solid.
+    if (canTransmit)
     {
-      const vec3 transmittanceColor = translucentSurfaceMaterialInteraction.transmittanceColor.rgb;
-      const float thickness = translucentSurfaceMaterialInteractionGetThinWallThickness(translucentSurfaceMaterialInteraction);
-      const float attenuationDistance = evalThinAttenuationDistance(thickness, microfacetNormal, refractedDirection);
-      // for thin-walled materials, transmittance measurement distance is always 1.0, as that makes it easier to manage the look of the material
-      const vec3 attenuationCoefficient = transmittanceToAttenuationCoefficient(transmittanceColor, 1.0);
-      const vec3 volumeAttenuation = evalBeerLambertAttenuation(attenuationCoefficient, attenuationDistance);
-
-      attenuation = evalThinReflectionGeometricSeriesThroughput(outsideFresnel, insideFresnel, volumeAttenuation);
-    }
-  }
-
-  // Calculate diffuse layer weight and attenuation
-
-  const bool useDiffuseLayer = translucentSurfaceMaterialInteraction.flags & TRANSLUCENT_SURFACE_MATERIAL_FLAG_USE_DIFFUSE_LAYER;
-
-  // Note: Only handle the diffuse layer for reflections when the incident ray is outside the surface. This is because TIR will never need to
-  // interact with a diffuse layer.
-  if (useDiffuseLayer && !insideMedium)
-  {
-    const vec3 diffuseAttenuation = mix(vec3(1.0f), translucentSurfaceMaterialInteraction.diffuseColor, translucentSurfaceMaterialInteraction.diffuseOpacity);
-    const vec3 diffuseInscattering = translucentSurfaceMaterialInteraction.diffuseColor * translucentSurfaceMaterialInteraction.diffuseOpacity;
-
-    // Note: Factor attenuation from the entry through the diffuse layer and the attenuation (fresnel) contribution from the surface for a secondary diffuse layer
-    // contribution to be accounted for. Assumes the attenuation up to this point is only the reflection contribution off the surface.
-    diffuseLayerWeight += diffuseAttenuation * attenuation * diffuseInscattering;
-    // Note: Account for the attenuation from the entry and exit through the diffuse layer.
-    attenuation *= diffuseAttenuation * diffuseAttenuation;
-  }
-
-  // Return the material sample
-
-  SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-  materialPSRSample.performPSR = true;
-  materialPSRSample.useAlternateDisocclusionThreshold =
-    cb.enableDLSSRR
-    ? (translucentSurfaceMaterialInteraction.isAnimatedWater && cb.invalidateHistoryForAnimatedWater)
-    : (translucentSurfaceMaterialInteraction.normalDetail > float(cb.psrrNormalDetailThreshold));
-  materialPSRSample.inputDirection = inputDirection;
-  materialPSRSample.attenuation = attenuation;
-  materialPSRSample.vectorTransform = getReflectionQuaternion(microfacetNormal);
-
-  return materialPSRSample;
-}
-
-// Note: Most this code duplicated from translucentSurfaceMaterialInteractionCalcSpecularTransmissionSample,
-// but done so if roughness is ever added to glass this path will exist as a dirac on its own.
-SurfaceMaterialInteractionPSRSample translucentSurfaceMaterialInteractionCalcPSRTransmissionSample(
-  TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteraction,
-  MinimalRayInteraction minimalRayInteraction,
-  inout vec3 diffuseLayerWeight,
-  inout bool insideMedium, inout bool penetrateSurface)
-{
-  // Determine if Transmission PSR should happen based on the lobe information
-
-  const SurfaceMaterialInteractionLobeInformation lobeInformation =
-    translucentSurfaceMaterialInteractionGetLobeInformation(translucentSurfaceMaterialInteraction);
-
-  // Note: Indicate transmission PSR should occur only if a specular transmission dirac lobe is present.
-  if (
-    !lobeInformation.specularTransmissionPresent ||
-    !lobeInformation.specularTransmissionDirac
-  )
-  {
-    SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-    materialPSRSample.performPSR = false;
-
-    return materialPSRSample;
-  }
-
-  float outsideRelativeRefractiveIndex;
-  float insideRelativeRefractiveIndex;
-
-  translucentSurfaceMaterialInteractionCalcRelativeRefractiveIndices(
-    translucentSurfaceMaterialInteraction, insideMedium,
-    outsideRelativeRefractiveIndex, insideRelativeRefractiveIndex);
-
-  // Set up relevant input vectors
-
-  const vec3 normal = normalize(vec3(translucentSurfaceMaterialInteraction.shadingNormal));
-  const vec3 outputDirection = normalize(vec3(minimalRayInteraction.viewDirection));
-
-  // Calculate the microfacet normal
-  // Note: Typically the microfacet normal would be sampled from so this would be known upfront in a sampling
-  // method, due to being a dirac distribution though we always know it'll be the same as the normal.
-
-  const vec3 microfacetNormal = normal;
-
-  // Calculate the refracted direction into the thin surface for the inside Fresnel evaluation
-  // Note: This should never result in a TIR case since it's always done from the outside of the surface
-
-  const vec3 refractedDirection = refract(-outputDirection, microfacetNormal, outsideRelativeRefractiveIndex);
-
-  // Calculate dot products used for evaluation
-
-  const float /* v.h */ outputDirectionDotMicrofacetNormal = dot(outputDirection, microfacetNormal);
-  const float /* n.v */ normalDotOutputDirection = dot(outputDirection, normal);
-  // Note: Negative as refracted direction always points into surface
-  const float /* r.h */ refractedDirectionDotMicrofacetNormal = dot(-refractedDirection, microfacetNormal);
-
-  if (normalDotOutputDirection <= 0.0f)
-  {
-    SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-    materialPSRSample.performPSR = false;
-
-    return materialPSRSample;
-  }
-
-  // Calculate the fresnel of the sample
-  // Note: This is done in advance to determine TIR before BRDF/BTDF evaluation
-
-  const float outsideFresnel = evalTranslucentSchlickFresnelTIR(
-    translucentSurfaceMaterialInteraction.baseReflectivity, outsideRelativeRefractiveIndex, outputDirectionDotMicrofacetNormal);
-  const float insideFresnel = evalTranslucentSchlickFresnelTIR(
-    translucentSurfaceMaterialInteraction.baseReflectivity, insideRelativeRefractiveIndex, refractedDirectionDotMicrofacetNormal);
-
-  // Calculate needed quantities
-
-  vec3 inputDirection;
-  vec3 attenuation;
-  vec4 vectorTransform;
-
-  const bool oldInsideMedium = insideMedium;
-  const bool isThinWalled = translucentSurfaceMaterialInteractionIsThinWalled(translucentSurfaceMaterialInteraction);
-
-  if (!isThinWalled)
-  {
-    const bool totalInternalReflection = (outsideFresnel == 1.0f);
-
-    // Note: Check for TIR as in this case we should indicate that no transmission PSR should happen, allowing the reflection PSR
-    // to dominate and implicitly become the primary surface (to avoid it being demoted to a lower quality secondary surface).
-    if (totalInternalReflection)
-    {
-      SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-      materialPSRSample.performPSR = false;
-
-      return materialPSRSample;
-    }
-    else
-    {
-      // Calculate the input direction by refracting the output direction
-
-      inputDirection = refractedDirection;
-
-      // Calculate dot products used for evaluation
-
-      const float /* n.l */ normalDotInputDirection = dot(inputDirection, -normal);
-
-      if (normalDotInputDirection <= 0.0f)
+      if (insideMedium)
       {
-        SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-        materialPSRSample.performPSR = false;
-
-        return materialPSRSample;
+        diffuseLayerWeight += transmittedWeight * inscattering;
       }
 
-      // Calculate the attenuation of the sample
-
-      attenuation = float(1.0f - outsideFresnel).xxx;
-
-      // Calculate the vector transform matrix for the refraction event
-
-      vectorTransform = getRefractionQuaternion(microfacetNormal);
-
-      // Flip the inside medium flag as transmission occured
-
-      insideMedium = !insideMedium;
-      penetrateSurface = true;
+      transmittedWeight *= thinWalled ? twoCrossings : diffuseAttenuation;
     }
   }
-  else
+
+  const bool invalidateWater = material.isAnimatedWater && cb.invalidateHistoryForAnimatedWater;
+
+  if (canReflect)
   {
-    // for thin-walled materials, we pretend that the surface we hit is a solid with some thickness,
-    // and figure out what happens to the light ray based on the fresnel coefficient of the refracted ray hitting the other
-    // side of the "solid"
+    reflection.performPSR = true;
+    reflection.useAlternateDisocclusionThreshold = cb.enableDLSSRR
+      ? invalidateWater
+      : material.normalDetail > float(cb.psrrNormalDetailThreshold);
+    reflection.inputDirection = reflected;
+    reflection.attenuation = reflectedWeight;
+    reflection.vectorTransform = getReflectionQuaternion(normal);
+  }
 
-    // Note: Check for "fiber optic" case where light never escapes from inside the thin surface.
-    const bool thinWalledTIR = (insideFresnel == float(1.0f));
-
-    if (refractedDirectionDotMicrofacetNormal <= 0.0f || thinWalledTIR)
-    {
-        SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-        materialPSRSample.performPSR = false;
-
-        return materialPSRSample;
-    }
-
-    // Calculate the throughput of the sample
-
-    const vec3 transmittanceColor = translucentSurfaceMaterialInteraction.transmittanceColor.rgb;
-    const float thickness = translucentSurfaceMaterialInteractionGetThinWallThickness(translucentSurfaceMaterialInteraction);
-    const float attenuationDistance = evalThinAttenuationDistance(thickness, microfacetNormal, refractedDirection);
-    // for thin-walled materials, transmittance measurement distance is always 1.0, as that makes it easier to manage the look of the material
-    const vec3 attenuationCoefficient = transmittanceToAttenuationCoefficient(transmittanceColor, 1.0);
-    const vec3 volumeAttenuation = evalBeerLambertAttenuation(attenuationCoefficient, attenuationDistance);
-
-    attenuation = evalThinTransmissionGeometricSeriesThroughput(outsideFresnel, insideFresnel, volumeAttenuation);
-
-    // ray direction never changes for thin-walled materials
-    vectorTransform = getIdentityQuaternion();
-    inputDirection = -outputDirection;
+  if (canTransmit)
+  {
+    transmission.performPSR = true;
+    transmission.useAlternateDisocclusionThreshold = cb.enableDLSSRR
+      ? invalidateWater
+      : material.normalDetail > float(cb.pstrNormalDetailThreshold);
+    transmission.attenuation = transmittedWeight;
     penetrateSurface = true;
-  }
 
-  // Calculate diffuse layer weight and attenuation
-
-  const bool useDiffuseLayer = translucentSurfaceMaterialInteraction.flags & TRANSLUCENT_SURFACE_MATERIAL_FLAG_USE_DIFFUSE_LAYER;
-
-  // Note: Only handle the diffuse layer for reflections when the incident ray is outside the surface. This is because TIR will never need to
-  // interact with a diffuse layer.
-  if (useDiffuseLayer)
-  {
-    const vec3 diffuseAttenuation = mix(vec3(1.0f), translucentSurfaceMaterialInteraction.diffuseColor, translucentSurfaceMaterialInteraction.diffuseOpacity);
-    const vec3 diffuseInscattering = translucentSurfaceMaterialInteraction.diffuseColor * translucentSurfaceMaterialInteraction.diffuseOpacity;
-
-    // Note: Using old inside medium flag to check its state before the translucent sample. Only apply an extra diffuse layer contribution when exiting
-    // the surface as this is the only time transmission will need to accumulate lighting from the diffuse layer.
-    if (oldInsideMedium)
+    // Only a solid boundary changes the medium and bends the outgoing ray.
+    if (thinWalled)
     {
-      // Note: Factor attenuation (fresnel) contribution from the surface for a secondary diffuse layer contribution to be accounted for.
-      // Assumes the attenuation up to this point is only the transmission contribution off the surface.
-      diffuseLayerWeight += attenuation * diffuseInscattering;
-    }
-
-    if (isThinWalled)
-    {
-      // Note: Account for the attenuation from the entry and exit through the diffuse layer as on a thin surface transmission goes through both hypothetical
-      // diffuse layers (unlike reflection which only ever interacts with the layer on the incident side of the surface).
-      attenuation *= diffuseAttenuation * diffuseAttenuation;
+      transmission.inputDirection = -view;
+      transmission.vectorTransform = getIdentityQuaternion();
     }
     else
     {
-      // Note: Account for the attenuation from either the entry or exit through the diffuse layer (depending on if the translucent interaction originates
-      // from the inside or outside of the medium).
-      attenuation *= diffuseAttenuation;
+      transmission.inputDirection = refracted;
+      transmission.vectorTransform = getRefractionQuaternion(normal);
+      insideMedium = !insideMedium;
     }
   }
-
-  // Return the material sample
-
-  SurfaceMaterialInteractionPSRSample materialPSRSample;
-
-  materialPSRSample.performPSR = true;
-  materialPSRSample.useAlternateDisocclusionThreshold =
-    cb.enableDLSSRR
-    ? (translucentSurfaceMaterialInteraction.isAnimatedWater && cb.invalidateHistoryForAnimatedWater)
-    : (translucentSurfaceMaterialInteraction.normalDetail > float(cb.pstrNormalDetailThreshold));
-  materialPSRSample.inputDirection = inputDirection;
-  materialPSRSample.attenuation = attenuation;
-  materialPSRSample.vectorTransform = vectorTransform;
-
-  return materialPSRSample;
 }
 
-// Note: diffuseLayerWeight is used to weight the radiance from the radiance cache which when summed into the path radiance introduces an approximate diffuse
-// layer on top of the surface for PSR specifically (currently it is not implemented in the non-PSR path). For performance the radiance cache should only be
-// accessed if this value is non-zero. Note the reflection/transmission PSR sample attenuations will have this contribution factored in already for how they transmit
-// through this one-sided layer.
+// The diffuse weight scales the radiance cache lookup.
+// Both specular samples already include attenuation through the diffuse layer.
 void translucentSurfaceMaterialInteractionCalcPSRSample(
-  TranslucentSurfaceMaterialInteraction translucentSurfaceMaterialInteraction,
+  TranslucentSurfaceMaterialInteraction material,
   float random,
-  MinimalRayInteraction minimalRayInteraction,
-  inout SurfaceMaterialInteractionPSRSample surfaceMaterialInteractionReflectionPSRSample,
-  inout SurfaceMaterialInteractionPSRSample surfaceMaterialInteractionTransmissionPSRSample,
+  MinimalRayInteraction ray,
+  inout SurfaceMaterialInteractionPSRSample reflection,
+  inout SurfaceMaterialInteractionPSRSample transmission,
   inout vec3 diffuseLayerWeight,
   inout bool reflectionSelectedIntegrationSurface,
   inout float selectedIntegrationSurfacePdf,
-  inout bool insideMedium, inout bool penetrateSurface)
+  inout bool insideMedium,
+  inout bool penetrateSurface)
 {
   const bool oldInsideMedium = insideMedium;
 
-  // Calculate shared diffuse layer weight contribution
+  translucentSurfaceMaterialInteractionCalcPSRLobes(
+    material, ray, reflection, transmission, diffuseLayerWeight, insideMedium, penetrateSurface);
 
-  if (!insideMedium)
+  if (reflection.performPSR && transmission.performPSR)
   {
-    const vec3 diffuseInscattering = translucentSurfaceMaterialInteraction.diffuseColor * translucentSurfaceMaterialInteraction.diffuseOpacity;
-
-    // Note: When interacting with the medium from the outside (the side the diffuse layer is on), incorperate it
-    // by convolving a spherical isotropic BRDF with the volumetric radiance contribution. Note this in the future should
-    // be adjusted so an actual directional contribution can be done when the radiance is stored in the cache with spherical
-    // harmonics, but for now this is fine. Also note that the volumetric radiance cache already divides by the integrated spherical "BRDF"
-    // factor of 1/4pi so that does not have to be done here.
-    diffuseLayerWeight = diffuseInscattering;
+    // Lobe selection uses the incident medium and the unnormalised dot product.
+    // Reusing the Fresnel term for attenuation can change which surface gets lit.
+    const SurfaceMaterialInteractionLobeSample lobe = translucentSurfaceMaterialInteractionCalcLobeSample(
+      material, random, ray, oldInsideMedium);
+    reflectionSelectedIntegrationSurface = lobe.lobe == translucentLobeTypeSpecularReflection;
+    selectedIntegrationSurfacePdf = lobe.pdf;
   }
   else
   {
-    diffuseLayerWeight = vec3(0.0f);
-  }
-
-  // Sample Reflection PSR
-
-  surfaceMaterialInteractionReflectionPSRSample = translucentSurfaceMaterialInteractionCalcPSRReflectionSample(
-    translucentSurfaceMaterialInteraction, minimalRayInteraction, diffuseLayerWeight, insideMedium);
-
-  // Sample Transmission PSR
-
-  surfaceMaterialInteractionTransmissionPSRSample = translucentSurfaceMaterialInteractionCalcPSRTransmissionSample(
-    translucentSurfaceMaterialInteraction, minimalRayInteraction, diffuseLayerWeight, insideMedium, penetrateSurface);
-
-  // Determine which PSR surface should be selected for integration and the probability of this choice
-  // Note: TIR is handled here in a good way as reflection PSR should be requested and transmission PSR should not be, meaning
-  // we do not have to do any special logic in the lobe sampling portion as it'll never be hit.
-
-  if (
-    surfaceMaterialInteractionReflectionPSRSample.performPSR &&
-    surfaceMaterialInteractionTransmissionPSRSample.performPSR
-  )
-  {
-    // Note: Not needed as an output, the state is only needed as an input. Using the inside medium flag from before it was altered.
-    bool dummyInsideMedium = oldInsideMedium;
-    // Todo: This calculation is a bit redundant as the fresnel is already calculated as part of the polymorphicSurfaceMaterialInteractionCalcPSRSample
-    // function. Ideally we could merge all this logic together, similar to the idea of merging other lobe sampling logic to not have as much duplicated
-    // code in the shader.
-    const SurfaceMaterialInteractionLobeSample lobeSample = translucentSurfaceMaterialInteractionCalcLobeSample(
-      translucentSurfaceMaterialInteraction,
-      random,
-      minimalRayInteraction,
-      dummyInsideMedium);
-
-    reflectionSelectedIntegrationSurface = (lobeSample.lobe == translucentLobeTypeSpecularReflection);
-    selectedIntegrationSurfacePdf = lobeSample.pdf;
-  }
-  else if (surfaceMaterialInteractionReflectionPSRSample.performPSR)
-  {
-    reflectionSelectedIntegrationSurface = true;
-    selectedIntegrationSurfacePdf = 1.0f;
-  }
-  else // Implicitly: if (surfaceMaterialInteractionTransmissionPSRSample.performPSR)
-  {
-    reflectionSelectedIntegrationSurface = false;
+    reflectionSelectedIntegrationSurface = reflection.performPSR;
     selectedIntegrationSurfacePdf = 1.0f;
   }
 }
