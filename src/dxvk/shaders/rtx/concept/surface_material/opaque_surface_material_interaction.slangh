@@ -94,20 +94,12 @@ SurfaceInteraction opaqueSurfaceMaterialBakeSpaceTextureInteraction(
 }
 
 #ifdef OPAQUE_MATERIAL_USE_POM
-// Parallax Occlusion Mapping Helper Functions
-// Define a `box` as a region in tangent space that corresponds to a pixel in a mipmap level, with min_z = 0 and max_z equal to the max height in that region.
 
-// get the smaller corner of the box that contains 'pos'
-float2 pomGetBoxCorner(float2 pos, float2 boxSize)
+// Each mip texel is a box from zero to its maximum height. Orient both axes along the ray
+// so floor selects the box ahead of it even on an edge crossed in the negative direction.
+float2 pomGridSize(uint level, uint2 fullSize, float2 directionSign)
 {
-  return floor(pos / boxSize) * boxSize;
-}
-
-// size in tangent space of a box at a given mip level
-float2 pomGetBoxSize(uint level, uint2 fullBoxSize)
-{
-  uint2 levelSize =  max(fullBoxSize >> level, 1u);
-  return 1.f / levelSize;
+  return float2(max(fullSize >> level, 1u)) * directionSign;
 }
 
 float pomGetBoxHeight(Texture2D texture, SamplerState sampler, float2 boxCenter, uint level, float4 texcoordBounds)
@@ -116,22 +108,20 @@ float pomGetBoxHeight(Texture2D texture, SamplerState sampler, float2 boxCenter,
   return texture.SampleLevel(sampler, sampleCoord, level - cb.totalMipBias).r;
 }
 
-float4 pomGetPatchCorners(Texture2D texture, SamplerState sampler, float2 boxCenter, float2 boxStep, float height, uint level, float4 texcoordBounds)
+// Each corner takes the lowest of the four adjacent maxima so neighboring patches share their edges.
+float4 pomGetPatchCorners(
+  Texture2D texture, SamplerState sampler, float2 boxCenter, float2 boxStep, float height, uint level, float4 texcoordBounds)
 {
-  // Read the 3x3 patch around the current box
   const float box00 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f, -1.f), level, texcoordBounds);
   const float box01 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  0.f), level, texcoordBounds);
   const float box02 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2(-1.f,  1.f), level, texcoordBounds);
   const float box10 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f, -1.f), level, texcoordBounds);
-  // const float box11 = height;
   const float box12 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 0.f,  1.f), level, texcoordBounds);
   const float box20 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f, -1.f), level, texcoordBounds);
   const float box21 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  0.f), level, texcoordBounds);
   const float box22 = pomGetBoxHeight(texture, sampler, boxCenter + boxStep * float2( 1.f,  1.f), level, texcoordBounds);
 
-  // Set each corner of the box to the min of the surrounding boxes.  This is needed because the mip values are maximum heights,
-  // and we want each box to share corners.
-  // returns a float4 representing the height of each corner, as 00, 01, 10, 11.
+  // V varies first, so the two pairs are the edges at U = 0 and U = 1.
   return float4(
     min(min(box00, box01), min(box10, height)),
     min(min(box01, box02), min(height, box12)),
@@ -140,7 +130,31 @@ float4 pomGetPatchCorners(Texture2D texture, SamplerState sampler, float2 boxCen
   );
 }
 
-// cast a ray in tangent space.  return an intersection point in tangent point (or an exit point if z > 1.0f)
+// A ray parallel to a side plane never crosses it, even when it starts on the plane.
+float2 pomBoxDistances(float2 offset, float2 direction, float parallelDistance)
+{
+  return float2(
+    direction.x == 0.0f ? parallelDistance : offset.x / direction.x,
+    direction.y == 0.0f ? parallelDistance : offset.y / direction.y);
+}
+
+float pomPatchHeight(float4 corners, float2 coordinates)
+{
+  const float2 uv = saturate(coordinates);
+  const float2 edges = lerp(corners.xy, corners.zw, uv.x);
+  return lerp(edges.x, edges.y, uv.y);
+}
+
+// A ray that enters below the surface hits the cell boundary. Extrapolating would sample another cell.
+float3 pomIntersectSegment(float3 entry, float3 exit, float entryHeight, float exitHeight)
+{
+  const float above = entry.z - entryHeight;
+  const float below = max(exitHeight - exit.z, 0.0f);
+  const float fraction = above > 0.0f ? above / (above + below) : 0.0f;
+  return lerp(entry, exit, fraction);
+}
+
+// Traces the height field in texture space.
 float3 pomTraceRay(
   Texture2D texture,
   SamplerState sampler,
@@ -152,129 +166,124 @@ float3 pomTraceRay(
   float neutralHeight,
   float4 texcoordBounds)
 {
-  // Potential future improvements for outwards rays:
-  // 1) calculate starting height the same way the box intersection code does instead of just sampling at a pixel.
-  // 2) allow rays to escape the surface, only do intersection on entering the surface.
-  uint fullWidth, fullHeight, numMipLevels = 0;
+  iterations = 0;
+
+  // A tangent ray or a degenerate texture basis has no usable height intersection.
+  if (direction.z == 0.0f || !isValidValue(direction))
+  {
+    return float3(wrapTextureCoordinateIfBounded(origin.xy, texcoordBounds), neutralHeight);
+  }
+
+  origin.xy += direction.xy * (1.0f - neutralHeight) / direction.z;
+  if (direction.z > 0.0f)
+  {
+    // Only inward rays intersect the height field.
+    const float2 exitUV = origin.xy + direction.xy * ((1.0f - origin.z) / direction.z);
+    return float3(wrapTextureCoordinateIfBounded(exitUV, texcoordBounds), 1.0f);
+  }
+
+  uint fullWidth;
+  uint fullHeight;
+  uint numMipLevels;
   texture.GetDimensions(0, fullWidth, fullHeight, numMipLevels);
-  const uint2 fullBoxSize = uint2(fullWidth, fullHeight);
-  const bool isOutwardsRay = direction.z > 0.f;
-  const float2 ddx_tex = textureGradientX * fullBoxSize;
-  const float2 ddy_tex = textureGradientY * fullBoxSize;
-  const float dd_max_sq = max(dot(ddx_tex, ddx_tex), dot(ddy_tex, ddy_tex));
-  uint minMipLevel = max(0, min(numMipLevels, 0.5f * log2(dd_max_sq) + cb.totalMipBias));
+  const uint2 fullSize = uint2(fullWidth, fullHeight);
+  const float bottomDistance = -origin.z / direction.z;
+  const float2 dx = textureGradientX * fullSize;
+  const float2 dy = textureGradientY * fullSize;
+  const float footprintSquared = max(dot(dx, dx), dot(dy, dy));
+  const float mip = footprintSquared > 0.0f ? 0.5f * log2(footprintSquared) + cb.totalMipBias : 0.0f;
+  const uint lastMip = numMipLevels - 1u;
+  const uint minMipLevel = uint(clamp(mip, 0.0f, float(lastMip)));
+  const float2 directionSign = float2(direction.x < 0.0f ? -1.0f : 1.0f, direction.y < 0.0f ? -1.0f : 1.0f);
 
-  origin.xy = origin.xy + (direction.xy * (1.f - neutralHeight)) / direction.z;
-
-  // Starting halfway down the quadtree seems to generally lead to fewer iterations to resolve, especially for heights close to 1.
-  // Outwards rays start at 0, since they will just descend to 0 if they start anywhere else.
-  int level = isOutwardsRay ? 0 : max((numMipLevels - 1) / 2, minMipLevel);
+  // Starting halfway down the quadtree saves steps near the top of the height field.
+  uint level = max(lastMip / 2u, minMipLevel);
   float3 curPos = origin;
 
-  const float2 forwardStep = float2(direction.x >= 0.0f ? 1.f : -1.f, direction.y >= 0.0f ? 1.f : -1.f);
-  const float2 forwardHalfStep = forwardStep * 0.5f;
-  iterations = 0;
-  level = level;
-  float prevHeight = 1.f;
-  while (level >= minMipLevel && iterations < cb.pomMaxIterations && (!isOutwardsRay || curPos.z <= 1.f))
+  // Descending the quadtree does not cross a cell edge, so the first cell has no previous height.
+  float prevHeight = -1.0f;
+  while (iterations < cb.pomMaxIterations)
   {
     iterations++;
-    const float2 boxSize = pomGetBoxSize(level, fullBoxSize);
-    const float2 boxCenter = pomGetBoxCorner(curPos.xy, boxSize) + 0.5f * boxSize;
+    const float2 grid = pomGridSize(level, fullSize, directionSign);
+    const float2 boxStep = 1.0f / grid;
+    const float2 cell = floor(curPos.xy * grid);
+    const float2 boxCenter = (cell + 0.5f) * boxStep;
     const float height = pomGetBoxHeight(texture, sampler, boxCenter, level, texcoordBounds);
-    if (level != minMipLevel && curPos.z <=  height) {
-      // For mip levels above the minimum, if the curPos is below the max height of the box, just descend a level.
-      level = level - 1;
+    if (level > minMipLevel && curPos.z <= height)
+    {
+      --level;
       continue;
     }
-    // The axis aligned planes where the ray will exit the box.
-    const float2 boxFarCorner = boxCenter + forwardHalfStep * boxSize;
 
-    // The distance to intersect with the x, y, and z planes.
-    // origin.x + distance.x * m = bounds.x
-    // m = (bounds.x - origin.x) / distance.x
-    const float3 intersectDist = (float3(boxFarCorner, height) - origin) / direction;
-    const float boundsIntersect = min(intersectDist.x, intersectDist.y);
-
-    // The actual point where the ray exits the box.
-    const float3 boxExit = origin + boundsIntersect * direction;
-
-    if (!isOutwardsRay && intersectDist.z <= boundsIntersect)
+    // A nearly perpendicular ray can reach the bottom long before it crosses either side.
+    const float2 boxFarCorner = (cell + 1.0f) * boxStep;
+    const float2 sideDistances = pomBoxDistances(boxFarCorner - origin.xy, direction.xy, floatMax);
+    const float exitDistance = min(bottomDistance, min(sideDistances.x, sideDistances.y));
+    const float heightDistance = (height - origin.z) / direction.z;
+    float3 boxExit = origin + exitDistance * direction;
+    if (exitDistance == bottomDistance)
     {
-      // Hit the top of a box with an Inward ray.  
+      boxExit.z = 0.0f;
+    }
+
+    if (heightDistance <= exitDistance)
+    {
       if (level == 0)
       {
-        // When a single texel stretches across multiple on screen pixels, we intersect against a virtual mesh
-        // constructed from the height map.
-        // The virtual mesh needs to be water tight, and needs to be fully contained by the boxes of each mip
-        // level - meaning the max height in a pixel cannot be higher than the actual value of the pixel.  We also
-        // want this surface to be smooth, rather than being a series of boxes. Constructing this vitual surface
-        // as a quad where each vertex is at a corner of the box, and has a height equal to the minimum of the four
-        // surrounding pixels will meet those requirements, but does cut off a single pixel spike, and makes a
-        // single pixel pit have a flat bottom.
+        const float2 boxNearCorner = cell * boxStep;
+        const float2 boxEntranceDist = pomBoxDistances(boxNearCorner - origin.xy, direction.xy, 0.0f);
+        const float entryDistance = clamp(max(boxEntranceDist.x, boxEntranceDist.y), 0.0f, exitDistance);
+        const float3 boxEntrance = origin + entryDistance * direction;
 
-        // NOTE: I tried improving this algorithm by colliding against a series of 4 triangles, where each triangle 
-        // is made of the center pixel value combined with 2 box corners from the above approach.  This unfortunately
-        // causes smooth slops to turn jagged. It may be an improvement to use that approach only when the current
-        // pixel is the largest or smallest of all the neighbors, but that seemed too complex to be worth pursuing.
-        
-        // Calculate the point where the ray entered this box:
-        const float2 boxNearCorner = boxCenter - forwardHalfStep * boxSize;
-        const float2 boxEntranceDist = (boxNearCorner - origin.xy) / direction.xy;
-        const float3 boxEntrance = origin + max(0.0f, max(boxEntranceDist.x, boxEntranceDist.y)) * direction;
+        const float4 corners = pomGetPatchCorners(texture, sampler, boxCenter, boxStep, height, level, texcoordBounds);
+        iterations += 8; // Count the eight neighboring height samples.
 
-        const float2 forwardBoxStep = boxSize * forwardStep;
-        const float4 corners = pomGetPatchCorners(texture, sampler, boxCenter, forwardBoxStep, height, minMipLevel, texcoordBounds);
-        iterations += 8; // 8 texture lookups for the patch corners, count it as 8 iterations.
-
-        // Normalize the entrance and exit coords to a 0-1 space for lerping.
-        const float2 normalEntranceCoord = (boxEntrance.xy - boxNearCorner.xy) / forwardBoxStep;
-        const float2 normalExitCoord = (boxExit.xy - boxNearCorner.xy) / forwardBoxStep;
-
-        // We expect one coord of the normalized entrance and exit coords to be 0.  Lerping like this becomes a linear interpolation
-        // across the two corners the coord sits between.
-        const float entranceHeight = lerp(lerp(corners[0], corners[2], normalEntranceCoord.x), lerp(corners[1], corners[3], normalEntranceCoord.x), normalEntranceCoord.y);
-        const float exitHeight = lerp(corners[2], lerp(corners[1], corners[3], normalExitCoord.x), normalExitCoord.y);
-
-        // intersect the ray against that line segment. (2d line intersection works here)
-        const float frac = (boxEntrance.z - entranceHeight) / ((exitHeight - entranceHeight) - (boxExit.z - boxEntrance.z));
-        float3 interceptPos = boxEntrance + (boxExit - boxEntrance) * frac;
-        
-        if (entranceHeight > boxEntrance.z || (frac <= 1 && interceptPos.z <= height && frac >= 0)) {
-          // `entranceHeight > boxEntrance.z` return if ray is already under the surface at the near side of the box.
-          // `frac <= 1` reject all intersections past the far side of the box.
-          // `interceptPos.z <= maxGeoHeight` reject intersections that happen above the highest point of the surface in the box.
-          // `frac > 0` reject intersections that happened before the near side of the box.
-          interceptPos.xy = wrapTextureCoordinateIfBounded(interceptPos.xy, texcoordBounds);
-          return interceptPos;
+        // A flat patch intersects at the box top even if the entry rounds to the next texel.
+        if (all(corners == height))
+        {
+          const float2 uv = origin.xy + direction.xy * heightDistance;
+          return float3(wrapTextureCoordinateIfBounded(uv, texcoordBounds), height);
         }
-        // didn't hit the virtual surface, move to next box
+
+        // The ray can enter or leave inside the patch, not just on an edge.
+        const float entranceHeight = pomPatchHeight(corners, (boxEntrance.xy - boxNearCorner) * grid);
+        const float exitHeight = pomPatchHeight(corners, (boxExit.xy - boxNearCorner) * grid);
+
+        // Test the endpoints before interpolation. A rounded hit can lie just above the cell's maximum.
+        if (boxEntrance.z <= entranceHeight || boxExit.z <= exitHeight)
+        {
+          float3 hit = pomIntersectSegment(boxEntrance, boxExit, entranceHeight, exitHeight);
+          hit.xy = wrapTextureCoordinateIfBounded(hit.xy, texcoordBounds);
+          return hit;
+        }
       }
       else if (level == minMipLevel)
       {
-        // Hit the top of the box at the min mip level, but far enough away that the min mip level is > 0.
-        // Use a very simple linear interpolation between prev cell height at entrance, and current cell height at exit to get a collision.
-        const float frac = (curPos.z - prevHeight) / ((height - prevHeight) - (boxExit.z - curPos.z));
-        float3 minMipInterceptPos = curPos + (boxExit - curPos) * frac;
-        minMipInterceptPos.xy = wrapTextureCoordinateIfBounded(minMipInterceptPos.xy, texcoordBounds);
-        return minMipInterceptPos;
+        // Coarser mips approximate the patch with the previous and current cell heights.
+        float3 hit = prevHeight >= 0.0f && prevHeight != height
+          ? pomIntersectSegment(curPos, boxExit, prevHeight, height)
+          : float3(origin.xy + direction.xy * heightDistance, height);
+        hit.xy = wrapTextureCoordinateIfBounded(hit.xy, texcoordBounds);
+        return hit;
       }
-      else if (level > minMipLevel)
+      else
       {
-        // Proceed to z intersection and reduce mip.
-        curPos = origin + intersectDist.z * direction;
-        level = level - 1;
+        curPos = origin + heightDistance * direction;
+        --level;
         continue;
       }
-    } 
-    // intersected with sides of box
-    int nextLevel = min( numMipLevels - 1, level + 1);
-    // (note, ideally we would just use something like std::nextafterf on boundsIntersect)
-    const float3 nextPos = boxExit + direction * min(boxSize.x, boxSize.y) * 0.01f;
+    }
 
-    // Maybe don't move up level
-    float2 nextBoxSize = pomGetBoxSize(nextLevel, fullBoxSize);
-    if (any(pomGetBoxCorner(curPos.xy, nextBoxSize) != pomGetBoxCorner(nextPos.xy, nextBoxSize)))
+    // A non-power-of-two grid can round the crossing back into the same cell.
+    // Bias only the crossed axes. The next segment starts at the exact exit height.
+    const float floatEpsilon = 1.0f / (1u << 23);
+    const float2 across = boxFarCorner + directionSign * abs(boxFarCorner) * floatEpsilon;
+    const float3 nextPos = float3(select(sideDistances <= exitDistance, across, boxExit.xy), boxExit.z);
+
+    const uint nextLevel = min(lastMip, level + 1u);
+    const float2 nextGrid = pomGridSize(nextLevel, fullSize, directionSign);
+    if (any(floor(curPos.xy * nextGrid) != floor(nextPos.xy * nextGrid)))
     {
       level = nextLevel;
     }
@@ -282,19 +291,9 @@ float3 pomTraceRay(
     prevHeight = height;
   }
 
-  // Outwards rays can go past the top of the POM surface, so limit it to there.
-  if (curPos.z > 1)
-  {
-    float distToOne = (1.0f - origin.z) / direction.z;
-    float3 exitPos = origin + distToOne * direction;
-    exitPos.xy = wrapTextureCoordinateIfBounded(exitPos.xy, texcoordBounds);
-    return exitPos;
-  }
-
   curPos.xy = wrapTextureCoordinateIfBounded(curPos.xy, texcoordBounds);
   return curPos;
 }
-
 
 float pomSampleHeight(uint16_t idx, uint16_t samplerIndex, float2 texcoord, float4 texcoordBounds)
 {
@@ -2586,9 +2585,7 @@ SurfaceMaterialInteractionPSRSample opaqueSurfaceMaterialInteractionCalcPSRRefle
   const SurfaceMaterialInteractionLobeInformation lobeInformation =
     opaqueSurfaceMaterialInteractionGetLobeInformation(opaqueSurfaceMaterialInteraction);
 
-  // Note: Indicate reflection PSR should occur only if no diffuse lobe is present (to prevent
-  // the need to split paths) and if a specular dirac lobe is present.
-  // A glass panel's diffuse lobe is the interior behind the glass, which the diffuse layer approximation lights instead.
+  // A diffuse lobe normally needs a separate path. Glass panels light it as an interior instead.
   const bool isGlassPanel = (opaqueSurfaceMaterialInteraction.flags & OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL) != 0;
   if (
     (lobeInformation.diffuseReflectionPresent && !isGlassPanel) ||

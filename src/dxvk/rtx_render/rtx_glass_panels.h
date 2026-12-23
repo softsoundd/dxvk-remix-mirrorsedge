@@ -36,15 +36,14 @@ namespace dxvk {
 
   class DxvkContext;
 
-  // Distorts the mirror-like glass of materials tagged as glass panels (rtx.glassPanelTextures), and bakes the pane maps
-  // the distortion finds each pane by out of their roughness textures. See GlassPanels.md.
+  // Finds panes in the roughness textures of tagged materials and controls their reflections. See GlassPanels.md.
   class GlassPanels {
   public:
     RTX_OPTION("rtx.glassPanels", bool, enable, true,
-               "Distorts the reflections in the mirror-like glass of materials tagged as glass panels (rtx.glassPanelTextures), as real building glass does. "
-               "When off, those materials render as they are authored.");
+               "Distorts reflections pane by pane on tagged glass (rtx.glassPanelTextures) and allows mirror reflections "
+               "over a diffuse interior. When off, the usual opaque material rules apply.");
     RTX_OPTION_ARGS("rtx.glassPanels", float, strength, 1.0f,
-                    "Scales every distortion of glass panels at once. 0 renders them flat.",
+                    "Scales every pane distortion at once. Set to 0 for flat reflections without losing the interior.",
                     args.minValue = 0.0f, args.maxValue = 10.0f);
     RTX_OPTION_ARGS("rtx.glassPanels", float, roughnessThreshold, 0.05f,
                     "The perceptual roughness below which a glass panel material counts as glass. The panes are the areas of the roughness texture below it, "
@@ -80,7 +79,7 @@ namespace dxvk {
     RTX_OPTION("rtx.glassPanels", GlassPanelRollerWaveAxis, rollerWaveAxis, GlassPanelRollerWaveAxis::Horizontal,
                "Which way roller wave crests run across each pane. 0: Horizontal, 1: Vertical.");
     RTX_OPTION_ARGS("rtx.glassPanels", float, wavinessMilliradians, 0.5f,
-                    "The steepest slope of the slow, irregular warping of each pane, in milliradians.",
+                    "Controls the slope of the broad, irregular ripples on each pane, in milliradians.",
                     args.minValue = 0.0f, args.maxValue = 50.0f);
     RTX_OPTION_ARGS("rtx.glassPanels", float, wavinessScaleMeters, 1.5f,
                     "The size of the warps of the waviness, in meters.",

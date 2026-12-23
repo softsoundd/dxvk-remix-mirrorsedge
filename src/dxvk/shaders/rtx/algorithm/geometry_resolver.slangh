@@ -289,7 +289,7 @@ void geometryResolverStorePSRData(uvec2 pixelCoordinate, GbufferPSRData psrData,
 #endif
 }
 
-GbufferPSRData geometryResolverLoadPSRData(uvec2 pixelCoordinate, bool isTransmission)
+GbufferPSRData geometryResolverLoadPSRData(uvec2 pixelCoordinate, bool isTransmission, GeometryFlags flags)
 {
 #if GBUFFER_FEATURE_LEAN
   if (isTransmission)
@@ -304,7 +304,7 @@ GbufferPSRData geometryResolverLoadPSRData(uvec2 pixelCoordinate, bool isTransmi
     return loadTransmissionPSRData(pixelCoordinate);
   }
 
-  return loadReflectionPSRData(pixelCoordinate);
+  return loadReflectionPSRData(pixelCoordinate, flags.performPSTR);
 #endif
 }
 
@@ -2703,13 +2703,10 @@ void geometryResolverVertex(
   // Construct RNG
   RNG randomState = createRNG(geometryResolverState.pixelCoordinate, cb.frameIdx);
 
-  // Get PSR related flags and early out of PSR sampling
-
   const bool enablePSRR = GBUFFER_FEATURE_PSR_REPLACEMENT && cb.enablePSRR;
   const bool enablePSTR = GBUFFER_FEATURE_PSR_REPLACEMENT && cb.enablePSTR;
-  // pomEnablePSR defaults to false, as PSR does not account for POM, and regular bounce rays will currently give a more accurate result.
-  const bool pomEnablePSR = cb.pomEnablePSR;
-  // Note: Only sample from PSR if either PSRR or PSTR are enabled, the hit is not a separately traced viewmodel, and the surface does not have displacement. 
+
+  // Displaced surfaces opt in because the PSR ray starts on the mesh, not the height field.
   // The lean variant follows only transmission, which an opaque material never takes.
   const bool samplePSR =
     (enablePSRR || enablePSTR) &&
@@ -2717,7 +2714,7 @@ void geometryResolverVertex(
     !isRaytracedRenderTarget &&
     // NV-DXVK end
     !geometryResolverState.decalEncountered &&
-    (pomEnablePSR || !geometryResolverState.pomOpaqueSurfaceEncountered) &&
+    (cb.pomEnablePSR || !geometryResolverState.pomOpaqueSurfaceEncountered) &&
     !(GBUFFER_FEATURE_LEAN && rayInteraction.materialType == surfaceMaterialTypeOpaque);
   
   // Check if the first hit surface is eligible for PSRR or PSTR by sampling it
@@ -3175,7 +3172,7 @@ void geometryPSRResolverEvaluateContinuation(
     isLastBounce = geometryPSRResolverState.bounceIteration >= cb.pstrMaxBounces;
   }
 
-  // We currently don't support reflections off of POM
+  // Apply the same displacement rule at later bounces.
   if (!cb.pomEnablePSR && polymorphicSurfaceMaterialInteractionHasHeightTexture(polymorphicSurfaceMaterialInteraction))
   {
     shouldTerminate = true;
@@ -4925,7 +4922,6 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate, bool isTransmissionPSR) {
   geometryPSRResolverState.compactedCoordinate = u16vec2(compactedCoordinate);
   geometryPSRResolverState.bounceIteration = 0;
   geometryPSRResolverState.coneRadius = geometryResolverLoadPSRConeRadius(uvec2(pixelCoordinate));
-  geometryPSRResolverState.segmentHitDistance = 0;
   geometryPSRResolverState.segmentHitDistance = 0.0f;
   geometryPSRResolverState.continueResolving = true;
   geometryPSRResolverState.continuePSRResolving = true;
@@ -4935,7 +4931,7 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate, bool isTransmissionPSR) {
   geometryPSRResolverState.pomOpaqueSurfaceEncountered = false;
 
   const GbufferPSRData psrData =
-    geometryResolverLoadPSRData(uvec2(pixelCoordinate), isTransmissionPSR);
+    geometryResolverLoadPSRData(uvec2(pixelCoordinate), isTransmissionPSR, geometryFlags);
 
   unpackPSRData(psrData, geometryPSRResolverState);
 

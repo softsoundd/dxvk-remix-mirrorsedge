@@ -72,10 +72,13 @@ tests += exe
 foreach name, entry : {
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',
+  'pom_trace' : 'testPomTrace',
 }
+  # The POM test implements the texture interface in Slang's generated CPU prelude.
+  extension = name == 'pom_trace' ? '.h' : '.cpp'
   shader = custom_target(name + '_cpu',
     input : 'test_' + name + '.slang',
-    output : name + '_cpu.cpp',
+    output : name + '_cpu' + extension,
     depfile : name + '_cpu.d',
     command : [slang_compiler, '@INPUT@', '-I', shader_directory,
       '-I', rtxdi_include_path_string, '-I', rtxcr_include_path_string,

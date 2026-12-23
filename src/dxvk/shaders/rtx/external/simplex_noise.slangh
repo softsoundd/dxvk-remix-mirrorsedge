@@ -29,66 +29,59 @@
  *
  */
 
- #pragma once
+#pragma once
 
-// Generates values in R^3 in the range [-0.5, 0.5]
-vec3 simplexRandom(vec3 c) {
-  // Note: Modified to use Remix's superior hash-based noise algorithms. This assumes these functions are included
-  // before this file is included to work properly.
+// Uses the hash from rtx/utility/noise.slangh to give each vertex a gradient.
+vec3 simplexRandom(vec3 c)
+{
   return randomFloat3(asuint(c)) - vec3(0.5f);
 }
 
-// 3D Simplex Noise
-// Returns a noise value distributed within the range [-1, 1].
-float simplexNoise3D(vec3 p) {
-  /* skew constants for 3d simplex functions */
+// Returns a noise value in [-1, 1] and its gradient within the current tetrahedron.
+float simplexNoise3D(vec3 p, out vec3 gradient)
+{
   const float F3 = 0.3333333f;
   const float G3 = 0.1666667f;
+  const float normalization = 52.0f;
 
-  /* 1. find current tetrahedron T and it's four vertices */
-  /* s, s+i1, s+i2, s+1.0 - absolute skewed (integer) coordinates of T vertices */
-  /* x, x1, x2, x3 - unskewed coordinates of p relative to each of T vertices*/
-
-  /* calculate s and x */
+  // Find the cell in the skewed grid and the offset from its first vertex in the original space.
   const vec3 s = floor(p + dot(p, vec3(F3)));
   const vec3 x = p - s + dot(s, vec3(G3));
 
-  /* calculate i1 and i2 */
+  // The order of the three coordinates selects the tetrahedron within the cell.
   const vec3 e1 = step(vec3(0.0f), x - x.yzx);
   const vec3 e2 = 1.0f - e1.zxy;
   const vec3 i1 = e1 * e2;
-  // Note: Previously 1.0f - e1.zxy * (1.0f - e1), this form is simpler potentially?
   const vec3 i2 = min(e1 + e2, 1.0f);
   const vec3 i3 = vec3(1.0f);
 
-  /* x1, x2, x3 */
-  vec3 x1 = x - i1 + G3;
-  vec3 x2 = x - i2 + 2.0f * G3;
-  vec3 x3 = x - i3 + 3.0f * G3;
+  const vec3 x1 = x - i1 + G3;
+  const vec3 x2 = x - i2 + 2.0f * G3;
+  const vec3 x3 = x - i3 + 3.0f * G3;
 
-  /* 2. find four surflets and store them in d */
-  vec4 w, d;
+  // Each vertex contributes only within a squared distance of 0.6.
+  const vec4 distancesSquared = vec4(dot(x, x), dot(x1, x1), dot(x2, x2), dot(x3, x3));
+  const vec4 w = max(0.6f - distancesSquared, 0.0f);
 
-  /* calculate surflet weights */
-  w.x = dot(x, x);
-  w.y = dot(x1, x1);
-  w.z = dot(x2, x2);
-  w.w = dot(x3, x3);
+  const vec3 g0 = simplexRandom(s);
+  const vec3 g1 = simplexRandom(s + i1);
+  const vec3 g2 = simplexRandom(s + i2);
+  const vec3 g3 = simplexRandom(s + i3);
+  const vec4 d = vec4(dot(g0, x), dot(g1, x1), dot(g2, x2), dot(g3, x3));
 
-  /* w fades from 0.6 at the center of the surflet to 0.0 at the margin */
-  w = max(0.6f - w, 0.0f);
+  // Differentiate both factors of w^4 * dot(g, x). The gradient of w is -2x where w is positive.
+  const vec4 w2 = w * w;
+  const vec4 w4 = w2 * w2;
+  const vec4 dw = -8.0f * w2 * w * d;
+  gradient = normalization * (
+    w4.x * g0 + w4.y * g1 + w4.z * g2 + w4.w * g3 +
+    dw.x * x + dw.y * x1 + dw.z * x2 + dw.w * x3);
 
-  /* calculate surflet components */
-  d.x = dot(simplexRandom(s), x);
-  d.y = dot(simplexRandom(s + i1), x1);
-  d.z = dot(simplexRandom(s + i2), x2);
-  d.w = dot(simplexRandom(s + i3), x3);
+  return dot(d * w4, vec4(normalization));
+}
 
-  /* multiply d by w^4 */
-  w *= w;
-  w *= w;
-  d *= w;
-
-  /* 3. return the sum of the four surflets */
-  return dot(d, vec4(52.0f));
+float simplexNoise3D(vec3 p)
+{
+  vec3 gradient;
+  return simplexNoise3D(p, gradient);
 }

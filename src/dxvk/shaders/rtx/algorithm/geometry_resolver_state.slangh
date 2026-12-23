@@ -342,10 +342,10 @@ struct GeometryPSRResolverState : IBasePayloadState
     set { _compactedCoordinate = newValue; }
   }
 
-  // Surfaces created from gbuffer may not be valid (i.e. if this pixel was a ray miss)
+  // The GBuffer stores infinity for a miss. A continuation needs a finite origin.
   property bool isValid
   {
-    get { return all(!isinf(origin)); }
+    get { return isValidValue(origin); }
   }
 
   // Passthrough accessors
@@ -610,18 +610,23 @@ void storeReflectionPSRData(GbufferPSRData psrData, uint2 pixelCoordinate)
   ReflectionPSRData2[pixelCoordinate] = uint2(psrData.attenuation, psrData.mediumMaterialIndexAndGeometryFlags);
 }
 
-GbufferPSRData loadReflectionPSRData(uint2 pixelCoordinate)
+GbufferPSRData loadReflectionPSRData(uint2 pixelCoordinate, bool hasTransmission)
 {
-  uint4 data0 = asuint(aliasedData0.ReflectionPSRData0[pixelCoordinate]);
-  uint2 data1 = ReflectionPSRData1[pixelCoordinate];
-  uint2 data2 = ReflectionPSRData2[pixelCoordinate];
+  const uint4 data0 = asuint(aliasedData0.ReflectionPSRData0[pixelCoordinate]);
+  const uint2 data1 = ReflectionPSRData1[pixelCoordinate];
+  const uint2 data2 = ReflectionPSRData2[pixelCoordinate];
 
-  // Clear the PSR data to prevent storing NaNs in these aliased resources
-  // The compacted GBuffer's slots alias the dense world position, the alpha blend radiance and the composite output,
-  // and each of those is rewritten before it is read.
+  // Under compaction, the passes that reuse these slots overwrite them before reading them.
   if (cb.sparseRenderingArgs.mode == SparseRenderingMode::Off)
   {
-    aliasedData0.ReflectionPSRData0[pixelCoordinate] = 0;
+    // A reflection alone overwrites the world position on both hits and misses.
+    // A split path leaves that write to transmission, which can have an invalid origin.
+    if (hasTransmission || !isValidValue(asfloat(data0.xyz)))
+    {
+      aliasedData0.ReflectionPSRData0[pixelCoordinate] = 0;
+    }
+
+    // The lighting buffers that share these slots can interpret the payload bits as NaNs.
     ReflectionPSRData1[pixelCoordinate] = 0;
     ReflectionPSRData2[pixelCoordinate] = 0;
   }

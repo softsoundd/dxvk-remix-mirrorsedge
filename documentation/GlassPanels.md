@@ -10,6 +10,8 @@ Glass Panels works on opaque Remix materials whose glass is near-zero roughness 
 
 Mirror reflections (PSR) need a perceptual roughness of about 0.03 or less, so the effect is strongest there. Translucent materials are not affected.
 
+With parallax occlusion mapping (POM) active, displaced glass also needs `rtx.displacement.enablePSR` for mirror reflections. POM moves the material samples, but the reflected ray starts on the mesh. Raised trim in the same height map cannot block it.
+
 Tag a material in the developer menu's texture list with the **Glass Panels** category, which writes its hash to `rtx.glassPanelTextures`. Replacement meshes can also carry `remix_category:glass_panels`, and the Remix API has `REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS`.
 
 ### Reflection strength and interior
@@ -29,8 +31,8 @@ Real glass reflects about 8% head-on as a single pane, 12–15% as clear double 
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `rtx.glassPanels.enable` | True | Turns the distortion on and off. |
-| `rtx.glassPanels.strength` | 1 | Scales every distortion at once. |
+| `rtx.glassPanels.enable` | True | Enables pane distortion and mirror reflections over a diffuse interior. |
+| `rtx.glassPanels.strength` | 1 | Scales every distortion at once. Set it to 0 to check flat reflections without losing the interior. |
 | `rtx.glassPanels.roughnessThreshold` | 0.05 | The roughness below which the material counts as glass. The distortion fades in below it, and fully applies below half of it. |
 | `rtx.glassPanels.pillowDepthMillimeters` | 2 | How far the middle of each pane bows. |
 | `rtx.glassPanels.pillowOutwardFraction` | 0.5 | The share of panes that bow outwards. |
@@ -38,8 +40,8 @@ Real glass reflects about 8% head-on as a single pane, 12–15% as clear double 
 | `rtx.glassPanels.rollerWaveAmplitudeMillimeters` | 0.05 | The height of the roller waves. |
 | `rtx.glassPanels.rollerWaveLengthMeters` | 0.3 | The distance between roller wave crests. |
 | `rtx.glassPanels.rollerWaveAxis` | Horizontal | Which way the crests run. |
-| `rtx.glassPanels.wavinessMilliradians` | 0.5 | The steepest slope of the slow, irregular warping. |
-| `rtx.glassPanels.wavinessScaleMeters` | 1.5 | The size of those warps. |
+| `rtx.glassPanels.wavinessMilliradians` | 0.5 | Scales the slope of the broad, irregular ripples on each pane. |
+| `rtx.glassPanels.wavinessScaleMeters` | 1.5 | The size of those ripples. |
 | `rtx.glassPanels.interiorBrightness` | 1 | Scales the brightness of the interior seen through the glass. |
 | `rtx.glassPanels.paneMapResolution` | 512 | The resolution panes are found at. Raise it when thin frames do not separate panes. |
 | `rtx.glassPanels.speckSize` | 16 | The size, in pane map texels, up to which rough specks and scratches inside the glass count as glass instead of splitting their pane. |
@@ -52,12 +54,15 @@ The **Glass Panels: Pane IDs** debug view shows a random color for each pane, sc
 
 Each bake logs a line starting with `[RTX-GlassPanels] Baked`, with the pane map's size and the roughness texture's hash. The developer menu section counts the pane maps, their memory and the bakes still waiting.
 
+For displaced glass, check the same head-on view before and after moving close to the pane. The closer view can load a finer height mip, so the trace can end at a different quadtree level when you back away. To isolate the height trace, compare **Quadtree POM** with **Raymarched POM** while leaving PSR and Glass Panels on.
+
 Common problems:
 
+- A bright seam across a frame can appear when POM moves a texture sample past the edge of a trim sheet. If the material tiles horizontally but not vertically, set **Wrap Mode V** to **Clamp** and leave **Wrap Mode U** on **Repeat**. Check other uses of the material before changing its wrap mode.
 - A pane that shows several colors, often as thin lines through a black dot, is split by rough specks or scratches in the roughness texture, which then count as frames. Raise `rtx.glassPanels.speckSize` above the specks' size, raise the roughness threshold above their roughness, or clean the roughness texture. The dots themselves stay black, because the glass is rough there.
 - Two panes that share a color are separated by a frame thinner than one pane map texel. Raise `rtx.glassPanels.paneMapResolution`.
 - A mirror reflection that turns smudged where the glass has a diffuse color belongs to a material that is not tagged, or `rtx.glassPanels.enable` is off. Emissive glass also loses its mirror reflections.
-- Glass that stays black is at least as rough as the roughness threshold, or its pane map has not been baked yet. A pane map bakes once its roughness texture has streamed in, at most 120 frames after its material first appears.
+- Black areas in the pane debug views have no distortion. Check the roughness threshold, the distortion strength and whether the pane map has finished baking.
 
 ## How it works
 
@@ -115,7 +120,7 @@ Static draws on the preserve path keep their material without calling `createSur
   - Bow: `depth * 16s²(1-s)² * 16t²(1-t)²`, the deflection of a plate clamped at its edges. It is level at the frame and at the middle, and steepest about a fifth of the way in. Depth varies from half to full per pane, and its sign is random by `pillowOutwardFraction`.
   - Tilt: a constant random slope per pane, up to `paneTilt` along each axis.
   - Roller waves: `amplitude * sin(2πx / wavelength + phase)` along the pane axis nearest vertical for horizontal crests (`cb.isZUp` picks the up axis), with a random phase per pane.
-  - Waviness: the gradient of simplex noise over the pane, offset per pane, scaled so its steepest slope is near `waviness`.
+  - Waviness: `simplexNoise3D` computes the gradient from the four vertices of the noise cell. Each pane samples a different slice of the field. Half the X and Y derivatives times `waviness` give the slopes along U and V.
 - **Fades.** A border fade spans about two pane map texels inside each frame, which hides where the pane map and the full-resolution roughness disagree. Each component also fades out between 4 and 2 pixel footprints (`2 * coneRadius`) across, so it does not shimmer at a distance. A component that has faded out, or whose option is 0, is skipped, which spares distant hits and secondary bounces most of the cost.
 - **Result.** The normal tilts by the summed slopes along the surface's U and V directions, made orthogonal to the normal, times the glass weight and border fade.
 

@@ -257,15 +257,12 @@ GlassPanelEvaluation glassPanelEvaluate(
 
   if (wavinessFade > 0.0f)
   {
-    // Simplex noise changes by at most about 2 per unit, so half its gradient keeps the steepest slope near the waviness.
+    // Each pane samples a different slice of the noise field. Only the in-plane slopes tilt the glass.
     const vec3 noiseOffset = 1024.0f * randomFloat3(paneKey.xyz ^ (paneKey.w + 6u));
     const vec3 noisePosition = vec3(coordinates * paneLength / args.wavinessScale, 0.0f) + noiseOffset;
-    const float noiseStep = 0.05f;
-    const float noiseAtHit = simplexNoise3D(noisePosition);
-    const vec2 noiseGradient = vec2(
-      simplexNoise3D(noisePosition + vec3(noiseStep, 0.0f, 0.0f)) - noiseAtHit,
-      simplexNoise3D(noisePosition + vec3(0.0f, noiseStep, 0.0f)) - noiseAtHit) / noiseStep;
-    slope += 0.5f * args.waviness * noiseGradient * wavinessFade;
+    vec3 noiseGradient;
+    simplexNoise3D(noisePosition, noiseGradient);
+    slope += 0.5f * args.waviness * noiseGradient.xy * wavinessFade;
   }
 
   evaluation.slope = slope;
