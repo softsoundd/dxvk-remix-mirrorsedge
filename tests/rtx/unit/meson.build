@@ -552,7 +552,8 @@ tests += exe
 
 exe = executable('test_sky_transforms_gpu', files('test_sky_transforms_gpu.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_sky_transforms_gpu', exe, env: test_env, suite: 'gpu', timeout: 60)
+test('test_sky_transforms_gpu', exe, env: test_env, suite: 'gpu', timeout: 60,
+  depends: package_shaders ? [shader_package_copy] : [])
 tests += exe
 
 alias_target('unit_tests', tests)

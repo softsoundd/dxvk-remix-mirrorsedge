@@ -31,10 +31,10 @@ A candidate whose checksum does not match is skipped with a warning in the log. 
 
 ### Extracting or Stripping an Embedded Package
 
-`scripts-common/shader_package_resource.py` extracts the embedded package from a DLL, and optionally strips it from the DLL.
+`scripts-common/shader_package_extractor.py` extracts the embedded package from a DLL and can also strip it from the DLL.
 
 ```
-python scripts-common/shader_package_resource.py <dll> [-o OUTPUT] [-s] [--no-extract]
+python scripts-common/shader_package_extractor.py <dll> [-o OUTPUT] [-s] [--no-extract]
 ```
 
 - By default the package is written as `rtx_shaders.dat` next to the DLL, where Remix finds it in step 3 above. Running the script with `-s` therefore turns a DLL with an embedded package into a DLL plus a separate package file.
@@ -65,11 +65,13 @@ The `rtx_shaders` custom target in `src/dxvk/meson.build` runs `scripts-common/c
 
 1. Compiles each shader to `.spv` and runs `spirv-opt` with the minification flags.
 2. Writes an empty header for each shader, so that the `#include` lines in the C++ sources still resolve.
-3. Packs all `.spv` files with `external/rtxio/bin/x64/RtxIoResourcePackager.exe` into an RTX IO asset package. Each asset is named after its `.spv` file, and blobs are stored uncompressed (`-c 0`).
+3. Packs the `.spv` files declared by the current shader sources and variant matrices with `external/rtxio/bin/x64/RtxIoResourcePackager.exe`. Each asset is named after its `.spv` file, and blobs are stored uncompressed (`-c 0`).
 4. Compresses the package with `external/shader_blob_compress`, when compression is enabled and the tool exists. Otherwise the uncompressed package is the final file.
 5. Writes `rtx_shaders.h` with `kShaderPackageName`, the uncompressed size `kShaderPackageSize`, and `kShaderPackageCrc32`, the CRC32 of the final file. The header is only rewritten when its contents change, which avoids needless C++ rebuilds.
 
-The target is `build_always_stale`, and the script decides itself what to rebuild. It records the header mode in `rtx_shaders/.header_mode` and the compression mode in `rtx_shaders.dat.mode`. When either mode changes, it deletes the outputs that do not carry over.
+The target is `build_always_stale`. The script records the header mode in `rtx_shaders/.header_mode` and the compression mode in `rtx_shaders.dat.mode`. When either mode changes, it deletes the outputs that do not carry over.
+
+For incremental builds the packager's input list is `rtx_shaders.dat.pkg.list.txt` with compression or `rtx_shaders.dat.list.txt` without it. The list includes up-to-date shaders but excludes loose binaries left by renamed or removed variants. A change to the list triggers repackaging even when no remaining shader needs recompiling.
 
 ### Compression Format
 
@@ -93,5 +95,5 @@ An uncompressed package is read in place from the resource or from a memory-mapp
 
 - `enable_shader_debug_info` builds compile an extra set of shaders with debug info into `src/dxvk/rtx_shaders_debug`. Those are never packaged. `ShaderManager::loadDebugSpirv` replaces the packaged code with them per shader.
 - Runtime shader recompilation writes loose `.spv` files and does not touch the package.
-- Unit tests that link `dxvk` statically have no embedded resource. `tests/rtx/unit/meson.build` copies `rtx_shaders.dat` next to the test executables, where step 3 finds it.
+- Unit tests that link `dxvk` statically have no embedded resource. When building individual tests with Ninja, include the `tests/rtx/unit/rtx_shaders.dat` target before running `meson test --no-rebuild`. Otherwise the test can find an older package with a different checksum.
 - Test shaders that are not part of the package define `RTX_TEST_SHADER_SOURCE_FORCE_EMBED`, which keeps their code compiled in.

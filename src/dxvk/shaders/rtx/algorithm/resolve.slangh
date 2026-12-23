@@ -410,7 +410,7 @@ float resolveVertex<T: IBasePayloadState>(
   surface = surfaces[uint(rayInteraction.surfaceIndex)]; 
 
   bool computePreviousTextureBasis = false;
-  if (computeRenderTargetMotion && cb.enableRaytracedRenderTarget && rayInteraction.materialType == surfaceMaterialTypeOpaque)
+  if (computeRenderTargetMotion && surfaceRenderTargetsEnabled() && rayInteraction.materialType == surfaceMaterialTypeOpaque)
   {
     const OpaqueSurfaceMaterial material = opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex]);
     computePreviousTextureBasis = (material.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET) != 0;
@@ -479,7 +479,7 @@ float resolveVertex<T: IBasePayloadState>(
     // A fully opaque hit needs no texture samples. Its zeroed interaction lets the guide project the mesh without displacement.
     // A raytraced render target still evaluates opacity because a transparent camera surface continues the resolve.
     if (surface.isFullyOpaque &&
-        !(cb.enableRaytracedRenderTarget && (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)))
+        !(surfaceRenderTargetsEnabled() && (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)))
     {
       polymorphicSurfaceMaterialInteraction = (PolymorphicSurfaceMaterialInteraction)0;
       polymorphicSurfaceMaterialInteraction.type = surfaceMaterialTypeOpaque;
@@ -522,7 +522,7 @@ float resolveVertex<T: IBasePayloadState>(
     // Raytraced Render Target
     // If we hit a surface that has a render target texture bound then get the associated camera index and
     // the texture coordinates of the surface we hit
-    if (cb.enableRaytracedRenderTarget && opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)
+    if (surfaceRenderTargetsEnabled() && opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET)
     {
       // NV-DXVK start: Transparent camera surfaces contribute neither image nor light.
       if (opaqueSurfaceMaterialInteraction.opacity <= 0.0f)

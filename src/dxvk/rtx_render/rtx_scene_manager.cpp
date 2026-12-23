@@ -264,6 +264,11 @@ namespace dxvk {
     return m_gpuResidentScene != nullptr ? 1 : m_activePOMCount;
   }
 
+  // The GPU-resident scene bypasses the material table, so keep the general resolver for it.
+  bool SceneManager::hasRayPortalMaterials() const {
+    return m_gpuResidentScene != nullptr || m_hasRayPortalMaterials;
+  }
+
   // The GPU-resident scene does not count thin-opaque materials, so their resources are always allocated.
   bool SceneManager::isThinOpaqueMaterialExist() const {
     return m_gpuResidentScene != nullptr || m_thinOpaqueCount > 0;
@@ -455,6 +460,7 @@ namespace dxvk {
 
     // Now safe to clear material caches; all ref counts have been released.
     m_surfaceMaterialCache.clear();
+    m_hasRayPortalMaterials = false;
     m_surfaceMaterialExtensionCache.clear();
     m_lightManager.clear();
     m_graphManager.clear();
@@ -3825,6 +3831,9 @@ namespace dxvk {
       startInMediumStateChanged ||
       sludgeWaterStateChanged;
     if (updateSurfaceMaterials) {
+      // Frames that reuse the uploaded table also reuse its portal flag.
+      m_hasRayPortalMaterials = false;
+
       DxvkBufferCreateInfo matInfo;
       matInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
         | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
@@ -3867,6 +3876,7 @@ namespace dxvk {
           } else {
             assert(surf.surfaceMaterialIndex < m_surfaceMaterialCache.getObjectTable().size());
             auto&& surfaceMaterial = m_surfaceMaterialCache.getObjectTable()[surf.surfaceMaterialIndex];
+            m_hasRayPortalMaterials |= surfaceMaterial.getType() == RtSurfaceMaterialType::RayPortal;
             surfaceMaterial.writeGPUData(surfaceMaterialsGPUData.data(), dataOffset, surfaceIndex);
           }
           surfaceIndex++;

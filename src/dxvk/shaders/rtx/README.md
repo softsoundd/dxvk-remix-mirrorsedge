@@ -298,6 +298,12 @@ Algorithms are generally functions which implement commonly used algorithms for 
 - Integrator - Samples lights at the first hit and follows indirect paths through the scene. At secondary hits, the [indirect integrator](algorithm/integrator_indirect.slangh) can weigh a cached emissive triangle against a light sample before tracing a shadow ray. A sample retained across geometry changes can still light the hit without feeding its stale triangle ID back into the cache.
 - Volume Integrator - Froxel radiance cache integration logic, handles next event estimation on froxel grid cells.
 
+#### Primary ray resolution
+
+The [geometry resolver](algorithm/geometry_resolver.slangh) accumulates layers in `GeometryResolverState`. Each call to `resolvePrimarySegment` replaces the local `PrimaryRayResult`. RayQuery calls `geometryResolverFinish` after the loop so neighboring pixels finish together even if they crossed different numbers of layers. TraceRay finishes in the closest-hit or miss shader to keep the result out of the ray payload.
+
+In the [compute shader matrix](pass/gbuffer/gbuffer_rayquery.comp.slang), the radiance cache determines what `psr_specialized` means. Without a cache, PSR Prepare reads the first hit from the G-buffer. NRC and SHaRC need the integration surface immediately, so their specialized variants sample PSR inline. [DxvkPathtracerGbuffer::selectPSRMode](../../rtx_render/rtx_pathtracer_gbuffer.cpp) restricts those variants to dense rendering with separate unordered geometry and no portals, eye shading or raytraced camera surfaces. Debug views and first-hit image requests use the debug variant.
+
 ### Pass
 
 Passes are actual ray tracing or compute passes which invoke algorithms or perform other functions and make up the rendering pipeline. Typically they also are responsible for the various inputs and outputs a compute shader may be responsible to read or write data to. A list of the current passes in general order of execution is as follows:

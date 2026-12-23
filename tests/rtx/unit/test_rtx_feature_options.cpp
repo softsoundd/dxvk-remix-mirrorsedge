@@ -24,6 +24,7 @@
 #include <iostream>
 
 #include "../../../src/dxvk/rtx_render/rtx_option_manager.h"
+#include "../../../src/dxvk/rtx_render/rtx_pathtracer_gbuffer.h"
 #include "../../../src/dxvk/rtx_render/rtx_resources.h"
 #include "../../test_utils.h"
 
@@ -70,6 +71,46 @@ namespace dxvk {
       RtxOptionManager::applyPendingValues(nullptr, false);
       std::cout << "AOV requests preserve user settings: PASSED" << std::endl;
     }
+
+    void testGbufferPSRMode() {
+      using Mode = DxvkPathtracerGbuffer::PSRMode;
+      RaytraceArgs args = {};
+      const auto check = [&args](Mode uncached, Mode cached, const char* message, bool hasPortals = false) {
+        require(DxvkPathtracerGbuffer::selectPSRMode(args, false, hasPortals) == uncached &&
+                DxvkPathtracerGbuffer::selectPSRMode(args, true, hasPortals) == cached, message);
+      };
+
+      args.enableSeparateUnorderedApproximations = true;
+      check(Mode::Disabled, Mode::Disabled, "PSR must be off without either lobe");
+
+      args.enablePSRR = true;
+      check(Mode::Prepare, Mode::DenseInline, "Only uncached rays can defer PSR");
+      args.enablePSRR = false;
+      args.enablePSTR = true;
+      check(Mode::Prepare, Mode::DenseInline, "Transmission alone can use the dense shader");
+      args.waterSimArgs.enable = true;
+      check(Mode::Inline, Mode::DenseInline, "Water refraction must sample inline");
+      args.waterSimArgs.enable = false;
+
+      args.enablePSRR = true;
+      check(Mode::Prepare, Mode::DenseInline, "Both PSR lobes can use the dense shader");
+      check(Mode::Prepare, Mode::Inline, "An unpaired portal still needs its mask shaded", /* hasPortals = */ true);
+      args.eyeArgs.enableEyes = true;
+      check(Mode::Prepare, Mode::Inline, "Eye shading rules out the dense shader");
+      args.eyeArgs.enableEyes = false;
+      args.enableSeparateUnorderedApproximations = false;
+      check(Mode::Prepare, Mode::Inline, "The dense shader needs a separate unordered scene");
+      args.enableSeparateUnorderedApproximations = true;
+
+      args.enableRaytracedRenderTarget = true;
+      check(Mode::Inline, Mode::Inline, "Camera surfaces need their own payload");
+      args.enableRaytracedRenderTarget = false;
+      for (const auto mode : { SparseRenderingMode::Uniform, SparseRenderingMode::Importance }) {
+        args.sparseRenderingArgs.mode = mode;
+        check(Mode::Inline, Mode::Inline, "Inactive pixels have no GBuffer material");
+      }
+      std::cout << "GBuffer PSR mode selection: PASSED" << std::endl;
+    }
   }
 }
 
@@ -80,6 +121,7 @@ int main() {
     dxvk::RtxOptionManager::markOptionsWithCallbacksDirty();
     dxvk::RtxOptionManager::applyPendingValues(nullptr, true);
     dxvk::testAovRequestsPreserveUserOptions();
+    dxvk::testGbufferPSRMode();
   } catch (const dxvk::DxvkError& error) {
     std::cerr << "TEST FAILED: " << error.message() << std::endl;
     return -1;

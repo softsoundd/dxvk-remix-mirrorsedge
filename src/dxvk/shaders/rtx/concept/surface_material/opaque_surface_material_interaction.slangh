@@ -1152,12 +1152,12 @@ bool opaqueSurfaceMaterialParticlePathSupported(OpaqueSurfaceMaterial opaqueSurf
   pomActive = cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement();
 #endif
 
-  const bool isRaytracedRenderTarget = cb.enableRaytracedRenderTarget &&
+  const bool isRaytracedRenderTarget = surfaceRenderTargetsEnabled() &&
     (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET);
 
   const bool dissolves = !surface.isFullyOpaque && uint(surface.alphaBlendDissolve) != uint(AlphaBlendDissolve::None);
 
-  return !pomActive && !(cb.eyeArgs.enableEyes && surface.isEye) && !isRaytracedRenderTarget && !dissolves;
+  return !pomActive && !(surfaceEyeShadingEnabled() && surface.isEye) && !isRaytracedRenderTarget && !dissolves;
 }
 
 struct OpaqueSurfaceMaterialParticleSamples
@@ -1228,7 +1228,7 @@ void opaqueSurfaceMaterialParticleResolve(
     opacity = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_IS_THIN_FILM_THICKNESS) ? float(1.0f) : samples.albedoOpacity.a;
   }
 
-#if defined(RAY_TRACING_PRIMARY_RAY)
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_DENSE_INLINE)
   if (cb.debugView == DEBUG_VIEW_RAW_ALBEDO)
   {
     storeInDebugView(getDispatchRaysIndex().xy, albedo.xyz);
@@ -1389,7 +1389,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     opaqueSurfaceMaterialBakeSpaceTextureInteraction(bakeSpace, MASK_LAYER_MATERIAL_BAKE_EMISSIVE, surfaceInteraction, bakeInteraction);
 
   // NV-DXVK start: Trace the camera image while preserving the raster fallback and authored masks.
-  const bool isRaytracedRenderTarget = cb.enableRaytracedRenderTarget &&
+  const bool isRaytracedRenderTarget = surfaceRenderTargetsEnabled() &&
     (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET);
   const bool useCameraTexture = isRaytracedRenderTarget &&
     (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALBEDO_IS_RENDER_TARGET);
@@ -1482,7 +1482,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     }
   }
 
-#if defined(RAY_TRACING_PRIMARY_RAY)
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_DENSE_INLINE)
   if (cb.debugView == DEBUG_VIEW_RAW_ALBEDO) 
   {
     storeInDebugView(getDispatchRaysIndex().xy, albedo.xyz);
@@ -1492,9 +1492,10 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   {
     storeColorOverlayedWithTextureResolutionCheckersInDebugView(albedo.xyz, opaqueSurfaceMaterial.albedoOpacityTextureIndex, albedoInteraction);
   } 
+#endif
 
+#if defined(RAY_TRACING_PRIMARY_RAY)
   storeSamplerFeedback(opaqueSurfaceMaterial.samplerFeedbackStamp, surfaceInteraction);
-
 #endif
 
   vec4 tFactor = unorm4x8ToFloat4x32(surface.tFactor).bgra;
@@ -1721,7 +1722,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     normal = normalize(mul(transpose(worldToTangent), flowedTangentNormal));
   }
   
-#if defined(RAY_TRACING_PRIMARY_RAY)
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_DENSE_INLINE)
   if (cb.debugView == DEBUG_VIEW_OPAQUE_NORMAL_RESOLUTION_CHECKERS) 
   {
     storeColorOverlayedWithTextureResolutionCheckersInDebugView(normal, opaqueSurfaceMaterial.normalTextureIndex, normalInteraction);
@@ -1745,7 +1746,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     roughness = mix(roughness, flow.roughness, flow.mask);
   }
 
-#if defined(RAY_TRACING_PRIMARY_RAY)
+#if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_DENSE_INLINE)
   if (cb.debugView == DEBUG_VIEW_OPAQUE_ROUGHNESS_RESOLUTION_CHECKERS) 
   {
     storeColorOverlayedWithTextureResolutionCheckersInDebugView(roughness.xxx, opaqueSurfaceMaterial.roughnessTextureIndex, roughnessInteraction);
@@ -1844,7 +1845,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialInteraction.dlssControlMask = opaqueSurfaceMaterial.dlssControlMask;
 
   // For an eye, load a secondary texture (iris) and blend on top of primary texture (whites)
-  if (cb.eyeArgs.enableEyes && surface.isEye)
+  if (surfaceEyeShadingEnabled() && surface.isEye)
   {
     const EyeData eye = eyes[surface.eyeDataIndex];
     vec2 irisParallaxOffset;

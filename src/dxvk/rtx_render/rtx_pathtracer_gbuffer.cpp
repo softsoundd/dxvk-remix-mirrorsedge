@@ -80,6 +80,7 @@
 #include "dxvk_scoped_annotation.h"
 #include "rtx_context.h"
 #include "rtx_opacity_micromap_manager.h"
+#include "rtx_scene_manager.h"
 #include "rtx_sparse_rendering.h"
 
 namespace dxvk {
@@ -246,7 +247,7 @@ namespace dxvk {
 
     static_assert(RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_NO_PSR == 0u);
     static_assert(RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_INLINE == 4u);
-    static_assert(RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_PREPARE == 8u);
+    static_assert(RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_SPECIALIZED == 8u);
     static_assert(RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_DEBUG == 10u);
 
     constexpr uint32_t getGbufferFeatureVariantKey(
@@ -330,33 +331,34 @@ namespace dxvk {
         (stochasticAlphaEnabled ? kGbufferRayQueryFeatureStochasticAlpha : 0u);
     }
 
-    constexpr uint32_t getGbufferRayQueryPSRPrepareFeatureMask(
-      const uint32_t featureMask) {
-      return (featureMask & kGbufferRayQueryFeatureStochasticAlpha) >> 1u;
+    // An unpaired portal still needs its mask shaded even though it cannot teleport the ray.
+    bool needsPortalResolver(RtxContext& ctx, const RaytraceArgs& args) {
+      return !RtxOptions::rayPortalModelTextureHashes().empty() ||
+        args.numActiveRayPortals || ctx.getSceneManager().hasRayPortalMaterials();
     }
 
     constexpr uint32_t selectGbufferRayQueryFeatureVariant(
       const bool debugViewEnabled,
       const bool objectPickingEnabled,
-      const bool psrEnabled,
-      const bool usePSRPrepare,
+      const DxvkPathtracerGbuffer::PSRMode psrMode,
       const bool raytracedRenderTargetEnabled,
       const bool stochasticAlphaEnabled) {
+      using PSRMode = DxvkPathtracerGbuffer::PSRMode;
+
       if (debugViewEnabled || objectPickingEnabled) {
         return RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_DEBUG;
       }
 
-      const uint32_t featureMask = getGbufferRayQueryFeatureMask(
-        raytracedRenderTargetEnabled,
-        stochasticAlphaEnabled);
-
-      if (!psrEnabled) {
-        return RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_NO_PSR + featureMask;
+      // The radiance cache axis distinguishes dense inline sampling from PSR Prepare.
+      if (psrMode == PSRMode::DenseInline || psrMode == PSRMode::Prepare) {
+        return stochasticAlphaEnabled
+          ? RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_SPECIALIZED_STOCHASTIC_ALPHA
+          : RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_SPECIALIZED;
       }
 
-      if (usePSRPrepare) {
-        return RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_PREPARE +
-          getGbufferRayQueryPSRPrepareFeatureMask(featureMask);
+      const uint32_t featureMask = getGbufferRayQueryFeatureMask(raytracedRenderTargetEnabled, stochasticAlphaEnabled);
+      if (psrMode == PSRMode::Disabled) {
+        return RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_NO_PSR + featureMask;
       }
 
       return RTX_SHADER_VARIANT_MATRIX_GBUFFER_RAYQUERY_FEATURES_PSR_INLINE + featureMask;
@@ -527,7 +529,7 @@ namespace dxvk {
         return;
       }
 
-      // Scene content changes the raytraced render target and stochastic alpha bits, so any variant can be selected.
+      // Scene content can change the feature variant from one frame to the next.
       for (uint32_t featureVariant = 0; featureVariant < kGbufferRayQueryFeatureVariantCount; featureVariant++) {
         for (int32_t isPSRPass = 1; isPSRPass >= 0; isPSRPass--) {
           getGbufferRayQueryComputeShader(getGbufferRayQueryVariantKey(featureVariant, isPSRPass, false, false, wboitEnabled));
@@ -639,7 +641,7 @@ namespace dxvk {
     const bool isShaderExecutionReorderingSupported = 
       RtxContext::checkIsShaderExecutionReorderingSupported(*m_device) && 
       RtxOptions::isShaderExecutionReorderingInPathtracerGbufferEnabled();
-    const bool portalsEnabled = RtxOptions::rayPortalModelTextureHashes().size() > 0;
+    const bool portalsEnabled = !RtxOptions::rayPortalModelTextureHashes().empty() || SceneManager::gpuResidentScene();
 
     if (RtxOptions::Shader::prewarmAllVariants()) {
       const uint32_t featureVariants[] = {
@@ -653,7 +655,8 @@ namespace dxvk {
         for (int32_t isPSRPass = 1; isPSRPass >= 0; isPSRPass--) {
           for (int32_t nrcEnabled = isNrcSupported; nrcEnabled >= 0; nrcEnabled--) {
             for (int32_t wboitEnabled = 1; wboitEnabled >= 0; wboitEnabled--) {
-              for (int32_t includePortals = portalsEnabled; includePortals >= 0; includePortals--) {
+              // Replacement materials can introduce portals without any configured portal hashes.
+              for (int32_t includePortals = 1; includePortals >= 0; includePortals--) {
                 for (int32_t useRayQuery = 1; useRayQuery >= 0; useRayQuery--) {
                   for (int32_t serEnabled = isShaderExecutionReorderingSupported; serEnabled >= 0; serEnabled--) {
                     for (int32_t ommEnabled = isOpacityMicromapSupported; ommEnabled >= 0; ommEnabled--) {
@@ -671,8 +674,6 @@ namespace dxvk {
       }
 
       prewarmGbufferRayQueryComputeShaders(true, isNrcSupported, isSharcSupported, false);
-      getGbufferPSRPrepareComputeShader();
-      prewarmGbufferDecalPrepareComputeShaders();
     } else {
       // Note: The getters for these SER/OMM enabled flags also check if SER/OMMs are supported, so we do not need to check for that manually.
       const bool serEnabled = RtxOptions::isShaderExecutionReorderingInPathtracerGbufferEnabled();
@@ -724,19 +725,17 @@ namespace dxvk {
         assert(false && "Invalid RaytraceMode in DxvkPathtracerGbuffer::prewarmShaders");
         break;
       }
-
-      if (!portalsEnabled) {
-        getGbufferPSRPrepareComputeShader();
-      }
-
-      prewarmGbufferDecalPrepareComputeShaders();
     }
 
-    // Only sparse rendering's Importance mode runs the lean pass, whose shaders lie outside the raytrace mode's own set.
+    // Transmission guide classification uses this shader even when PSR samples inline.
+    getGbufferPSRPrepareComputeShader();
+    prewarmGbufferDecalPrepareComputeShaders();
+
+    // Importance sampling uses a separate lean pass regardless of the GBuffer ray tracing mode.
     if (SparseRendering::isEnabledByOptions() && SparseRendering::Options::mode() == SparseRenderingMode::Importance) {
       getGbufferLeanComputeShader(portalsEnabled);
-      if (RtxOptions::Shader::prewarmAllVariants() && portalsEnabled) {
-        getGbufferLeanComputeShader(false);
+      if (RtxOptions::Shader::prewarmAllVariants()) {
+        getGbufferLeanComputeShader(!portalsEnabled);
       }
     }
   }
@@ -917,6 +916,30 @@ namespace dxvk {
     ctx->getCommonObjects()->metaSpatiallyHashedRadianceCache().bindGBufferPathTracingResources(*ctx);
   }
 
+  DxvkPathtracerGbuffer::PSRMode DxvkPathtracerGbuffer::selectPSRMode(
+    const RaytraceArgs& args, bool radianceCacheEnabled, bool hasRayPortals) {
+    if (!args.enablePSRR && !args.enablePSTR) {
+      return PSRMode::Disabled;
+    }
+
+    // Camera surfaces have their own PSR payload. Inactive pixels have no material for PSR Prepare to read.
+    if (args.enableRaytracedRenderTarget || args.sparseRenderingArgs.mode != SparseRenderingMode::Off) {
+      return PSRMode::Inline;
+    }
+
+    // The cache needs to know the final integration surface at the first hit.
+    // Simulated water also needs inline sampling to start refraction at the displaced surface.
+    if (!radianceCacheEnabled) {
+      return args.waterSimArgs.enable ? PSRMode::Inline : PSRMode::Prepare;
+    }
+
+    if (hasRayPortals || args.eyeArgs.enableEyes || !args.enableSeparateUnorderedApproximations) {
+      return PSRMode::Inline;
+    }
+
+    return PSRMode::DenseInline;
+  }
+
   void DxvkPathtracerGbuffer::dispatch(
     RtxContext* ctx,
     const Resources::RaytracingOutput& rtOutput) {
@@ -933,10 +956,12 @@ namespace dxvk {
     const bool sharcEnabled = sharc.isActive();
     const bool serEnabled = RtxOptions::isShaderExecutionReorderingInPathtracerGbufferEnabled();
     const bool ommEnabled = RtxOptions::getEnableOpacityMicromap();
-    const bool includePortals = RtxOptions::rayPortalModelTextureHashes().size() > 0 || rtOutput.m_raytraceArgs.numActiveRayPortals > 0;
+    const bool includePortals = needsPortalResolver(*ctx, rtOutput.m_raytraceArgs);
     const bool wboitEnabled = RtxOptions::wboitEnabled();
-    const bool psrEnabled = rtOutput.m_raytraceArgs.enablePSRR || rtOutput.m_raytraceArgs.enablePSTR;
-    const bool debugViewEnabled = rtOutput.m_raytraceArgs.debugView != 0;
+    const PSRMode psrMode = selectPSRMode(rtOutput.m_raytraceArgs, nrcEnabled || sharcEnabled, includePortals);
+    const bool usePSRPrepare = psrMode == PSRMode::Prepare;
+    const bool debugViewEnabled = rtOutput.m_raytraceArgs.debugView != DEBUG_VIEW_DISABLED;
+
     // Either first-hit image needs the shader variant that compiles the first-hit writes in.
     const bool firstHitImageEnabled = rtOutput.m_raytraceArgs.enableObjectPicking || rtOutput.m_raytraceArgs.enableFirstHitSurfaceIndex;
     const bool usePipelineDefaultFeatureVariant =
@@ -946,7 +971,7 @@ namespace dxvk {
     const uint32_t pipelineFeatureVariant = selectGbufferFeatureVariant(
       debugViewEnabled,
       firstHitImageEnabled,
-      psrEnabled,
+      psrMode != PSRMode::Disabled,
       usePipelineDefaultFeatureVariant);
     const bool deferUnorderedDecals =
       rtOutput.m_raytraceArgs.enableSeparateUnorderedApproximations &&
@@ -954,25 +979,10 @@ namespace dxvk {
     const uint32_t decalPrepareVariantKey = getGbufferDecalPrepareVariantKey(
       debugViewEnabled,
       firstHitImageEnabled);
-    // Keep radiance cache updates on the original inline PSR sampling path. They depend
-    // on knowing whether the current GBuffer hit is the final integrated
-    // surface, which PSR prepare defers to a later pass.
-    // The compacted GBuffer samples inline too, because PSR prepare reads the material back from the GBuffer,
-    // which inactive pixels do not store. Its first hits then take their decals before sampling.
-    // See geometryResolverResolvesDecalBeforePSR.
-    // Simulated water samples inline too: only the inline path starts its refraction at the simulated surface (pomRayDistance, see geometry_resolver.slangh).
-    const bool usePSRPrepare =
-      psrEnabled &&
-      !rtOutput.m_raytraceArgs.waterSimArgs.enable &&
-      !nrcEnabled &&
-      !sharcEnabled &&
-      !rtOutput.m_raytraceArgs.enableRaytracedRenderTarget &&
-      rtOutput.m_raytraceArgs.sparseRenderingArgs.mode == SparseRenderingMode::Off;
     const uint32_t rayQueryFeatureVariant = selectGbufferRayQueryFeatureVariant(
       debugViewEnabled,
       firstHitImageEnabled,
-      psrEnabled,
-      usePSRPrepare,
+      psrMode,
       rtOutput.m_raytraceArgs.enableRaytracedRenderTarget,
       rtOutput.m_raytraceArgs.enableStochasticAlphaBlend);
     const VkExtent3D primaryWorkgroups = util::computeBlockCount(rayDims, VkExtent3D { GBUFFER_PRIMARY_CS_DIMENSIONS });
@@ -1024,9 +1034,7 @@ namespace dxvk {
         return;
       }
 
-      // Apply unordered decal material blending after the main GBuffer pass.
-      // Decals are sparse, so keeping their sampling/blending out of Primary
-      // Rays reduces register pressure in the common path.
+      // Inline PSR handles first-hit decals before sampling. This pass handles the remaining receivers.
       ScopedGpuProfileZone(ctx, "Unordered Decal Prepare");
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getGbufferDecalPrepareComputeShader(decalPrepareVariantKey));
       ctx->dispatch(primaryWorkgroups.width, primaryWorkgroups.height, primaryWorkgroups.depth);
@@ -1088,8 +1096,8 @@ namespace dxvk {
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
 
-    // The variant without portal crossing would report a ray portal's plane as the surface, while RR's guide follows the scene behind it.
-    const bool includePortals = RtxOptions::rayPortalModelTextureHashes().size() > 0 || rtOutput.m_raytraceArgs.numActiveRayPortals > 0;
+    // The lean pass must follow the same portal masks as the full GBuffer.
+    const bool includePortals = needsPortalResolver(*ctx, rtOutput.m_raytraceArgs);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getGbufferLeanComputeShader(includePortals));
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }

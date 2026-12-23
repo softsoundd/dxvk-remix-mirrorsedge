@@ -44,6 +44,26 @@ static const bool SurfaceIgnoreTangents = false;
 
 // Surface Interaction Helper Functions
 
+[ForceInline]
+bool surfaceEyeShadingEnabled()
+{
+#ifdef GBUFFER_DENSE_INLINE
+  return false;
+#else
+  return cb.eyeArgs.enableEyes;
+#endif
+}
+
+[ForceInline]
+bool surfaceRenderTargetsEnabled()
+{
+#ifdef GBUFFER_DENSE_INLINE
+  return false;
+#else
+  return cb.enableRaytracedRenderTarget;
+#endif
+}
+
 bool textureCoordinateBoundsDefined(vec4 textureCoordinateBounds)
 {
   return cb.enableUvBoundsLooping && any(textureCoordinateBounds.xy != textureCoordinateBounds.zw);
@@ -657,7 +677,7 @@ SurfaceInteraction surfaceInteractionCreateImpl<let GenerateTangents : bool, let
           previousTexcoords[i] = mul(surface.textureTransform,
             mul(cb.camera.worldToView, float4(previousWorldPositions[i], 1.0f)));
         }
-        if (cb.eyeArgs.enableEyes && surface.isEye)
+        if (surfaceEyeShadingEnabled() && surface.isEye)
         {
           const EyeData eye = eyes[surface.eyeDataIndex];
           previousTexcoords[i] = eyeCalcUvWhites(previousWorldPositions[i], eye.basisU, eye.basisV, eye.origin);
@@ -826,7 +846,7 @@ SurfaceInteraction surfaceInteractionCreateImpl<let GenerateTangents : bool, let
   }
 
   // Calculate normals for an eye, with a slight bump on a cornea
-  if (cb.eyeArgs.enableEyes && surface.isEye)
+  if (surfaceEyeShadingEnabled() && surface.isEye)
   {
     const EyeData eye = eyes[surface.eyeDataIndex];
     vec2 uvWhites = eyeCalcUvWhites(hitPosition, eye.basisU, eye.basisV, eye.origin);

@@ -37,8 +37,17 @@ namespace dxvk {
       Count
     };
 
+    enum class PSRMode {
+      Disabled,
+      Inline,
+      DenseInline,
+      Prepare
+    };
+
     explicit DxvkPathtracerGbuffer(DxvkDevice* device);
     ~DxvkPathtracerGbuffer() = default;
+
+    static PSRMode selectPSRMode(const RaytraceArgs& args, bool radianceCacheEnabled, bool hasRayPortals);
 
     void prewarmShaders(DxvkPipelineManager& pipelineManager) const;
     void dispatch(class RtxContext* ctx, const Resources::RaytracingOutput& rtOutput);

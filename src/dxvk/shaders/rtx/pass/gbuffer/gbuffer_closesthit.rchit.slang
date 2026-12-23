@@ -105,25 +105,14 @@
 #include "rtx/pass/common_bindings.slangh"
 #include "rtx/pass/gbuffer/gbuffer_binding_indices.h"
 #include "rtx/pass/gbuffer/gbuffer_bindings.slangh"
-// Note: Needed for declaration of g-buffer ray payload structure
 #include "rtx/algorithm/geometry_resolver_state.slangh"
-// Note: Needed for empty extra args structure.
-#include "rtx/algorithm/resolve.h"
-
 #include "rtx/algorithm/geometry_resolver.slangh"
 
 [shader("closesthit")]
 void main(inout GeometryResolverState rayPayload : SV_RayPayload, in float2 barycentricCoordinates : SV_IntersectionAttributes)
 {
-  // Construct a Ray Hit Info from the hit
-
   RAY_HIT_INFO_CREATE_TRACE_RAY_HIT(rayHitInfo);
-
-  // Invoke the Geometry Resolver Vertex function and handle the payload
-
-  EmptyExtraArgs extraArgs;
-
-  geometryResolverVertex(extraArgs, rayHitInfo, rayPayload);
+  geometryResolverVertex(rayHitInfo, rayPayload);
 
   rayPayload.continueAlongRay = rayPayload.continueAlongRay && canRayContinue(RayTCurrent());
 

@@ -524,8 +524,8 @@ struct GeometryPSRResolverState : IBasePayloadState
 #endif // defined(RAY_PIPELINE)
 };
 
-// Data that is passed from the primary rays pass into the Reflection and Transmission PSR passes
-// Note: this doesn't include the coneRadius and accumulatedHitDistance fields that are passed separately, see geometryResolverVertex(...)
+// Each PSR lobe resumes from its own payload.
+// geometryResolverStorePSRContinuation stores the shared cone radius and hit distance separately.
 struct GbufferPSRData
 {
   uint3 origin;

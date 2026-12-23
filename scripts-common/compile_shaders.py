@@ -38,7 +38,7 @@ parser.add_argument('-debuginfo', action='store_true', dest='debuginfo')
 parser.add_argument('-minify', nargs='?', const=0, default=None, type=int, choices=[0, 1], dest='minify',
                     help='Run spirv-opt on compiled shaders. 0: strips the debug info and optimizes ids for compression (default), 1: additionally applies -O optimization passes.')
 parser.add_argument('-package', required=False, type=str, dest='package', default=None,
-                    help='Packs all compiled .spv shaders and compresses the result into a package at this path.')
+                    help='Packs the shaders declared by the input tree into a package at this path.')
 parser.add_argument('-blobcompress', required=False, type=str, dest='blobcompress', default=None,
                     help='Path to shader_blob_compress tool, used to compress the package.')
 parser.add_argument('-packageheader', required=False, type=str, dest='packageheader', default=None,
@@ -459,6 +459,15 @@ def getVariantMatrixSuffixNameAndType(inputFile, lineno, suffix):
 
     return suffixName, suffixType
 
+def writeIfChanged(path, contents):
+    if os.path.exists(path):
+        with open(path, 'r') as file:
+            if file.read() == contents:
+                return
+    os.makedirs(os.path.dirname(path), exist_ok = True)
+    with open(path, 'w') as file:
+        file.write(contents)
+
 def writeVariantMatrixHeader(inputFile, matrix, axisOrder, variants):
     if args.binary:
         return
@@ -513,14 +522,7 @@ def writeVariantMatrixHeader(inputFile, matrix, axisOrder, variants):
 
                 lines.append("")
 
-    contents = "\n".join(lines)
-    if os.path.exists(destFile):
-        with open(destFile, "r") as file:
-            if file.read() == contents:
-                return
-
-    with open(destFile, "w") as file:
-        file.write(contents)
+    writeIfChanged(destFile, "\n".join(lines))
 
 def expandVariantMatrix(inputFile, lineno, inputType, matrix):
     axes = matrix["axes"]
@@ -709,11 +711,10 @@ def parseShaderVariants(inputFile):
         return []
     return result
 
-tasks = []
+shaderTasks = []
 
 for root, dirs, files in os.walk(args.input):
     for name in files:
-        task = None
         inputFile = os.path.join(root, name)
         if name.endswith(".comp") \
         or name.endswith(".vert") \
@@ -724,9 +725,7 @@ for root, dirs, files in os.walk(args.input):
         or name.endswith(".rahit") \
         or name.endswith(".rmiss") \
         or name.endswith(".rint"):
-            task = createGlslangTask(inputFile)
-            if task.needsBuild():
-                tasks.append(task)
+            shaderTasks.append(createGlslangTask(inputFile))
 
         elif name.endswith(".slang"):
             variants = parseShaderVariants(inputFile)
@@ -737,10 +736,10 @@ for root, dirs, files in os.walk(args.input):
 
             # Create tasks for each variant
             for variantSpec in variants:
-                task = createSlangTask(inputFile, variantSpec)
-                if task.needsBuild():
-                    tasks.append(task)
+                shaderTasks.append(createSlangTask(inputFile, variantSpec))
 
+# Keep all declared outputs for packaging, including shaders that are already up to date.
+tasks = [task for task in shaderTasks if task.needsBuild()]
 if len(tasks):
     threads = []
     threadCount = multiprocessing.cpu_count() if args.parallel else 1
@@ -755,17 +754,11 @@ if len(tasks):
 if terminate:
     sys.exit(1)
 
-def packShaders(packagePath, listFile, spvFiles, packager):
+def packShaders(packagePath, listFile, packager):
     def packShadersStep():
-        os.makedirs(os.path.dirname(packagePath), exist_ok = True)
-        with open(listFile, 'w') as file:
-            file.write('\n'.join(spvFiles) + '\n')
-
         command = [packager, '-l', listFile, '-o', packagePath, '-b', os.path.abspath(args.output), '-c', '0']
         process = subprocess.run(command, stdout = subprocess.PIPE, stderr = subprocess.PIPE)
         output = (process.stdout + process.stderr).decode('utf-8', errors = 'replace').strip()
-        if process.returncode == 0:
-            os.remove(listFile)
         return (process.returncode, output)
     return packShadersStep
 
@@ -776,13 +769,7 @@ def writePackageHeader(name, size, crc32):
         f'static constexpr const char* kShaderPackageName = "{name}";\n' \
         f'static constexpr uint32_t kShaderPackageSize = {size};\n' \
         f'static constexpr uint32_t kShaderPackageCrc32 = {crc32};\n'
-    if os.path.exists(packageHeaderPath):
-        with open(packageHeaderPath, 'r') as file:
-            if file.read() == content:
-                return
-    os.makedirs(os.path.dirname(packageHeaderPath), exist_ok = True)
-    with open(packageHeaderPath, 'w') as file:
-        file.write(content)
+    writeIfChanged(packageHeaderPath, content)
 
 def compressShaderPackage(packagePath, compressedPath):
     def compressShadersStep():
@@ -808,17 +795,17 @@ def writePackageHeaderStep(packagePath, uncompressedPath):
 
 # Creates the tasks that turn the compiled .spv shaders into the final package.
 # The returned list is ordered by dependency: .spv files -> uncompressed package -> optional compressed package -> header.
-def createPackageTasks(packagePath):
+def createPackageTasks(packagePath, shaderTasks):
     scriptDir = os.path.dirname(os.path.realpath(__file__))
     packager = os.path.normpath(os.path.join(scriptDir, '..', 'external', 'rtxio', 'bin', 'x64', 'RtxIoResourcePackager.exe'))
     if not os.path.exists(packager):
         print(f'RTX IO packager not found: {packager}')
         return None
 
-    outputDir = os.path.abspath(args.output)
-    spvFiles = sorted(os.path.join(outputDir, x) for x in os.listdir(outputDir) if x.endswith('.spv'))
-    if len(spvFiles) == 0:
-        print(f'No .spv shaders found in {outputDir} to package.')
+    # Renamed variants can leave old binaries in the output directory.
+    spvFiles = sorted({os.path.abspath(path) for task in shaderTasks for path in task.outputs if path.endswith('.spv')})
+    if not spvFiles:
+        print(f'No shaders found in {args.input} to package.')
         return None
 
     finalPath = os.path.abspath(packagePath)
@@ -847,11 +834,15 @@ def createPackageTasks(packagePath):
         with open(modePath, 'w') as file:
             file.write(mode + '\n')
 
+    # Removing a shader changes the list without updating any of the remaining binaries.
+    listFile = pkgPath + '.list.txt'
+    writeIfChanged(listFile, '\n'.join(spvFiles) + '\n')
+
     packTask = Task()
     packTask.customName = f'{os.path.basename(pkgPath)} ({len(spvFiles)} shaders)'
-    packTask.inputs = spvFiles + [packager]
+    packTask.inputs = spvFiles + [packager, listFile]
     packTask.outputs = [pkgPath]
-    packTask.commands = [packShaders(pkgPath, pkgPath + '.list.txt', spvFiles, packager)]
+    packTask.commands = [packShaders(pkgPath, listFile, packager)]
     tasks = [packTask]
 
     if compress:
@@ -872,7 +863,7 @@ def createPackageTasks(packagePath):
     return tasks
 
 if args.package:
-    packageTasks = createPackageTasks(args.package)
+    packageTasks = createPackageTasks(args.package, shaderTasks)
     if packageTasks is None:
         sys.exit(1)
 

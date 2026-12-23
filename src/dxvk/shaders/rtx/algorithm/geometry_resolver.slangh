@@ -201,6 +201,27 @@ void geometryResolverOutputDlfgMotion(uvec2 pixelCoordinate, vec2 screenSpaceMot
 // The other pixels write only the per-pixel outputs. See gbuffer_guides_output.slangh.
 static const uint16_t kNoGBufferSlot = uint16_t(0xFFFF);
 
+// Inline the feature checks so Slang can omit unused paths from the dense shader.
+[ForceInline]
+bool geometryResolverUsesCompaction()
+{
+#ifdef GBUFFER_DENSE_INLINE
+  return false;
+#else
+  return cb.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+#endif
+}
+
+[ForceInline]
+bool geometryResolverUsesPSRPrepare()
+{
+#ifdef GBUFFER_DENSE_INLINE
+  return false;
+#else
+  return push.usePSRPrepare;
+#endif
+}
+
 // The lean variant stores no GBuffer at all.
 bool hasGBufferSlot(uvec2 compactedCoordinate)
 {
@@ -212,7 +233,7 @@ bool hasGBufferSlot(uvec2 compactedCoordinate)
 // Returns the pixel itself when the GBuffer is not compacted.
 uvec2 loadGBufferStoreCoordinate(uvec2 pixelCoordinate)
 {
-  if (cb.sparseRenderingArgs.mode == SparseRenderingMode::Off)
+  if (!geometryResolverUsesCompaction())
   {
     return pixelCoordinate;
   }
@@ -234,7 +255,7 @@ GeometryFlags geometryResolverReadFlags(uvec2 pixelCoordinate)
 #if GBUFFER_FEATURE_LEAN
   return g_leanGeometryFlags;
 #else
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     return geometryFlagsReadFromGBuffer(ivec2(pixelCoordinate), SharedFlagsDense);
   }
@@ -256,7 +277,7 @@ void geometryResolverWriteFlags(GeometryFlags geometryFlags, uvec2 pixelCoordina
     geometryFlagsWriteToGBuffer(geometryFlags, ivec2(compactedCoordinate), SharedFlags);
   }
 
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     geometryFlagsWriteToGBuffer(geometryFlags, ivec2(pixelCoordinate), SharedFlagsDense);
   }
@@ -326,7 +347,7 @@ void geometryResolverStorePSRContinuation(
     SecondaryHitDistance[compactedCoordinate] = hitDistance;
   }
 
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     PrimaryLinearViewZ[pixelCoordinate] = hitDistance;
     PrimaryDepth[pixelCoordinate] = coneRadius;
@@ -339,7 +360,7 @@ float geometryResolverLoadPSRConeRadius(uvec2 pixelCoordinate)
 #if GBUFFER_FEATURE_LEAN
   return g_leanPSRConeRadius;
 #else
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     return PrimaryDepth[pixelCoordinate];
   }
@@ -354,7 +375,7 @@ float geometryResolverLoadPSRHitDistance(uvec2 pixelCoordinate, bool isSecondary
 #if GBUFFER_FEATURE_LEAN
   return g_leanPSRHitDistance;
 #else
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     return PrimaryLinearViewZ[pixelCoordinate];
   }
@@ -481,7 +502,7 @@ void geometryResolverOutputMiss<let PRIMARY_SURFACE : bool>(
         PrimaryVirtualWorldShadingNormalPerceptualRoughnessDenoising,
         PrimaryAlbedo, PrimaryBaseReflectivity, aliasedData0.PrimaryWorldPositionWorldTriangleNormal);
 
-      if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+      if (geometryResolverUsesCompaction())
       {
         PrimaryWorldPositionWorldTriangleNormalCompacted[compactedCoordinate] = asfloat(0x7F800000).xxxx;
       }
@@ -691,7 +712,7 @@ void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
   }
 
   // Under the compacted GBuffer the albedo guides are built here for every pixel, rather than by prepare RR.
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
 #ifdef GBUFFER_PSR
     guidesAccumulateAlbedo<PRIMARY_SURFACE>(
@@ -733,7 +754,7 @@ void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
   }
 
   // RTXDI's spatial reuse and the Remix API read the primary shading normal at inactive pixels too.
-  if (PRIMARY_SURFACE && cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (PRIMARY_SURFACE && geometryResolverUsesCompaction())
   {
     const GBufferMemoryPolymorphicSurfaceMaterialInteraction materialMemory =
       gBufferMemoryPolymorphicSurfaceMaterialInteractionCreate(polymorphicSurfaceMaterialInteraction);
@@ -787,7 +808,7 @@ void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
       aliasedData0.PrimaryWorldPositionWorldTriangleNormal,
       PrimaryPositionError);
 
-    if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+    if (geometryResolverUsesCompaction())
     {
       PrimaryWorldPositionWorldTriangleNormalCompacted[compactedCoordinate] =
         vec4(gBufferMemoryMinimalSurfaceInteractionCreate(surfaceInteraction).encodedWorldPositionWorldTriangleTBN);
@@ -2320,7 +2341,7 @@ void geometryResolverAddEyeTextureMotion(RayInteraction rayInteraction, Surface 
   {
     return;
   }
-  if (!cb.eyeArgs.enableEyes || !cb.eyeArgs.enableMotionVectors || !surface.isEye)
+  if (!surfaceEyeShadingEnabled() || !cb.eyeArgs.enableMotionVectors || !surface.isEye)
   {
     return;
   }
@@ -2343,26 +2364,42 @@ void geometryResolverAddEyeTextureMotion(RayInteraction rayInteraction, Surface 
   }
 }
 
-void geometryResolverVertex(
-  EmptyExtraArgs extraArgs, RayHitInfo rayHitInfo,
+// Primary and PSR rays use the same layer approximations.
+// The dense inline shader always traces particles and decals in the unordered scene.
+[ForceInline]
+uint8_t getGeometryResolveMode()
+{
+  const uint8_t mode = resolveModeAlteredDirectionNotify |
+    resolveModeEmissiveOpacityTransmissionApprox | resolveModeDecalMaterialBlending;
+#ifdef GBUFFER_DENSE_INLINE
+  return mode | resolveModeSeparateUnorderedApproximations;
+#else
+  return mode | (cb.enableSeparateUnorderedApproximations ? resolveModeSeparateUnorderedApproximations : 0);
+#endif
+}
+
+// Each query replaces the previous segment's result. Only a hit supplies a surface and material.
+struct PrimaryRayResult
+{
+  Ray ray;
+  RayInteraction rayInteraction;
+  Surface surface;
+  SurfaceInteraction surfaceInteraction;
+  PolymorphicSurfaceMaterialInteraction materialInteraction;
+  f16vec3 cameraMediumAttenuation;
+  bool isRaytracedRenderTarget;
+  bool isUnorderedEmissive;
+};
+
+void resolvePrimarySegment(
+  out PrimaryRayResult result, RayHitInfo rayHitInfo,
   inout GeometryResolverState geometryResolverState)
 {
-  // Setup resolve state
-
-  // Note: Emissives are fine to approximate even on primary rays (since lighting rarely
-  // matters on them), and non-emissive opacity particles should be lit with the lighting approximation.
-  const uint8_t resolveMode =
-    resolveModeAlteredDirectionNotify |
-    resolveModeEmissiveOpacityTransmissionApprox |
-    resolveModeDecalMaterialBlending |
-    (cb.enableSeparateUnorderedApproximations ? resolveModeSeparateUnorderedApproximations : 0);
+  const uint8_t resolveMode = getGeometryResolveMode();
   vec3 radianceAttenuation = vec3(1.0f, 1.0f, 1.0f);
   vec3 emissiveRadiance = vec3(0);
 
-  // Handle Unordered Resolving
-  // Note: Done before resolveVertex so attenuation from unordered objects
-  // between the origin and the hit point can be accumulated in advance.
-
+  // Accumulate attenuation from unordered layers in front of the hit before resolving its material.
   Ray unorderedResolveRay;
   unorderedResolveRay.origin = geometryResolverState.origin;
   unorderedResolveRay.coneRadius = geometryResolverState.coneRadius;
@@ -2374,16 +2411,11 @@ void geometryResolverVertex(
   uint8_t unorderedRayMask = convertPrimaryRayMaskToUnordered(geometryResolverState.rayMask, OBJECT_MASK_ALL_UNORDERED);
 
   geometryResolverState.decalEncountered = false;
-  
-  // We only need to use billboards here when Portals are in play
-#if SURFACE_MATERIAL_RESOLVE_TYPE_ACTIVE_MASK == SURFACE_MATERIAL_RESOLVE_TYPE_ALL
-  #define GBUFFER_RAY_FLAGS (RAY_FLAG_CULL_OPAQUE)
-  const bool useIntersectionBillboards = cb.enableBillboardOrientationCorrection && (geometryResolverState.directionAltered || cb.useIntersectionBillboardsOnPrimaryRays);
-#else
-  #define GBUFFER_RAY_FLAGS (RAY_FLAG_CULL_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES)
-  const bool useIntersectionBillboards = false;
-#endif
-  
+
+  // Player particles can be procedural even without portals. The unordered ray mask selects the billboard geometry.
+  const bool useIntersectionBillboards = cb.enableBillboardOrientationCorrection &&
+    (geometryResolverState.directionAltered || cb.useIntersectionBillboardsOnPrimaryRays);
+
   uint4 decalMemory = 0;
   f16vec3 decalEmissiveRadiance = f16vec3(0.0h);
   int surfaceIndex = -1;
@@ -2391,19 +2423,15 @@ void geometryResolverVertex(
   float opacityTransmittance = 1.0f;
   float backgroundTransmittance = 1.0f;
 
-  // Unordered geometry contributes attenuation and emissive radiance, and the lean variant writes neither.
-  // Skipping it keeps a second traversal off every pixel, which is the point of running a lean variant at all.
-  // Decals are blended by the deferred decal pass instead.
+  // The lean pass writes neither attenuation nor radiance.
   if (!GBUFFER_FEATURE_LEAN)
   {
-    // The decal pass traces the whole camera-to-surface span,
-    // so a later segment, which is a portal or alpha continuation, counts as a candidate.
+    // Decal gathering reconstructs the whole ray to the surface. A miss on an offset segment cannot rule out a decal.
     bool decalCandidateSeen =
       geometryResolverState.decalCandidateSeen ||
       geometryResolverState.accumulatedHitDistance > 0.0f;
 
-    opacityTransmittance = resolveVertexUnorderedParticles<
-      GBUFFER_RAY_FLAGS>(
+    opacityTransmittance = resolveVertexUnorderedParticles<RAY_FLAG_CULL_OPAQUE>(
       resolveMode, unorderedResolveRay,
       unorderedRayMask, geometryResolverState.portalSpace,
       useIntersectionBillboards,
@@ -2470,7 +2498,8 @@ void geometryResolverVertex(
   emissiveRadiance += vertexEmissiveRadiance * radianceAttenuation;
   radianceAttenuation *= vertexAttenuation;
 
-  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov != 0) {
+  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov)
+  {
     PrimaryCoverage[geometryResolverState.pixelCoordinate] *= opacityTransmittance;
   }
   
@@ -2544,11 +2573,9 @@ void geometryResolverVertex(
     geometryResolverState.accumulatedHitDistance += geometryResolverState.segmentHitDistance;
 
 #ifndef GBUFFER_PSR
-    // Object picking for first resolveVertex hit
-    if (numUnorderedInteractions == 0 && GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking != 0 || cb.enableFirstHitSurfaceIndex))
+    // Keep the first hit for picking even when the ray continues through that surface.
+    if (numUnorderedInteractions == 0 && GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking || cb.enableFirstHitSurfaceIndex))
     {
-      // Write only if was OBJECT_PICKING_INVALID, i.e. write the very first resolveVertex
-      // Object picking for decals
       storeFirstObjectPickingHit(
         geometryResolverState.pixelCoordinate,
         surfaceObjectPickingValue(surface, rayInteraction.primitiveIndex),
@@ -2557,7 +2584,7 @@ void geometryResolverVertex(
 #endif
   }
 
-  // The camera medium's transmittance when attenuation leaves it out
+  // The color before transparency guide applies the camera medium to the background only.
   f16vec3 cameraMediumAttenuation = f16vec3(1.0f);
   if (cb.writeColorBeforeTransparencyGuide && cb.startInMediumMaterialIndex != SURFACE_INDEX_INVALID)
   {
@@ -2603,20 +2630,33 @@ void geometryResolverVertex(
     geometryResolverState.continueResolving = false;
   }
 
-  // Check if resolving should continue, and if a surface was hit
+  result.ray = ray;
+  result.rayInteraction = rayInteraction;
+  result.surface = surface;
+  result.surfaceInteraction = surfaceInteraction;
+  result.materialInteraction = polymorphicSurfaceMaterialInteraction;
+  result.cameraMediumAttenuation = cameraMediumAttenuation;
+  result.isRaytracedRenderTarget = isRaytracedRenderTarget;
+  result.isUnorderedEmissive = isUnorderedEmissive;
+}
 
-  if (geometryResolverState.continueResolving)
-  {
-    return;
-  }
+void geometryResolverFinish(PrimaryRayResult result, inout GeometryResolverState geometryResolverState)
+{
+  const Ray ray = result.ray;
+  const RayInteraction rayInteraction = result.rayInteraction;
+  const Surface surface = result.surface;
+  const SurfaceInteraction surfaceInteraction = result.surfaceInteraction;
+  PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction = result.materialInteraction;
+  const f16vec3 cameraMediumAttenuation = result.cameraMediumAttenuation;
+  const bool isRaytracedRenderTarget = result.isRaytracedRenderTarget;
+  const bool isUnorderedEmissive = result.isUnorderedEmissive;
 
-  // Stored once the resolve ends, before the first hit's PSR rays.
+  // Store the foreground before PSR replaces the first hit.
   if (!GBUFFER_FEATURE_LEAN)
   {
     PrimarySkyAttenuation[geometryResolverState.pixelCoordinate] = packAttenuation(geometryResolverState.skyAttenuation);
 
-    // The foreground radiance is what the layers in front of the first surface emit and let through
-    // This excludes the first opaque surface's own emission because that gets added later
+    // The first surface adds its own emission later.
     if (cb.writeColorBeforeTransparencyGuide ||
         (cb.viewDistanceArgs.distanceMode == viewDistanceModeCoherentNoiseSmoothPrimary && rayInteractionHasHit(rayInteraction)))
     {
@@ -2626,10 +2666,10 @@ void geometryResolverVertex(
 
     if (cb.writeColorBeforeTransparencyGuide)
     {
-      // Leave the camera medium out of the foreground (belongs to the background)
+      // The camera medium belongs to the background.
       PrimaryForegroundAttenuation[geometryResolverState.pixelCoordinate] = packAttenuation(geometryResolverState.attenuation);
 
-      // Composite needs the surfaces behind the foreground without them being attenuated
+      // Composite applies the foreground attenuation to the background.
       geometryResolverState.radiance = vec3(0.0f);
       geometryResolverState.attenuation = cameraMediumAttenuation;
     }
@@ -2696,7 +2736,8 @@ void geometryResolverVertex(
   }
 
   // Coverage follows the initial camera hit, before PSR replaces its geometry.
-  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov != 0) {
+  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov)
+  {
     PrimaryCoverage[geometryResolverState.pixelCoordinate] = 0.0f;
   }
 
@@ -2745,7 +2786,7 @@ void geometryResolverVertex(
   if (samplePSR)
   {
 #if GBUFFER_FEATURE_INLINE_PSR_SAMPLING
-    if (!push.usePSRPrepare)
+    if (!geometryResolverUsesPSRPrepare())
     {
       polymorphicSurfaceMaterialInteractionCalcPSRSample(
         polymorphicSurfaceMaterialInteraction, randomState, rayInteraction,
@@ -2863,7 +2904,7 @@ void geometryResolverVertex(
 
   const bool writeFirstHitForPSRPrepare =
 #if GBUFFER_FEATURE_INLINE_PSR_SAMPLING
-    push.usePSRPrepare &&
+    geometryResolverUsesPSRPrepare() &&
 #else
     true &&
 #endif
@@ -3074,7 +3115,7 @@ void geometryResolverVertex(
   }
 
   if (hasGBufferSlot(geometryResolverState.compactedCoordinate) &&
-      GBUFFER_FEATURE_INLINE_PSR_SAMPLING && !push.usePSRPrepare && geometryResolverState.performedAnyPSR())
+      GBUFFER_FEATURE_INLINE_PSR_SAMPLING && !geometryResolverUsesPSRPrepare() && geometryResolverState.performedAnyPSR())
   {
     // NV-DXVK start: Match HDR attenuation storage at the final surface.
     PrimaryAttenuation[geometryResolverState.compactedCoordinate] = packAttenuation(geometryResolverState.attenuation);
@@ -3122,6 +3163,16 @@ void geometryResolverVertex(
     isRaytracedRenderTarget, isUnorderedEmissive);
 }
 
+// TraceRay finishes in the closest-hit or miss shader so the result stays out of the ray payload.
+void geometryResolverVertex(RayHitInfo rayHitInfo, inout GeometryResolverState geometryResolverState)
+{
+  PrimaryRayResult result;
+  resolvePrimarySegment(result, rayHitInfo, geometryResolverState);
+  if (!geometryResolverState.continueResolving)
+  {
+    geometryResolverFinish(result, geometryResolverState);
+  }
+}
 
 bool isRefractionDistorted(GeometryPSRResolverState geometryPSRResolverState, SurfaceInteraction surfaceInteraction)
 {
@@ -3255,13 +3306,7 @@ void geometryPSRResolverVertex(
   // Setup resolve state
   uint8_t psrType = geometryPSRResolverState.isTransmissionPSR ? psrTypeTransmission : psrTypeReflection;
 
-  // Note: Emissives are fine to approximate even on primary rays (since lighting rarely
-  // matters on them), and non-emissive opacity particles should be lit with the lighting approximation.
-  const uint8_t resolveMode =
-    resolveModeAlteredDirectionNotify |
-    resolveModeEmissiveOpacityTransmissionApprox |
-    resolveModeDecalMaterialBlending |
-    (cb.enableSeparateUnorderedApproximations ? resolveModeSeparateUnorderedApproximations : 0);
+  const uint8_t resolveMode = getGeometryResolveMode();
   vec3 radianceAttenuation = vec3(1.0f, 1.0f, 1.0f);
   vec3 emissiveRadiance = vec3(0);
 
@@ -3973,7 +4018,8 @@ void geometryPSRResolver(inout GeometryPSRResolverState psrResolverState) {
   }
 }
 
-void geometryResolver(ivec2 pixelCoordinate) {
+void geometryResolver(ivec2 pixelCoordinate)
+{
   // The lean variant runs before compaction, so it must not read CompactedPixelIndices.
 #if GBUFFER_FEATURE_LEAN
   const uvec2 compactedCoordinate = uvec2(pixelCoordinate);
@@ -3981,11 +4027,6 @@ void geometryResolver(ivec2 pixelCoordinate) {
   const uvec2 compactedCoordinate = loadGBufferStoreCoordinate(uvec2(pixelCoordinate));
 #endif
 
-  // Initialize Geometry Resolver State
-
-  // Note: Acts partially as live state due to some values being carried across both the
-  // first hit resolve and the reflection PSR resolve logic to get to the transmission PSR
-  // resolve logic.
   GeometryResolverState geometryResolverState =
     geometryResolverStateCreateEmpty(u16vec2(pixelCoordinate), u16vec2(compactedCoordinate));
 
@@ -3994,41 +4035,43 @@ void geometryResolver(ivec2 pixelCoordinate) {
     PrimarySkyAttenuation[pixelCoordinate] = packAttenuation(vec3(1.f));
   }
 
-  // Keep opacity dense; compacted lighting attenuation also includes fog and transmission.
-  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov != 0) {
+  // Coverage stays dense because compacted lighting attenuation also includes fog and transmission.
+  if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov)
+  {
     PrimaryCoverage[pixelCoordinate] = 1.0f;
   }
 
 #ifndef GBUFFER_PSR
-  if (GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking != 0 || cb.enableFirstHitSurfaceIndex))
+  if (GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking || cb.enableFirstHitSurfaceIndex))
   {
-    // In ray generation, clean up object picking buffer before writing
     clearObjectPickingHit(uvec2(pixelCoordinate));
   }
+
   // Clear raw AOVs so misses cannot retain prior-frame values.
   geometryResolverOutputRawAovs(pixelCoordinate, vec4(0.0f), vec4(0.0f), vec4(0.0f));
 #endif
 
-  // Resolve First Hit Geometry
   {
-    // Pass specific set up
     Ray primaryRay;
     preprocessPrimaryRayState(primaryRay, geometryResolverState);
 
-    // If starting inside a medium, need to include back faces to detect an exit.
+    // A ray inside a medium must hit back faces to find the exit.
     uint flags = geometryResolverState.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
     flags |= RAY_FLAG_FORCE_OPAQUE;
 
-    // Raytrace
-
-    EmptyExtraArgs extraArgs;
-
+    PrimaryRayResult result;
     RESOLVE_RAY_TRACE(
-      extraArgs, primaryRay, flags, GBUFFER_SBT_OFFSET_STANDARD,
-      geometryResolverVertex,
+      result, primaryRay, flags, GBUFFER_SBT_OFFSET_STANDARD,
+      resolvePrimarySegment,
       cb.primaryRayMaxInteractions, geometryResolverState,
       geometryResolverState.segmentHitDistance,
       DEBUG_VIEW_PRIMARY_RAY_INTERACTIONS, DEBUG_VIEW_PRIMARY_RAY_AND_UNORDERED_INTERACTIONS, GBUFFER_FEATURE_DEBUG_VIEW);
+
+#ifndef RT_TRACE_RAY
+    // Neighboring pixels can pass through different numbers of layers.
+    // Run PSR sampling and GBuffer output together once the wave leaves the query loop.
+    geometryResolverFinish(result, geometryResolverState);
+#endif
 
     if (GBUFFER_FEATURE_DEBUG_VIEW && cb.debugView == DEBUG_VIEW_PRIMARY_RAY_BOUNCES)
     {
@@ -4036,15 +4079,14 @@ void geometryResolver(ivec2 pixelCoordinate) {
     }
   }
 
-  // Inline PSR pixels, raytraced render targets and resolves that ran out of interactions stored no alpha blend surface,
-  // but the PSR pass and composite read one.
+  // PSR and composite read an alpha blend surface even when the ray stored none.
   if (GBUFFER_FEATURE_STOCHASTIC_ALPHA && cb.enableStochasticAlphaBlend && !geometryResolverState.alphaBlendSurfaceStored)
   {
     AlphaBlendGBuffer[pixelCoordinate] = geometryResolverCreateInitialAlphaBlendSurface(geometryResolverState.pixelCoordinate);
   }
 
-  // Misses, PSR pixels and resolves that ran out of interactions wrote no guides, so they start from zero here.
-  if (!GBUFFER_FEATURE_LEAN && cb.sparseRenderingArgs.mode != SparseRenderingMode::Off && !geometryResolverState.firstHitGuidesWritten)
+  // Sparse rendering needs initial guides even for misses and pixels awaiting PSR.
+  if (!GBUFFER_FEATURE_LEAN && geometryResolverUsesCompaction() && !geometryResolverState.firstHitGuidesWritten)
   {
     guidesSeedPixel(uvec2(pixelCoordinate));
   }
@@ -4300,7 +4342,7 @@ void geometryResolverOutputDecalDebugViewAndPicking(
     accumulateInDebugViewAdd(pixelCoordinate, numUnorderedInteractions);
   }
 
-  if (decalEncountered && GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking != 0 || cb.enableFirstHitSurfaceIndex) && surfaceIndex >= 0)
+  if (decalEncountered && GBUFFER_FEATURE_OBJECT_PICKING && (cb.enableObjectPicking || cb.enableFirstHitSurfaceIndex) && surfaceIndex >= 0)
   {
     // The main GBuffer pass has already written the base surface by the time
     // deferred decals run. Publish the selected decal explicitly so picking
@@ -4314,7 +4356,7 @@ void geometryResolverOutputDecalDebugViewAndPicking(
 // Raytraced render target receivers use their separate PSR payload path.
 bool geometryResolverResolvesDecalBeforePSR(bool isRaytracedRenderTarget)
 {
-  return !push.usePSRPrepare &&
+  return !geometryResolverUsesPSRPrepare() &&
          !isRaytracedRenderTarget &&
          cb.enableSeparateUnorderedApproximations &&
          cb.enableDecalMaterialBlending;
@@ -4604,7 +4646,7 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate)
     return;
   }
 
-  if (cb.sparseRenderingArgs.mode != SparseRenderingMode::Off)
+  if (geometryResolverUsesCompaction())
   {
     geometryResolverApplyUnorderedDecalsCompacted(uvec2(pixelCoordinate));
     return;
@@ -4624,7 +4666,7 @@ void geometryResolverApplyUnorderedDecalsPass(ivec2 pixelCoordinate)
   // Inline gathering can consume first-hit decals even when the blend prevents PSR.
   // Other inline PSR pixels hold a PSR payload here rather than a first-hit surface.
   if (geometryFlags.firstHitDecalsResolved ||
-      (!push.usePSRPrepare && geometryFlags.performedAnyPSR()))
+      (!geometryResolverUsesPSRPrepare() && geometryFlags.performedAnyPSR()))
   {
     return;
   }
@@ -4948,7 +4990,7 @@ void geometryPSRResolverPass(ivec2 pixelCoordinate, bool isTransmissionPSR) {
   {
     // The last lobe to read the continuation replaces it with the depth of the PSR surface it started from.
     // See geometryResolverStorePSRContinuation.
-    if (!GBUFFER_FEATURE_LEAN && cb.sparseRenderingArgs.mode != SparseRenderingMode::Off &&
+    if (!GBUFFER_FEATURE_LEAN && geometryResolverUsesCompaction() &&
         (isTransmissionPSR || !geometryFlags.performPSTR))
     {
       const VirtualHitProjection projection =

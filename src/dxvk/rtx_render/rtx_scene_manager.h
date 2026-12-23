@@ -258,6 +258,7 @@ public:
   uint32_t getSludgeWaterMaterialIndex() const { return m_sludgeWaterMaterialIndex; }
   
   uint32_t getActivePOMCount() const;
+  bool hasRayPortalMaterials() const;
 
   float getTotalMipBias();
   float getCalculatedUpscalingMipBias();
@@ -535,6 +536,7 @@ private:
   uint32_t m_sludgeWaterMaterialIndex = SURFACE_INDEX_INVALID;
   uint32_t m_sludgeWaterMaterialIndex_inCache = kInvalidMaterialCacheIndex;
   uint32_t m_lastUploadedSludgeWaterMaterialIndexInCache = kInvalidMaterialCacheIndex;
+  bool m_hasRayPortalMaterials = false;
 
   // TODO: Move the following resources and getters to RtResources class
   Rc<DxvkBuffer> m_surfaceMaterialBuffer;
