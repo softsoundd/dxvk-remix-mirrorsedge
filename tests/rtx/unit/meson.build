@@ -68,19 +68,25 @@ exe = executable('test_specular_sampling_albedo', files('test_specular_sampling_
 test('test_specular_sampling_albedo', exe, env : test_env)
 tests += exe
 
-translucent_psr_cpu = custom_target('translucent_psr_cpu',
-  input : 'test_translucent_psr.slang',
-  output : 'translucent_psr_cpu.cpp',
-  depfile : 'translucent_psr_cpu.d',
-  command : [slang_compiler, '@INPUT@', '-I', shader_directory,
-    '-I', rtxdi_include_path_string, '-I', rtxcr_include_path_string,
-    '-I', submodules_include_path_string, '-I', volumetrics_include_path_string,
-    '-target', 'cpp', '-entry', 'testTranslucentPsr', '-zero-initialize', '-Wno-30081',
-    '-depfile', '@DEPFILE@', '-o', '@OUTPUT@'])
-exe = executable('test_translucent_psr', files('test_translucent_psr.cpp'), translucent_psr_cpu,
-  win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
-test('test_translucent_psr', exe, env : test_env)
-tests += exe
+# These CPU tests include the production ray tracing passes and their shader dependencies.
+foreach name, entry : {
+  'translucent_psr' : 'testTranslucentPsr',
+  'indirect_light_sampling' : 'testIndirectLightSampling',
+}
+  shader = custom_target(name + '_cpu',
+    input : 'test_' + name + '.slang',
+    output : name + '_cpu.cpp',
+    depfile : name + '_cpu.d',
+    command : [slang_compiler, '@INPUT@', '-I', shader_directory,
+      '-I', rtxdi_include_path_string, '-I', rtxcr_include_path_string,
+      '-I', submodules_include_path_string, '-I', volumetrics_include_path_string,
+      '-target', 'cpp', '-entry', entry, '-zero-initialize', '-Wno-30081',
+      '-depfile', '@DEPFILE@', '-o', '@OUTPUT@'])
+  exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
+    win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  test('test_' + name, exe, env : test_env)
+  tests += exe
+endforeach
 
 render_target_motion_integration_cpu = custom_target('render_target_motion_integration_cpu',
   input : 'test_render_target_motion_integration.slang',

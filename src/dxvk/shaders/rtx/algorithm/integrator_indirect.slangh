@@ -188,6 +188,68 @@ bool useNeeCacheOnThisBounce(uint bounce, bool enableNeeCacheAfterFirstBounce)
           (bounce >  1 && cb.neeCacheArgs.enableModeAfterFirstBounce != NeeEnableMode::None && enableNeeCacheAfterFirstBounce);
 }
 
+struct IndirectLightSample
+{
+  LightSample light;
+  vec3 diffuse;
+  vec3 specular;
+  uint task;
+  bool isLightTask;
+  bool valid;
+
+  __init(LightSample firstLight, bool firstLightValid, uint16_t lightIndex)
+  {
+    light = firstLight;
+    diffuse = vec3(0.0f);
+    specular = vec3(0.0f);
+    valid = firstLightValid;
+
+    // The invalid 16-bit light index is a valid triangle ID.
+    isLightTask = lightIndex != kInvalidLightIdx;
+    task = isLightTask ? uint(lightIndex) : NEE_CACHE_INVALID_ID;
+  }
+
+  // The cached triangle has a positive PDF and its contributions already include the MIS weights.
+  [mutating] void resampleTriangle(
+    LightSample triangle, vec3 triangleDiffuse, vec3 triangleSpecular,
+    uint triangleID, bool hasFreshCandidates, float random)
+  {
+    const float weightLight = valid && light.solidAnglePdf > 0.0f
+      ? calcBt709Luminance(diffuse + specular) / light.solidAnglePdf
+      : 0.0f;
+    const float weightTriangle = calcBt709Luminance(triangleDiffuse + triangleSpecular) / triangle.solidAnglePdf;
+    const float totalWeight = weightLight + weightTriangle;
+    if (!(totalWeight > 0.0f))
+    {
+      return;
+    }
+
+    // The draw is in [0, 1), so zero must select the triangle when the first light has no weight.
+    if (weightTriangle > 0.0f && random * totalWeight >= weightLight)
+    {
+      light = triangle;
+      diffuse = triangleDiffuse;
+      specular = triangleSpecular;
+
+      // A retained sample still lights the hit, but its old triangle ID cannot receive feedback.
+      isLightTask = false;
+      task = hasFreshCandidates ? triangleID : NEE_CACHE_INVALID_ID;
+    }
+
+    light.solidAnglePdf = calcBt709Luminance(diffuse + specular) / totalWeight;
+    valid = true;
+  }
+
+  bool needsVisibility()
+  {
+    // ReSTIR GI tracks hit distance even when the light contributes nothing.
+    // Visibility rays can also write to the height map debug view.
+    const bool trace = (ENABLE_RESTIR_GI && cb.enableReSTIRGI) || cb.debugView ||
+      (light.solidAnglePdf > 0.0f && (any(diffuse != 0.0f) || any(specular != 0.0f)));
+    return valid && trace;
+  }
+};
+
 NrcProgressState updateNrcOnHit(
   inout PathState pathState,
   SurfaceInteraction surfaceInteraction,
@@ -775,8 +837,8 @@ void integratePathVertex(
     
     if (isOpaqueMaterial)
     {
-      LightSample lightSample;
-      float invSelectionPdf;
+      LightSample lightSample = {};
+      float invSelectionPdf = 0.0f;
       bool lightSampleValid = false;
       bool isWithinGbuffer = false;
       // Only steal rtxdi sample on rough surfaces with weak specular lobe, otherwise specular highlight will get lost.
@@ -854,18 +916,13 @@ void integratePathVertex(
         }
       }
 
-
       if (lightSampleValid)
       {
         applyCloudShadowToLightSample(lightSample, lightIdx, surfaceInteraction.position);
+        lightSample.solidAnglePdf = invSelectionPdf > 0.0f ? lightSample.solidAnglePdf / invSelectionPdf : 0.0f;
       }
 
-      lightSample.solidAnglePdf = invSelectionPdf > 0 ? lightSample.solidAnglePdf / invSelectionPdf : 0.0;
-      vec3 diffuseLight = vec3(0.0f, 0.0f, 0.0f);
-      vec3 specularLight = vec3(0.0f, 0.0f, 0.0f);
-      const bool isDiffusionProfileSss = (cb.sssArgs.enableDiffusionProfile && isSubsurfaceDiffusionProfileMaterial(opaqueSurfaceMaterialInteraction));
-
-      uint lightTask = lightIdx;
+      IndirectLightSample selected = IndirectLightSample(lightSample, lightSampleValid, lightIdx);
       NEECell cell = NEECache.getCell(pathState.neeCacheCellOffset);
       const bool reshuffleResilience = cb.neeCacheArgs.enableReshuffleResilience;
       bool sampleCachedTriangle = false;
@@ -876,8 +933,7 @@ void integratePathVertex(
         sampleCachedTriangle = cell.isValid() && (reshuffleResilience || cell.getCandidateCount() > 0);
       }
 
-      // Candidate 0 is the light sample. Candidate 1 is the NEE cache's cached triangle sample, which RIS weighs against it.
-      // Both are evaluated by one loop body, so the BSDF evaluation is instantiated once.
+      // The loop shares one copy of the BSDF evaluation between the light and the cached triangle.
       [loop]
       for (uint candidateIndex = 0; candidateIndex < 2; ++candidateIndex)
       {
@@ -886,12 +942,12 @@ void integratePathVertex(
 
         if (candidateIndex == 0)
         {
-          if (!lightSampleValid)
+          if (!selected.valid)
           {
             continue;
           }
 
-          candidateSample = lightSample;
+          candidateSample = selected.light;
         }
         else
         {
@@ -901,7 +957,16 @@ void integratePathVertex(
           }
 
           const float randomNumber = RAB_GetNextRandom(rtxdiRNG);
-          candidateSample = cell.getCachedLightSample(randomNumber, surfaceInteraction.position, rayInteraction.coneRadius, pathState.coneSpreadAngle, triangleID);
+          candidateSample = cell.getCachedLightSample(
+            randomNumber, surfaceInteraction.position,
+            rayInteraction.coneRadius, pathState.coneSpreadAngle, triangleID);
+
+          // A cell without fresh candidates can still hold a valid sample after a reshuffle.
+          // Skipping the final draw from rtxdiRNG does not affect the path's separate random stream.
+          if (!(candidateSample.solidAnglePdf > 0.0f))
+          {
+            break;
+          }
         }
 
         const vec3 inputDirection = normalize(candidateSample.position - surfaceInteraction.position);
@@ -910,110 +975,66 @@ void integratePathVertex(
         OpaqueTangentFrame tangentFrame = (OpaqueTangentFrame)0;
         if (candidateIndex == 1 || !isUnshadowedLightBackFacing(opaqueSurfaceMaterialInteraction, inputDirection))
         {
-          tangentFrame = opaqueSurfaceMaterialInteractionCalcTangentFrame(opaqueSurfaceMaterialInteraction, rayInteraction, inputDirection);
+          tangentFrame = opaqueSurfaceMaterialInteractionCalcTangentFrame(
+            opaqueSurfaceMaterialInteraction, rayInteraction, inputDirection);
         }
 
         vec3 candidateDiffuseLight;
         vec3 candidateSpecularLight;
-        evaluateUnshadowedLight(candidateSample, opaqueSurfaceMaterialInteraction, inputDirection, tangentFrame, candidateDiffuseLight, candidateSpecularLight);
+        evaluateUnshadowedLight(
+          candidateSample, opaqueSurfaceMaterialInteraction, inputDirection, tangentFrame,
+          candidateDiffuseLight, candidateSpecularLight);
 
         if (candidateIndex == 0)
         {
-          diffuseLight = candidateDiffuseLight;
-          specularLight = candidateSpecularLight;
+          selected.diffuse = candidateDiffuseLight;
+          selected.specular = candidateSpecularLight;
           continue;
         }
 
-        // When candidates are reshuffled (BLAS rebuild), the cached samples are preserved
-        // but their triangleIDs are stale prefix sum IDs from the previous frame.
-        // Don't feed stale IDs back into the cache.
-        const bool hasFreshCandidates = cell.getCandidateCount() > 0;
-
-        // Calculate cached triangle NEE sample's MIS light contribution
-        const vec2 misWeight = NEECacheUtils.calculateLightSampleMISWeight(opaqueSurfaceMaterialInteraction, inputDirection, rayInteraction.viewDirection, candidateSample.solidAnglePdf, tangentFrame);
-        candidateDiffuseLight *= misWeight.x;
-        candidateSpecularLight *= misWeight.y;
-
-        // Use RIS to choose between the light NEE sample and the cached triangle NEE sample
-        const float weightLight = lightSampleValid && lightSample.solidAnglePdf > 0 ? calcBt709Luminance(diffuseLight + specularLight) / lightSample.solidAnglePdf : 0;
-        const float weightTriangle = candidateSample.solidAnglePdf > 0 ? calcBt709Luminance(candidateDiffuseLight + candidateSpecularLight) / candidateSample.solidAnglePdf : 0;
-        const float r = RAB_GetNextRandom(rtxdiRNG);
-        if (r * (weightLight + weightTriangle) > weightLight)
-        {
-          // Only switch feedback to triangle task when candidates are fresh,
-          // otherwise keep the analytical light index for correct task typing.
-          // Without this guard, the analytical light index would be inserted
-          // as a triangle prefix sum ID, corrupting the cache.
-          if (hasFreshCandidates || !reshuffleResilience)
-          {
-            lightIdx = kInvalidLightIdx;
-            lightTask = triangleID;
-          }
-          lightSample = candidateSample;
-          diffuseLight = candidateDiffuseLight;
-          specularLight = candidateSpecularLight;
-        }
-
-        // Finalize the chosen sample
-        const float totalWeight = weightLight + weightTriangle;
-        if (totalWeight > 0)
-        {
-          const float targetPdf = calcBt709Luminance(diffuseLight + specularLight);
-          lightSample.solidAnglePdf = targetPdf / totalWeight;
-          lightSampleValid = true;
-        }
+        const vec2 misWeight = NEECacheUtils.calculateLightSampleMISWeight(
+          opaqueSurfaceMaterialInteraction, inputDirection, rayInteraction.viewDirection,
+          candidateSample.solidAnglePdf, tangentFrame);
+        selected.resampleTriangle(
+          candidateSample, candidateDiffuseLight * misWeight.x, candidateSpecularLight * misWeight.y,
+          triangleID, cell.getCandidateCount() > 0, RAB_GetNextRandom(rtxdiRNG));
       }
-    
-      if (lightSampleValid)
+
+      if (selected.needsVisibility())
       {
         const bool isViewModel = pathState.rayMask & OBJECT_MASK_ALL_VIEWMODEL;
-        
-        // Todo: Ray Portal transport sampling in the future.
+
+        // Indirect light sampling does not yet account for ray portals.
         evalNEESecondary(
-          lightSample, invalidRayPortalIndex, pathState.portalSpace, pathState.rayMask, pomOpaqueSurfaceEncountered,
+          selected.light, invalidRayPortalIndex, pathState.portalSpace, pathState.rayMask, pomOpaqueSurfaceEncountered,
           isViewModel, ray, rayInteraction, surfaceInteraction, opaqueSurfaceMaterialInteraction,
-          diffuseLight, specularLight, rayInteraction.surfaceIndex,
+          selected.diffuse, selected.specular, rayInteraction.surfaceIndex,
           surfaceInteraction.textureCoordinates, surfaceInteraction.textureCoordinateBounds);
 
-        // Create a NEE Cache task for lights with non-zero contributions.
-        // Both light task and emissive triangle task are using the same buffer, skip some pixels so that triangle tasks on them won't be overwritten by light tasks.
-        const vec3 neeLight = diffuseLight + specularLight;
-
-        // WAR for REMIX-3705 producing NaNs here
+        const vec3 neeLight = selected.diffuse + selected.specular;
         if (isValidValue(neeLight))
         {
-          // Note: Skip insertion when lightTask holds kInvalidLightIdx but would be
-          // inserted as a triangle task (isLightTask == false). This happens when
-          // reshuffle resilience keeps the original lightIdx to preserve task typing
-          // but no valid analytical light was sampled, leaving lightTask == 0xFFFF.
-          // See "if (hasFreshCandidates || !reshuffleResilience)"" above for more context.
-          // Inserting 0xFFFF as a triangle prefix sum ID corrupts the NEE cache and
-          // can cause an out-of-range shared memory access in the update shader.
-          // This isn't caught by if (lastID == NEE_CACHE_INVALID_ID) because
-          // 0xFFFF != 0xFFFFFF. The binary search in convertPrefixSumIDToID treats
-          // 65535 as a real prefix sum ID, producing garbage surfaceID/primitiveID.
-          const bool isLightTask = lightIdx != kInvalidLightIdx;
-          if (NEE_CACHE_ENABLE && cb.neeCacheArgs.enable && 
-              any(neeLight > 0) && 
-              all((pathState.pixelCoordinate & 0x3) != 1) &&
-              (isLightTask || lightTask != uint(kInvalidLightIdx)))
+          // Leave some pixels for emissive hits that share the task buffer.
+          if (NEE_CACHE_ENABLE && cb.neeCacheArgs.enable && selected.task != NEE_CACHE_INVALID_ID &&
+              any(neeLight > 0.0f) && all((pathState.pixelCoordinate & 0x3) != 1))
           {
-            NEECell cell = NEECache.getCell(pathState.neeCacheCellOffset);
-            cell.insertSlotTask(lightTask, neeLight, isLightTask);
+            cell.insertSlotTask(selected.task, neeLight, selected.isLightTask);
           }
-      
-          float specularPortion = calcBt709Luminance(specularLight) / calcBt709Luminance(neeLight);
-      
+
           accumulateRadiance(pathState, neeLight);
-      
+
+#if ENABLE_RESTIR_GI
           float hitT = pathState.accumulatedHitDistance;
-          if (opaqueSurfaceMaterialInteraction.isotropicRoughness <= cb.reSTIRGIVirtualSampleRoughnessThreshold
-            && specularPortion >= cb.reSTIRGIVirtualSampleSpecularThreshold)
+          const float luminance = calcBt709Luminance(neeLight);
+          if (luminance > 0.0f &&
+              opaqueSurfaceMaterialInteraction.isotropicRoughness <= cb.reSTIRGIVirtualSampleRoughnessThreshold &&
+              calcBt709Luminance(selected.specular) / luminance >= cb.reSTIRGIVirtualSampleSpecularThreshold)
           {
-            hitT += length(lightSample.position - surfaceInteraction.position);
+            hitT += length(selected.light.position - surfaceInteraction.position);
           }
-      
+
           updateReSTIRGIHitDistance(oldLuminance, calcBt709Luminance(pathState.radiance), restirHitT, min(hitT, float16Max));
+#endif
         }
       }
     }

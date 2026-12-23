@@ -295,7 +295,7 @@ Algorithms are generally functions which implement commonly used algorithms for 
 
 - Resolver - Handles logic which occurs on the majority of typical ray casts such as particles (separate unordered approximations), ray portals, decals, and creation of various hit structures.
 - Geometry Resolver - Handles primary rays, view models and [primary surface replacement (PSR)](https://developer.nvidia.com/blog/rendering-perfect-reflections-and-refractions-in-path-traced-games/). When PSR traces both paths, transmission is primary and reflection is secondary. The resolver selects one of them for lighting. Without a split, it selects the primary surface with probability 1.
-- Integrator - Direct/Indirect integration path tracing logic, handles the evaluation of direct lighting (initial hit next event estimation), as well as indirect lighting (material sampling, path continuation, further next event estimation).
+- Integrator - Samples lights at the first hit and follows indirect paths through the scene. At secondary hits, the [indirect integrator](algorithm/integrator_indirect.slangh) can weigh a cached emissive triangle against a light sample before tracing a shadow ray. A sample retained across geometry changes can still light the hit without feeding its stale triangle ID back into the cache.
 - Volume Integrator - Froxel radiance cache integration logic, handles next event estimation on froxel grid cells.
 
 ### Pass
