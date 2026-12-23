@@ -452,4 +452,27 @@ namespace dxvk {
     dumpImageToFile(ctx, dir, filename, latlong.image);
   }
 
+  void AssetExporter::bakeAtmosphereSkyProbe(Rc<DxvkContext> ctx, const std::string& dir, const std::string& filename) {
+    RtxContext* const rtxContext = static_cast<RtxContext*>(ctx.ptr());
+    Rc<DxvkImageView> skyViewLut = rtxContext->getAtmosphereSkyViewLutView();
+    if (skyViewLut == nullptr) {
+      return;
+    }
+
+    auto& resourceManager = ctx->getCommonObjects()->getResources();
+    const uint32_t equatorLength = std::min(RtxOptions::skyProbeSide() * 4, 16384u);
+    const VkExtent3D latlongExt { equatorLength, equatorLength / 2, 1 };
+
+    auto latlong = resourceManager.createImageResource(ctx, "atmosphere sky latlong", latlongExt, VK_FORMAT_R16G16B16A16_SFLOAT);
+
+    const auto transform = RtxOptions::zUp() ? RtxImageUtils::LatLongTransform::ZUp2OpenEXR : RtxImageUtils::LatLongTransform::None;
+    const AtmosphereArgs atmosphereArgs = RtxAtmosphere::buildAtmosphereArgsFromOptions();
+
+    ctx->getCommonObjects()->metaImageUtils().skyViewToLatLong(
+      ctx, skyViewLut, latlong.view, transform,
+      atmosphereArgs.skyViewLutWidth, atmosphereArgs.skyViewLutHeight, RtxOptions::zUp());
+
+    dumpImageToFile(ctx, dir, filename, latlong.image);
+  }
+
 } // namespace dxvk

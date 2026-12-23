@@ -25,6 +25,7 @@
 
 #include <rtx_shaders/cube_to_latlong.h>
 #include <rtx_shaders/sampled_copy.h>
+#include <rtx_shaders/sky_view_to_latlong.h>
 #include "dxvk_scoped_annotation.h"
 
 #include "rtx_context.h"
@@ -33,6 +34,7 @@
 
 #include "rtx/pass/image_utils/cube_to_latlong.h"
 #include "rtx/pass/image_utils/sampled_copy.h"
+#include "rtx/pass/image_utils/sky_view_to_latlong.h"
 
 namespace dxvk {
 
@@ -52,6 +54,20 @@ namespace dxvk {
     };
 
     PREWARM_SHADER_PIPELINE(CubeToLatLongShader);
+
+    // Only captures run this one, so it is not prewarmed.
+    class SkyViewToLatLongShader : public ManagedShader {
+      SHADER_SOURCE(SkyViewToLatLongShader, VK_SHADER_STAGE_COMPUTE_BIT, sky_view_to_latlong)
+
+      PUSH_CONSTANTS(SkyViewToLatLongArgs)
+
+      BEGIN_PARAMETER()
+        TEXTURE2D(SKY_VIEW_TO_LATLONG_INPUT)
+        RW_TEXTURE2D(SKY_VIEW_TO_LATLONG_OUTPUT)
+      END_PARAMETER()
+
+      inline static VkExtent3D groupSize = VkExtent3D{ 32, 32, 1 };
+    };
 
     // Only captures run this one, so it is not prewarmed.
     class SampledCopyShader : public ManagedShader {
@@ -103,6 +119,33 @@ namespace dxvk {
 
     auto workgroups = util::computeBlockCount(latlongExt,
                                               CubeToLatLongShader::groupSize);
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+  }
+
+  void RtxImageUtils::skyViewToLatLong(Rc<DxvkContext>& ctx, Rc<DxvkImageView>& skyViewLut,
+                                       Rc<DxvkImageView>& latlong, LatLongTransform transform,
+                                       uint32_t skyViewLutWidth, uint32_t skyViewLutHeight, bool isZUp) const {
+    auto latlongExt = latlong->image()->info().extent;
+
+    SkyViewToLatLongArgs cb = {};
+    cb.extent = uint2(latlongExt.width, latlongExt.height);
+    cb.scale = float2(2.f * kPi / static_cast<float>(latlongExt.width),
+                      kPi / static_cast<float>(latlongExt.height));
+    cb.transform = static_cast<::LatLongTransform>(transform);
+    cb.skyViewLutWidth = skyViewLutWidth;
+    cb.skyViewLutHeight = skyViewLutHeight;
+    cb.isZUp = isZUp;
+
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    ctx->pushConstants(0, sizeof(SkyViewToLatLongArgs), &cb);
+
+    ctx->bindResourceView(SKY_VIEW_TO_LATLONG_INPUT, skyViewLut, nullptr);
+    ctx->bindResourceView(SKY_VIEW_TO_LATLONG_OUTPUT, latlong, nullptr);
+
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, SkyViewToLatLongShader::getShader());
+
+    auto workgroups = util::computeBlockCount(latlongExt,
+                                              SkyViewToLatLongShader::groupSize);
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 

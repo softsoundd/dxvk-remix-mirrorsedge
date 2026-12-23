@@ -59,6 +59,8 @@ namespace dxvk {
 
     void bakeSkyProbe(Rc<DxvkContext> ctx, const std::string& dir, const std::string& filename);
 
+    void bakeAtmosphereSkyProbe(Rc<DxvkContext> ctx, const std::string& dir, const std::string& filename);
+
     size_t getNumExportsInFlights() const {
       return m_numExportsInFlight.load();
     }

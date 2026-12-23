@@ -181,6 +181,10 @@ public:
   /** \brief Remove the injected sun distant light. */
   void dropDistantSunLight();
 
+  /** \brief Returns the injected atmosphere sun.
+   *  Returns nullptr when Physical Atmosphere is inactive. */
+  RtLight* getSunDistantLight() const { return m_sunDistantLight; }
+
 private:
   bool needsSkyViewRecompute(const AtmosphereArgs& args) const;
   bool needsMediumRecompute(const AtmosphereArgs& args) const;

@@ -52,6 +52,16 @@ namespace dxvk {
                           Rc<DxvkImageView>& latlong, LatLongTransform transform) const;
 
     /**
+     * \brief Resample the atmosphere sky-view LUT into a lat-long image.
+     *
+     * The LUT uses a nonlinear elevation mapping, so it cannot be copied as a lat-long.
+     * The sun disc is omitted because capture exports the atmosphere sun as a distant light.
+     */
+    void skyViewToLatLong(Rc<DxvkContext>& ctx, Rc<DxvkImageView>& skyViewLut,
+                          Rc<DxvkImageView>& latlong, LatLongTransform transform,
+                          uint32_t skyViewLutWidth, uint32_t skyViewLutHeight, bool isZUp) const;
+
+    /**
      * \brief Returns a 2D view's image as shaders sample it through the view
      *
      * A swizzled view, such as a D3D9 L8 or X8R8G8B8 texture's, is copied with its mips into

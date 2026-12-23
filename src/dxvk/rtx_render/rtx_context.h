@@ -204,6 +204,10 @@ namespace dxvk {
     Rc<DxvkImageView> getAtmosphereAerosolPhaseLutView() const;
     Rc<DxvkImageView> getAtmosphereSkyViewLutView() const;
 
+    /** Returns the atmosphere object.
+     *  Returns nullptr before Physical Atmosphere has been created. */
+    RtxAtmosphere* getAtmosphere() const { return m_atmosphere.get(); }
+
     RtxClouds& getClouds() const { return *m_clouds; }
 
     // Lays the material's composite bake (rtx.ue3CompositeMaterialTextures) out over the repeats a capture bakes its

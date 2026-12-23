@@ -318,7 +318,7 @@ namespace dxvk {
     Logger::debug("[GameCapturer][" + m_pCap->idStr + "] Begin frame capture");
     if (m_pCap->bCaptureInstances) {
       captureCamera();
-      captureLights();
+      captureLights(ctx);
     }
     captureInstances(ctx);
     ++m_pCap->numFramesCaptured;
@@ -401,7 +401,7 @@ namespace dxvk {
     capCamera.xforms.push_back({ m_pCap->currentFrameNum, worldToView.GetInverse() });
   }
 
-  void GameCapturer::captureLights() {
+  void GameCapturer::captureLights(const Rc<DxvkContext> ctx) {
     auto captureLight = [&](const RtLight& rtLight) {
       assert(rtLight.getInitialHash() != 0);
       switch (rtLight.getType()) {
@@ -437,6 +437,23 @@ namespace dxvk {
       // Lights without a replacement instance are retained Remix API lights, which are not captured, like Remix API draws.
       if (pair.second.getPrimInstanceOwner().getReplacementInstance() != nullptr) {
         captureLight(pair.second);
+      }
+    }
+
+    // The fallback light lives outside the game and replacement tables, so capture it separately when it is lighting the scene.
+    if (const RtLight* fallbackLight = m_sceneManager.getLightManager().getFallbackLight()) {
+      captureLight(*fallbackLight);
+    }
+
+    // The atmosphere sun is externally tracked without a replacement instance, so the loop above skips it.
+    if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere) {
+      RtxContext* const rtxContext = static_cast<RtxContext*>(ctx.ptr());
+      if (RtxAtmosphere* atmosphere = rtxContext->getAtmosphere()) {
+        if (RtLight* sunLight = atmosphere->getSunDistantLight()) {
+          if (!sunLight->isMarkedForGarbageCollection()) {
+            captureLight(*sunLight);
+          }
+        }
       }
     }
   }
@@ -477,7 +494,7 @@ namespace dxvk {
 
   void GameCapturer::captureDistantLight(const RtDistantLight& rtLight) {
     const auto hash = rtLight.getHash();
-    if (m_pCap->sphereLights.count(hash) == 0) {
+    if (m_pCap->distantLights.count(hash) == 0) {
       const std::string name = dxvk::hashToString(hash);
       lss::DistantLight& distantLight = m_pCap->distantLights[hash];
       distantLight.lightName = name;
@@ -495,7 +512,29 @@ namespace dxvk {
     distantLight.finalTime = m_pCap->currentFrameNum;
   }
 
+  void GameCapturer::captureAtmosphereSkyProbe(const Rc<DxvkContext> ctx) {
+    // Physical Atmosphere skips sky draws, so the raster sky probe stays empty and cannot seed the dome light.
+    if (!m_pCap->bCaptureInstances || m_pCap->bSkyProbeBaked) {
+      return;
+    }
+    if (RtxOptions::skyMode() != SkyMode::PhysicalAtmosphere) {
+      return;
+    }
+
+    RtxContext* const rtxContext = static_cast<RtxContext*>(ctx.ptr());
+    if (rtxContext->getAtmosphereSkyViewLutView() == nullptr) {
+      return;
+    }
+
+    const std::string skyProbeFilename = getBakedSkyProbeName(m_pCap->instance.stageName);
+    m_exporter.bakeAtmosphereSkyProbe(ctx, BASE_DIR + lss::commonDirName::texDir, skyProbeFilename);
+    m_pCap->bSkyProbeBaked = true;
+    Logger::debug("[GameCapturer][" + m_pCap->idStr + "][SkyProbe] Atmosphere bake scheduled to " + skyProbeFilename);
+  }
+
   void GameCapturer::captureInstances(const Rc<DxvkContext> ctx) {
+    captureAtmosphereSkyProbe(ctx);
+
     for (const RtInstance* pRtInstance : m_sceneManager.getInstanceTable()) {
       assert(pRtInstance->getBlas() != nullptr);
 

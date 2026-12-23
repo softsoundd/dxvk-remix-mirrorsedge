@@ -246,9 +246,10 @@ private:
   void capture(const Rc<DxvkContext> ctx, const float frameTimeMilliseconds);
   void captureFrame(const Rc<DxvkContext> ctx);
   void captureCamera();
-  void captureLights();
+  void captureLights(const Rc<DxvkContext> ctx);
   void captureSphereLight(const dxvk::RtSphereLight& rtLight);
   void captureDistantLight(const RtDistantLight& rtLight);
+  void captureAtmosphereSkyProbe(const Rc<DxvkContext> ctx);
   void captureInstances(const Rc<DxvkContext> ctx);
   void newInstance(const Rc<DxvkContext> ctx, const RtInstance& rtInstance);
   void captureMaterial(const Rc<DxvkContext> ctx, const LegacyMaterialData& materialData,
