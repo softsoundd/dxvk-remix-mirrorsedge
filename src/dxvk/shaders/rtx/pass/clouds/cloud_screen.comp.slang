@@ -170,10 +170,16 @@ static const uint kQuarterRateOrder[4] = { 0u, 3u, 1u, 2u };
 // growing with height, the shear.
 vec3 cloudPreviousTranslatedPosition(vec3 pixelDirectionWorld, float distanceKm, CloudArgs cloud, AtmosphereArgs atmosphere) {
   const bool isZUp = atmosphere.isZUp != 0;
-  const float heightFraction = cloudHeightFraction(
-    cloudRayAltitudeKm(normalize(cloudWorldToYUp(pixelDirectionWorld, isZUp)), distanceKm, cloud, atmosphere.planetRadius), cloud);
-  const vec3 stepYUp = vec3(cloud.windStepKm.x, cloud.riseStepKm, cloud.windStepKm.y)
+  const float altitude = cloudRayAltitudeKm(normalize(cloudWorldToYUp(pixelDirectionWorld, isZUp)), distanceKm, cloud, atmosphere.planetRadius);
+  const float heightFraction = cloudHeightFraction(altitude, cloud);
+  vec3 stepYUp = vec3(cloud.windStepKm.x, cloud.riseStepKm, cloud.windStepKm.y)
     + vec3(cloud.windDirection.x, 0.0f, cloud.windDirection.y) * (cloud.shearStepKm * heightFraction);
+  if (cloud.upperCoverage > 0.0f)
+  {
+    const vec2 upper = cloudUpperWind(cloud.windStepKm);
+    const float share = smoothstep(cloud.baseAltitudeKm + cloud.thicknessKm, cloud.upperBaseKm, altitude);
+    stepYUp = lerp(stepYUp, vec3(upper.x, cloud.upperRiseStepKm, upper.y), share);
+  }
   return (pixelDirectionWorld * distanceKm - cloudWorldToYUp(stepYUp, isZUp)) * cloud.worldUnitsPerKm;
 }
 
@@ -220,31 +226,37 @@ void writeDebugView(
     break;
   }
   case DEBUG_VIEW_CLOUD_SUN_OPTICAL_DEPTH:
-    if (result.firstHitKm > 0.0f) {
-      const vec3 rel = dirYUp * result.firstHitKm;
-      const vec3 positionKm = vec3(
-        cloud.cameraPositionKm.x + rel.x,
-        cloudRayAltitudeKm(dirYUp, result.firstHitKm, cloud, atmosphere.planetRadius),
-        cloud.cameraPositionKm.z + rel.z);
-      const float opticalDepth = cloudGridContains(positionKm.xz, cloud)
-        ? CloudSunGrid.SampleLevel(CloudVolumeSampler, cloudGridUvw(positionKm, cloud), 0).x
-        : (cloudFarGridContains(positionKm.xz, cloud) ? CloudSunGridFar.SampleLevel(CloudVolumeSampler, cloudFarGridUvw(positionKm, cloud), 0).x : 0.0f);
-      value = vec4(vec3(opticalDepth), 1.0f);
-    }
-    break;
   case DEBUG_VIEW_CLOUD_DIFFUSION_FLUENCE:
-    if (result.meanDepthKm > 0.0f) {
-      const vec3 rel = dirYUp * result.meanDepthKm;
-      const vec3 positionKm = vec3(
-        cloud.cameraPositionKm.x + rel.x,
-        cloudRayAltitudeKm(dirYUp, result.meanDepthKm, cloud, atmosphere.planetRadius),
-        cloud.cameraPositionKm.z + rel.z);
-      const float fluence = cloudGridContains(positionKm.xz, cloud)
-        ? cloudDiffusionFluence(CloudDiffusionGrid, cloudGridUvw(positionKm, cloud))
-        : (cloudFarGridContains(positionKm.xz, cloud) ? cloudDiffusionFluence(CloudDiffusionGridFar, cloudFarGridUvw(positionKm, cloud)) : 0.0f);
-      value = vec4(vec3(fluence), 1.0f);
+  {
+    // The grids cover only the primary layer. The mean depth can fall in the gap between layers.
+    const bool sunDepth = cloud.debugView == DEBUG_VIEW_CLOUD_SUN_OPTICAL_DEPTH;
+    const float distanceKm = sunDepth ? result.firstHitKm : result.meanDepthKm;
+    const float altitudeKm = cloudRayAltitudeKm(dirYUp, distanceKm, cloud, atmosphere.planetRadius);
+    if (distanceKm < 0.0f || cloudPrimaryEmpty(cloud) || !cloudInPrimaryLayer(altitudeKm, cloud))
+    {
+      break;
+    }
+
+    const vec2 xz = cloud.cameraPositionKm.xz + dirYUp.xz * distanceKm;
+    const vec3 positionKm = vec3(xz.x, altitudeKm, xz.y);
+    if (cloudGridContains(xz, cloud))
+    {
+      const vec3 uvw = cloudGridUvw(positionKm, cloud);
+      const float gridValue = sunDepth
+        ? CloudSunGrid.SampleLevel(CloudVolumeSampler, uvw, 0).x
+        : cloudDiffusionFluence(CloudDiffusionGrid, uvw);
+      value = vec4(vec3(gridValue), 1.0f);
+    }
+    else if (cloudFarGridContains(xz, cloud))
+    {
+      const vec3 uvw = cloudFarGridUvw(positionKm, cloud);
+      const float gridValue = sunDepth
+        ? CloudSunGridFar.SampleLevel(CloudVolumeSampler, uvw, 0).x
+        : cloudDiffusionFluence(CloudDiffusionGridFar, uvw);
+      value = vec4(vec3(gridValue), 1.0f);
     }
     break;
+  }
   case DEBUG_VIEW_CLOUD_HISTORY_WEIGHT:
     value = vec4(vec3(historyWeight), 1.0f);
     break;

@@ -77,7 +77,6 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   const vec3 direction = cloudSkyUvToDirection(uv);
   const vec3 origin = vec3(0.0f, max(cloud.cameraPositionKm.y, kPlanetRadiusOffset), 0.0f);
   const vec3 sunDir = normalize(atmosphere.sunDirection);
-  const vec3 planetCenter = getPlanetCenter(atmosphere);
 
   AtmosphereMarchSegment segment;
   const bool marchable = clipAtmosphereMarch(origin, direction, atmosphere, CLOUD_SKY_AP_MAX_DISTANCE_KM, cloud.apStartDistanceKm, segment);
@@ -105,9 +104,11 @@ void main(uint3 threadId : SV_DispatchThreadID) {
         if (cloudShadows && any(sunShadowing > vec3(0.0f))) {
           const vec3 positionKm = vec3(
             cloud.cameraPositionKm.x + direction.x * ts,
-            length(samplePosition - planetCenter) - atmosphere.planetRadius,
+            cloudAltitudeAlong(origin.y, direction.y, ts, atmosphere.planetRadius),
             cloud.cameraPositionKm.z + direction.z * ts);
-          sunShadowing *= cloudShadowTransmittance(cloudSunOpticalDepth(sunGrid, shadowMap, volumeSampler, positionKm, sunDir, cloud), cloud);
+          const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDir,
+            cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius);
+          sunShadowing *= lerp(1.0f, beam, saturate(cloud.shadowStrength));
         }
 
         vec3 stepTransmittance;

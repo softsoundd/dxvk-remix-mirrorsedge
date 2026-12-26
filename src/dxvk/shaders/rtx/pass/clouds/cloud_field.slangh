@@ -33,8 +33,15 @@
 #include "rtx/pass/clouds/cloud_noise.slangh"
 
 // Schneider's value erosion: erode value from below by erosion, renormalised so what survives still reaches 1.
-float cloudValueErosion(float value, float erosion) {
-  return saturate((value - erosion) / max(1.0f - erosion, 1e-4f));
+float cloudValueErosion(float value, float erosion)
+{
+  // The reciprocal slope diverges at 1. Continue along its tangent from 0.8
+  // so increasing erosion still cuts the skin while a full core survives.
+  if (erosion > 0.8f)
+  {
+    return saturate(1.0f - (1.0f - value) * (5.0f + 25.0f * (erosion - 0.8f)));
+  }
+  return saturate((value - erosion) / (1.0f - erosion));
 }
 
 // Detail volume mip whose texels match a footprint (km) at a tap's frequency (cycles per km), so content finer
@@ -48,8 +55,8 @@ float cloudDetailMip(float freqPerKm, float footprintKm, CloudArgs cloud) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Hex lattice de-tiling (Heitz and Neyret 2018's triangle grid with distance preserving tile transforms, so the
-// blended signed distance stays metric enough to step by).
+// Hex lattice de-tiling (Heitz and Neyret 2018's triangle grid). No tile transform
+// increases the length of a step, so the minimum empty radius remains conservative.
 
 struct CloudHexTile {
   float w1;
@@ -61,8 +68,21 @@ struct CloudHexTile {
   float boundaryKm;  // Distance to the nearest triangle edge, past which another vertex may enter the blend
 };
 
-vec2 cloudTileUv(vec2 tileUv, vec2 vertex) {
-  const uint orientation = uint(cloudLatticeHash(vertex, 37.1f) * 8.0f);
+vec2 cloudTileUv(vec2 tileUv, vec2 vertex, float variation, float phase)
+{
+  const float turn = cloudLatticeHash(vertex, 37.1f) * 8.0f;
+  const uint orientation = uint(turn);
+  if (variation > 0.0f)
+  {
+    // Pivot about the vertex. Interpolate from the original tile to a 45 degree
+    // turn with sqrt(2) wider cells. The squared UV scale is 1 - |t| + t*t/2
+    // in [0.5, 1], so the field never changes faster than the distance bound.
+    const vec2 centre = vec2(vertex.x + 0.5f * vertex.y, 0.8660254f * vertex.y) * 0.8f;
+    const vec2 local = tileUv - centre;
+    const float t = variation * (2.0f * frac(turn + phase) - 1.0f);
+    const vec2 axis = vec2(1.0f - 0.5f * abs(t), 0.5f * t);
+    tileUv = centre + vec2(dot(local, axis), dot(local, vec2(-axis.y, axis.x)));
+  }
   if ((orientation & 1u) != 0u) {
     tileUv = tileUv.yx;
   }
@@ -106,24 +126,18 @@ CloudHexTile cloudComputeHexTile(vec2 xzKm, CloudArgs cloud) {
   w = w * w;
   w /= (w.x + w.y + w.z);
 
-  // The dominant vertex first: the coarse optical depth taps read only it.
-  if (w.y > w.x) {
-    const float t = w.x; w.x = w.y; w.y = t;
-    const vec2 tv = v1; v1 = v2; v2 = tv;
-  }
-  if (w.z > w.x) {
-    const float t = w.x; w.x = w.z; w.z = t;
-    const vec2 tv = v1; v1 = v3; v3 = tv;
-  }
-
   CloudHexTile hex;
   hex.w1 = w.x;
   hex.w2 = w.y;
   hex.w3 = w.z;
-  const vec2 tileUv = frac(xzKm / max(cloud.tileKm, 1e-3f));
-  hex.uv1 = cloudTileUv(tileUv, v1);
-  hex.uv2 = cloudTileUv(tileUv, v2);
-  hex.uv3 = cloudTileUv(tileUv, v3);
+  // Rotate before wrapping. Otherwise each tile boundary cuts the rotated
+  // cloud and the two sides no longer agree at the seam.
+  const vec2 tileUv = xzKm / max(cloud.tileKm, 1e-3f);
+  const float variation = saturate(2.0f * abs(cloud.coverageSpread));
+  const float phase = cloudWeatherKey(cloud.weatherSeed).y * (1.0f / 65536.0f);
+  hex.uv1 = cloudTileUv(tileUv, v1, variation, phase);
+  hex.uv2 = cloudTileUv(tileUv, v2, variation, phase);
+  hex.uv3 = cloudTileUv(tileUv, v3, variation, phase);
   hex.boundaryKm = max(boundaryKm, 0.0f);
   return hex;
 }
@@ -140,14 +154,29 @@ struct CloudColumn {
 
 CloudColumn cloudComputeColumn(vec4 placement, float coverage, CloudArgs cloud) {
   CloudColumn column;
-  const float band = max(cloud.columnFeather, 0.02f);
-  column.presence = saturate((placement.r - (1.0f - coverage)) / band);
+  // The feather cannot exceed the interval from the waterline to peak strength.
+  // Otherwise even a saturated updraft can disappear when the top is steep.
+  const float band = min(max(cloud.columnFeather, 0.02f), max(coverage, 1e-4f));
+  const float feather = (placement.r - (1.0f - coverage)) / band;
+  column.presence = saturate(feather);
   column.baseFrac = saturate(placement.b * cloud.columnBaseVariation);
   const float topJitter = lerp(1.0f - saturate(cloud.columnTopVariation), 1.0f, saturate(placement.g));
-  column.topFrac = column.baseFrac
-    + (1.0f - column.baseFrac) * pow(column.presence, max(cloud.columnTopShape, 0.05f)) * topJitter;
-  // Stratiform layers stop at a common inversion rather than each cloud finding its own top.
-  column.topFrac = min(column.topFrac, column.baseFrac + (1.0f - column.baseFrac) * saturate(cloud.columnTopFlatten));
+  // Growth is a fraction of the height available under the inversion. Capping
+  // after growth would make every saturated core of a low deck equally tall.
+  // Round the shoulder where presence saturates. Limit the width so the
+  // strongest column still reaches full height and the waterline stays fixed.
+  const float knee = clamp(coverage / band - 1.0f, 0.0f, 0.4f);
+  float growth = column.presence;
+  if (knee > 0.0f)
+  {
+    const float overlap = max(knee - abs(feather - 1.0f), 0.0f);
+    growth -= overlap * overlap / (4.0f * knee);
+  }
+  const float shoulder = saturate((placement.r - (1.0f - coverage)) / max(coverage, 1e-4f));
+  const float shoulderWeight = 0.7f * (1.0f - smoothstep(0.0f, 0.28f, band));
+  const float strength = lerp(growth, shoulder, shoulderWeight);
+  const float rise = min(pow(strength, max(cloud.columnTopShape, 0.05f)), saturate(cloud.columnTopFlatten));
+  column.topFrac = column.baseFrac + (1.0f - column.baseFrac) * rise * topJitter;
   return column;
 }
 
@@ -155,13 +184,23 @@ CloudColumn cloudComputeColumn(vec4 placement, float coverage, CloudArgs cloud) 
 // each keeps its character as it drifts.
 vec2 cloudControls(vec2 xzKm, CloudArgs cloud) {
   const vec2 fieldXz = cloudFieldXz(xzKm, cloud);
+  const vec2 key = cloudWeatherKey(cloud.weatherSeed);
   float typeNoise = 0.5f;
   float coverageNoise = 0.5f;
   if (cloud.typeSpread != 0.0f) {
-    typeNoise = cloudControlField2D(fieldXz * cloud.typeSpreadFrequency, 200.0f);
+    typeNoise = cloudControlField2D(fieldXz * cloud.typeSpreadFrequency + vec2(0.63f, 0.24f), 200.0f, key);
   }
   if (cloud.coverageSpread != 0.0f) {
-    coverageNoise = cloudControlField2D(fieldXz * cloud.coverageSpreadFrequency, 250.0f);
+    // A long bank organises smaller patches. Its orientation is fixed for
+    // the seed and travels with the field even when the wind turns.
+    const vec2 p = fieldXz * cloud.coverageSpreadFrequency;
+    const vec2 axis = normalize(key - vec2(32767.5f));
+    const vec2 alongAcross = vec2(dot(p, axis), dot(p, vec2(-axis.y, axis.x)));
+    const float bank = cloudControlField2D(alongAcross * vec2(0.25f, 0.5f) + vec2(0.31f, 0.58f), 250.0f, key);
+    const float patch = cloudControlField2D(p + vec2(0.23f, 0.71f), 319.0f, key);
+    // Half the frequency plus half the amplitude keeps the original
+    // gradient bound for empty-space skipping.
+    coverageNoise = saturate(bank + 0.5f * (patch - 0.5f));
   }
   return vec2(
     saturate(cloud.cloudType + (typeNoise - 0.5f) * cloud.typeSpread),
@@ -196,8 +235,7 @@ struct CloudDensitySample {
 
 // positionKm: cloud frame position (x / z world, y altitude). cameraDistKm drives the near-camera detail; the
 // bakes pass a huge value so they never depend on the camera. footprintKm is the pixel footprint the detail
-// taps filter to, zero for none. coarse drops the hex blend and the de-tiling tap, for live optical depth taps
-// that cannot see either.
+// taps filter to, zero for none. Coarse shadow taps omit the second detail lookup.
 CloudDensitySample cloudSampleDensity(
   vec3 positionKm, float heightFraction, float typeLocal, float coverageLocal, float cameraDistKm, float footprintKm,
   bool coarse, CloudArgs cloud, Texture3D<float> nvdfSdf, Texture3D<float4> detailNoise, SamplerState volumeSampler)
@@ -206,6 +244,12 @@ CloudDensitySample cloudSampleDensity(
   result.density = 0.0f;
   result.emptyKm = 0.0f;
   result.surfaceKm = 0.0f;
+  if (cloudPrimaryEmpty(cloud))
+  {
+    result.emptyKm = 1e4f;
+    result.surfaceKm = result.emptyKm;
+    return result;
+  }
 
   // Wind translates the field: density(x) = field(x - offset) moves it along the wind.
   const vec3 windOffset = vec3(cloud.windOffsetKm.x, 0.0f, cloud.windOffsetKm.y);
@@ -221,15 +265,11 @@ CloudDensitySample cloudSampleDensity(
   if ((cloud.flags & CLOUD_FLAG_HEX_TILING) != 0) {
     const CloudHexTile hex = cloudComputeHexTile(perturbed.xz, cloud);
     const float s1 = nvdfSdf.SampleLevel(volumeSampler, vec3(hex.uv1.x, v, hex.uv1.y), 0);
-    if (coarse) {
-      sdfKm = s1;
-      sdfMinKm = s1;
-    } else {
-      const float s2 = nvdfSdf.SampleLevel(volumeSampler, vec3(hex.uv2.x, v, hex.uv2.y), 0);
-      const float s3 = nvdfSdf.SampleLevel(volumeSampler, vec3(hex.uv3.x, v, hex.uv3.y), 0);
-      sdfKm = hex.w1 * s1 + hex.w2 * s2 + hex.w3 * s3;
-      sdfMinKm = min(s1, min(s2, s3));
-    }
+    // Shadow taps must follow the same continuous surface, especially on backlit edges.
+    const float s2 = nvdfSdf.SampleLevel(volumeSampler, vec3(hex.uv2.x, v, hex.uv2.y), 0);
+    const float s3 = nvdfSdf.SampleLevel(volumeSampler, vec3(hex.uv3.x, v, hex.uv3.y), 0);
+    sdfKm = hex.w1 * s1 + hex.w2 * s2 + hex.w3 * s3;
+    sdfMinKm = min(s1, min(s2, s3));
     tileBoundaryKm = hex.boundaryKm;
   } else {
     const vec2 tileUv = frac(perturbed.xz / max(cloud.tileKm, 1e-3f));
@@ -239,23 +279,37 @@ CloudDensitySample cloudSampleDensity(
 
   // Coverage as a live level set offset against the coverage the body was baked at. The horizon bias shrinks the
   // bodies further; its shift varies over the field, so the empty radius shrinks by the shift's steepest gradient.
-  float offsetKm = (coverageLocal - cloud.nvdfNominalCoverage) * cloud.nvdfCoverageOffsetKm;
+  float offsetKm = (cloud.coverage - cloud.nvdfNominalCoverage) * cloud.nvdfCoverageOffsetKm;
   float biasFade = 1.0f;
-  float emptyScale = 1.0f;
+  float offsetGradient = 0.0f;
+  if (cloud.coverageSpread != 0.0f)
+  {
+    // Dry patches dissolve weak columns first. Scale this loss to the body,
+    // even when a small live coverage offset only moves its skin by metres.
+    // Wet areas can fill gaps more gently without extruding the whole slab.
+    const float extentKm = min(cloud.thicknessKm * cloud.columnTopFlatten, min(cloud.cellSizeKm, cloud.tileKm));
+    const float dryKm = max(cloud.nvdfCoverageOffsetKm, 0.8f * extentKm);
+    const float wetKm = max(cloud.nvdfCoverageOffsetKm, 0.15f * extentKm);
+    const float delta = coverageLocal - cloud.coverage;
+    offsetKm += delta * (delta < 0.0f ? dryKm : wetKm);
+    biasFade = smoothstep(0.0f, max(0.5f * cloud.coverage, 0.001f), coverageLocal);
+    // Each axis of smooth value noise has slope at most 1.5 per cell.
+    offsetGradient = 1.5f * sqrt(2.0f) * abs(cloud.coverageSpread) * cloud.coverageSpreadFrequency * dryKm;
+  }
   if (cloud.horizonBiasShiftKm > 0.0f) {
     const float reduction = cloudHorizonBiasReduction(positionKm.xz, cloud);
     offsetKm -= reduction * cloud.horizonBiasShiftKm;
     // Cores deeper than the shift fade out over the bias's last tenth.
-    biasFade = saturate((1.0f - reduction) * 10.0f);
-    emptyScale = 1.0f / (1.0f + abs(cloud.horizonBias) * cloud.horizonBiasShiftKm * 1.5f
-      / max(cloud.horizonBiasEndKm - cloud.horizonBiasStartKm, 1e-3f));
+    biasFade *= saturate((1.0f - reduction) * 10.0f);
+    offsetGradient += abs(cloud.horizonBias) * cloud.horizonBiasShiftKm * 1.5f
+      / max(cloud.horizonBiasEndKm - cloud.horizonBiasStartKm, 1e-3f);
   }
   float sdfLive = sdfKm - offsetKm;
 
   // Both level set displacements below can push the surface out by at most half their amplitude.
   const float wobbleKm = max(cloud.wobbleStrength, 0.0f) * 0.6f;
   const float maxOutwardKm = 0.5f * (wobbleKm + cloud.shapeVarietyKm);
-  result.emptyKm = min((sdfMinKm - offsetKm - maxOutwardKm) * emptyScale, tileBoundaryKm);
+  result.emptyKm = min((sdfMinKm - offsetKm - maxOutwardKm) / (1.0f + offsetGradient), tileBoundaryKm);
   result.surfaceKm = sdfLive - maxOutwardKm;
   if (sdfLive >= maxOutwardKm) {
     return result;
@@ -286,13 +340,24 @@ CloudDensitySample cloudSampleDensity(
     frac(vec3(boilPosMid.z, boilPosMid.y, -boilPosMid.x) * (midFreq * 0.7548777f) + vec3(0.17f, 0.83f, 0.41f)),
     cloudDetailMip(midFreq * 0.7548777f, footprintKm, cloud));
   const vec4 noiseMid = saturate(0.5f + (lerp(noiseMidA, noiseMidB, 0.4f) - 0.5f) * 1.3867505f);
-  const float wobbleMid = lerp(noiseMid.r - 0.5f, noiseMid.b * 0.3f - 0.15f, typeShaped);
+  // Use the billow channel at a larger amplitude on the rising shoulders of cumulus.
+  // Let smaller billows develop below a deep layer's highest towers.
+  const float rise = smoothstep(0.04f, 0.38f, heightFraction * cloud.thicknessKm /
+    min(cloud.thicknessKm * cloud.columnTopFlatten, cloud.shapeVarietyWavelengthKm));
+  const float billowAmplitude = lerp(0.4f, 0.9f, rise);
+  const float wobbleMid = lerp(noiseMid.r - 0.5f, (noiseMid.b - 0.5f) * billowAmplitude, typeShaped);
 
-  // Conservative surface gate on the mid tap alone: the base tap wobble below moves the surface out by at most
-  // 0.3 x wobbleKm.
-  const float sdfAfterMid = sdfLive - 0.4f * wobbleMid * wobbleKm - wobbleMid * cloud.shapeVarietyKm;
-  result.surfaceKm = sdfAfterMid - 0.3f * wobbleKm;
-  if (sdfAfterMid >= 0.3f * wobbleKm) {
+  // Use part of the lobe displacement for the smaller rolls on its surface. Erosion
+  // strips material off those rolls independently. Limit relief on short wavelengths
+  // to avoid detached shells. Both scales share the existing empty-space bound.
+  const float shallow = 1.0f - smoothstep(0.3f, 1.4f, cloud.thicknessKm * cloud.columnTopFlatten);
+  const float reliefShare = lerp(0.32f, 0.09f, smoothstep(0.0f, 0.75f, cloud.erosionStrength)) + 0.26f * shallow;
+  const float reliefKm = min(reliefShare * cloud.shapeVarietyKm, 0.38f / max(detailFreq, 1e-3f));
+  const float lobeKm = (cloud.shapeVarietyKm - reliefKm) * lerp(0.36f, 1.0f, rise);
+  const float sdfAfterMid = sdfLive - (0.4f * wobbleKm + lobeKm) * wobbleMid;
+  result.surfaceKm = sdfAfterMid - 0.5f * (0.6f * wobbleKm + reliefKm);
+  if (result.surfaceKm >= 0.0f)
+  {
     return result;
   }
 
@@ -312,14 +377,19 @@ CloudDensitySample cloudSampleDensity(
   if (coarse) {
     noise = noiseA;
   } else {
+    // A rotated, coarser band bridges the wavelength gap between lobes and wisps.
+    const vec3 rotated = vec3(0.8f * boilPos.x + 0.6f * boilPos.z, boilPos.y, 0.8f * boilPos.z - 0.6f * boilPos.x);
+    const float secondFreq = detailFreq * 0.381966f;
     const vec4 noiseB = detailNoise.SampleLevel(volumeSampler,
-      frac(boilPos * (detailFreq * 0.531f) + vec3(0.37f, 0.61f, 0.13f)),
-      cloudDetailMip(detailFreq * 0.531f, footprintKm, cloud));
+      frac(rotated * secondFreq + vec3(0.37f, 0.61f, 0.13f)), cloudDetailMip(secondFreq, footprintKm, cloud));
     noise = saturate(0.5f + (lerp(noiseA, noiseB, 0.4f) - 0.5f) * 1.35f);
   }
 
   float wispyNoise = lerp(noise.r, noise.g, profileProv);
-  const float billowyNoise = lerp(noise.b * 0.3f, noise.a * 0.3f, pow(profileProv, 0.25f));
+  // A shallow cloud has little room for large lobes. Recover some smaller
+  // variations in its rim from the already filtered wispy channel.
+  // The billow channels peak at the centres of the lobes. Erode between them.
+  const float billowyNoise = lerp((1.0f - lerp(noise.b, noise.a, pow(profileProv, 0.25f))) * 0.3f, wispyNoise, 0.25f * shallow);
   float noiseComposite = lerp(wispyNoise, billowyNoise, typeShaped);
 
   // Fly-through detail: twice folded noise replaces a slice of the erosion within 0.6 km.
@@ -335,10 +405,14 @@ CloudDensitySample cloudSampleDensity(
   // Zero mean silhouette wobble: moves the surface both ways, knuckles out and crevices in.
   const float wispyWobble = lerp(noise.r, noise.g, 0.5f) - 0.5f;
   const float billowyWobble = lerp(noise.b, noise.a, 0.5f) * 0.3f - 0.15f;
-  float wobbleSignal = lerp(wispyWobble, billowyWobble, typeShaped);
-  wobbleSignal = wobbleSignal * 0.6f + wobbleMid * 0.4f;
-
-  sdfLive -= wobbleSignal * wobbleKm + wobbleMid * cloud.shapeVarietyKm;
+  const float wobbleSignal = lerp(wispyWobble, billowyWobble, typeShaped);
+  const float strands = 0.5f - lerp(noise.r, noise.g, 0.25f);
+  const float rolls = clamp((lerp(noise.b, noise.a, 0.25f) - 0.5f) * 1.5f, -0.5f, 0.5f);
+  const float relief = lerp(strands, rolls, typeShaped);
+  sdfLive = sdfAfterMid - 0.6f * wobbleSignal * wobbleKm - reliefKm * relief;
+  // Displacement and local cover can extend the surface outside the marched slab.
+  // Bring the density back to zero at the limits instead of slicing a solid cloud.
+  sdfLive = max(sdfLive, -cloud.thicknessKm * min(heightFraction, 1.0f - heightFraction));
   result.surfaceKm = sdfLive;
 
   // The profile gate on the displaced surface.
@@ -356,7 +430,7 @@ CloudDensitySample cloudSampleDensity(
       frac(boilPosFine * (detailFreq * 2.11f) + vec3(0.17f, 0.83f, 0.47f)),
       cloudDetailMip(detailFreq * 2.11f, footprintKm, cloud));
     const float fineWispy = lerp(noiseFine.r, noiseFine.g, 0.5f);
-    const float fineBillowy = lerp(noiseFine.b, noiseFine.a, 0.5f) * 0.3f;
+    const float fineBillowy = (1.0f - lerp(noiseFine.b, noiseFine.a, 0.5f)) * 0.3f;
     fineMix = saturate(cloud.fineDetailStrength * 0.35f) * fineFade;
     noiseComposite = lerp(noiseComposite, lerp(fineWispy, fineBillowy, typeShaped), fineMix);
     wispyNoise = lerp(wispyNoise, fineWispy, fineMix);
@@ -371,7 +445,7 @@ CloudDensitySample cloudSampleDensity(
     const vec4 noiseNear = detailNoise.SampleLevel(volumeSampler,
       frac(boilPosFine * (detailFreq * 4.37f) + vec3(0.61f, 0.07f, 0.29f)),
       cloudDetailMip(detailFreq * 4.37f, footprintKm, cloud));
-    const float nearComposite = lerp(lerp(noiseNear.r, noiseNear.g, 0.5f), lerp(noiseNear.b, noiseNear.a, 0.5f) * 0.3f, typeShaped);
+    const float nearComposite = lerp(lerp(noiseNear.r, noiseNear.g, 0.5f), (1.0f - lerp(noiseNear.b, noiseNear.a, 0.5f)) * 0.3f, typeShaped);
     const float nearMix = saturate(cloud.nearDetailStrength * 0.3f) * nearFade;
     noiseComposite = lerp(noiseComposite, nearComposite, nearMix);
     wispyNoise = lerp(wispyNoise, lerp(noiseNear.r, noiseNear.g, 0.5f), nearMix);

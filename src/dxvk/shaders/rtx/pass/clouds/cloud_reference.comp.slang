@@ -23,9 +23,9 @@
 // Ground truth for the cloud layer: a progressive path tracer of the same field under the same sun, sky and
 // ground, against which the march's lighting model is judged (debug views Clouds Reference and Reference Error).
 //
-// Free flights use delta tracking (Woodcock) against the field's maximum extinction, jumping the body distance
-// field's provably empty radius (and the air above and below the slab), so the kilometres of air between
-// clouds cost a handful of steps. The sun is sampled at every collision by ratio tracking toward it, traced with
+// Free flights use delta tracking (Woodcock) against each layer's maximum extinction. Shell crossings skip
+// the clear gap and the lower field's distance bound skips empty space within that layer.
+// The sun is sampled at every collision by ratio tracking toward it through both layers, traced with
 // a probability that follows the sun grid's estimate of its transmittance (the estimate sets only the
 // probability, so the result stays unbiased). Paths leaving through the top see the sky's spherical harmonics
 // there, the same sky the march lights the clouds with. Paths leaving through the base reach a Lambertian
@@ -146,91 +146,132 @@ struct ReferencePath {
   vec3 radiance;            // Gathered so far, the air in front of the first collision included
 };
 
-// Extinction at a cloud frame position, scaled by mediumScale (1, or 1 - f in the similar medium). emptyKm is the
-// radius around it the field guarantees empty.
-float pointExtinction(vec3 positionKm, float mediumScale, CloudArgs cloud, out float emptyKm) {
-  // Outside the slab the nearest point of it is straight up or down, the shells being concentric.
-  const float topKm = cloud.baseAltitudeKm + cloud.thicknessKm;
-  if (positionKm.y <= cloud.baseAltitudeKm || positionKm.y >= topKm) {
-    emptyKm = positionKm.y <= cloud.baseAltitudeKm ? cloud.baseAltitudeKm - positionKm.y : positionKm.y - topKm;
+// Sample the lower field at full resolution, keeping all camera-dependent controls anchored to the eye.
+float referenceLowerDensity(vec3 positionKm, CloudArgs cloud, out float emptyKm)
+{
+  emptyKm = 0.0f;
+  if (!cloudInPrimaryLayer(positionKm.y, cloud))
+  {
     return 0.0f;
   }
-  emptyKm = 0.0f;
   const float heightFraction = cloudHeightFraction(positionKm.y, cloud);
   const vec2 controls = cloudControls(positionKm.xz, cloud);
   const float cameraDistanceKm = length(positionKm - cloud.cameraPositionKm);
   const CloudDensitySample s = cloudSampleDensity(
     positionKm, heightFraction, controls.x, controls.y, cameraDistanceKm, 0.0f, false, cloud, CloudNvdf, CloudDetailNoise, CloudVolumeSampler);
-  emptyKm = s.emptyKm;
-  return mediumScale * cloud.extinctionKm * s.density * cloudVerticalProfile(heightFraction, cloud);
+  emptyKm = s.density > 0.0f ? 0.0f : max(s.emptyKm, 0.0f);
+  return s.density * cloudVerticalProfile(heightFraction, cloud);
 }
 
-float referenceMajorant(float mediumScale, CloudArgs cloud) {
-  return max(mediumScale * cloud.extinctionKm * max(cloud.adiabaticMax, 1.0f), 1e-3f);
+// At each vertex the shell solver needs the cosine against the *local* up vector. The horizontal
+// displacement and scattering angles stay in the eye's tangent frame throughout the path.
+vec3 referenceUp(vec3 positionKm, CloudArgs cloud, float planetRadiusKm)
+{
+  const vec2 horizontal = (positionKm.xz - cloud.cameraPositionKm.xz) / (planetRadiusKm + positionKm.y);
+  return vec3(horizontal.x, sqrt(saturate(1.0f - dot(horizontal, horizontal))), horizontal.y);
 }
 
-// Path vertices advance along a direction with the altitude following the planet's curvature like the march's.
-vec3 advance(vec3 positionKm, vec3 direction, float t, float planetRadiusKm) {
-  return vec3(positionKm.x + direction.x * t, cloudAltitudeAlong(positionKm.y, direction.y, t, planetRadiusKm), positionKm.z + direction.z * t);
+vec3 advance(vec3 positionKm, vec3 ray, float t, float planetRadiusKm)
+{
+  return vec3(positionKm.x + ray.x * t, cloudAltitudeAlong(positionKm.y, ray.y, t, planetRadiusKm), positionKm.z + ray.z * t);
 }
 
-// Delta tracking from a point along a direction, up to tMax: the collision distance, or -1 for none. Each
-// tentative collision's sample also says whether the next step may jump empty space instead.
-float freeFlight(vec3 positionKm, vec3 direction, float tMax, float mediumScale, CloudArgs cloud, float planetRadiusKm, inout ReferenceRng rng) {
-  const float majorant = referenceMajorant(mediumScale, cloud);
-  float emptyKm;
-  float extinction = pointExtinction(positionKm, mediumScale, cloud, emptyKm);
-  float t = 0.0f;
-  for (uint i = 0u; i < 4096u; ++i) {
-    const bool jump = extinction <= 0.0f && emptyKm > 1e-4f;
-    t += jump ? emptyKm * 0.95f : -log(max(nextRandom(rng), 1e-7f)) / majorant;
-    if (t >= tMax) {
-      return -1.0f;
+struct ReferenceTrace
+{
+  float collisionKm;
+  float transmittance;
+};
+
+// Delta tracking stops at the first accepted collision. Ratio tracking instead carries one
+// transmittance estimate through all crossings on a ray to the sun.
+ReferenceTrace traceCloudRay(vec3 originKm, vec3 ray, float limitKm, bool exact, bool primary, bool shadow,
+  CloudArgs cloud, float planetRadiusKm, inout ReferenceRng rng)
+{
+  ReferenceTrace result;
+  result.collisionKm = -1.0f;
+  result.transmittance = 1.0f;
+  CloudArgs geometry = cloud;
+  geometry.cameraPositionKm = originKm;
+  for (int piece = cloudFirstPiece(ray, geometry); piece < cloudPieceEnd(geometry); ++piece)
+  {
+    float entryKm;
+    float exitKm;
+    if (!cloudPieceSpan(ray, geometry, planetRadiusKm, piece, entryKm, exitKm))
+    {
+      continue;
     }
-    extinction = pointExtinction(advance(positionKm, direction, t, planetRadiusKm), mediumScale, cloud, emptyKm);
-    if (!jump && nextRandom(rng) * majorant < extinction) {
-      return t;
+    exitKm = min(exitKm, limitKm);
+    if (exitKm <= entryKm)
+    {
+      continue;
     }
-  }
-  return -1.0f;
-}
 
-// Ratio tracking toward a direction to the slab's exit: an unbiased transmittance estimate.
-float ratioTracking(vec3 positionKm, vec3 direction, float mediumScale, CloudArgs cloud, float planetRadiusKm, inout ReferenceRng rng) {
-  const float tExit = cloudSlabExitDistance(positionKm.y, direction.y, cloud, planetRadiusKm);
-  if (tExit <= 0.0f) {
-    return 0.0f;
-  }
-  const float majorant = referenceMajorant(mediumScale, cloud);
-  float transmittance = 1.0f;
-  float t = 0.0f;
-  bool jump = false;
-  float emptyKm = 0.0f;
-  for (uint i = 0u; i < 4096u; ++i) {
-    t += jump ? emptyKm * 0.95f : -log(max(nextRandom(rng), 1e-7f)) / majorant;
-    if (t >= tExit) {
-      break;
-    }
-    const float extinction = pointExtinction(advance(positionKm, direction, t, planetRadiusKm), mediumScale, cloud, emptyKm);
-    if (!jump) {
-      transmittance *= 1.0f - min(extinction / majorant, 1.0f);
-      // Russian roulette once the estimate is negligible, keeping it unbiased.
-      if (transmittance < 1e-3f) {
-        if (nextRandom(rng) > 0.1f) {
-          return 0.0f;
+    // Each medium has a different majorant and forward peak. Resample on entry while
+    // measuring every position from the original vertex to preserve grazing-ray curvature.
+    const bool upper = cloudPieceIsUpper(piece);
+    const float forwardPeak = upper ? cloud.upperForwardPeak : cloud.forwardPeakFraction;
+    const float scale = exact ? 1.0f : 1.0f - forwardPeak;
+    const float extinction = scale * (upper ? cloud.upperOpticalDepth / kCloudUpperDepthKm : cloud.extinctionKm);
+    const float maxDensity = upper ? 1.0f : max(cloud.adiabaticMax, 1.0f);
+    const float majorant = max(extinction * maxDensity, 1e-3f);
+    float t = entryKm;
+    float emptyKm = 0.0f;
+    for (uint i = 0u; i < 4096u; ++i)
+    {
+      const bool jump = emptyKm > 1e-4f;
+      t += jump ? emptyKm * 0.95f : -log(max(nextRandom(rng), 1e-7f)) / majorant;
+      if (t >= exitKm)
+      {
+        break;
+      }
+      const vec3 positionKm = advance(originKm, ray, t, planetRadiusKm);
+      float density;
+      if (upper)
+      {
+        density = cloudUpperDensity(positionKm, 0.0f, cloud);
+        if (primary)
+        {
+          density *= cloudUpperRange(t, cloud);
         }
-        transmittance *= 10.0f;
+      }
+      else
+      {
+        density = referenceLowerDensity(positionKm, cloud, emptyKm);
+      }
+      // A conservative distance jump ends at a probe, never a Poisson sample.
+      if (jump)
+      {
+        continue;
+      }
+      const float accept = saturate(density * extinction / majorant);
+      if (shadow)
+      {
+        result.transmittance *= 1.0f - accept;
+        if (result.transmittance < 1e-3f)
+        {
+          if (nextRandom(rng) > 0.1f)
+          {
+            result.transmittance = 0.0f;
+            return result;
+          }
+          result.transmittance *= 10.0f;
+        }
+      }
+      else if (nextRandom(rng) < accept)
+      {
+        result.collisionKm = t;
+        return result;
       }
     }
-    jump = extinction <= 0.0f && emptyKm > 1e-4f;
   }
-  return transmittance;
+  return result;
 }
 
 // The sun grid's estimate of the transmittance toward the sun in the similar medium (an upper bound on the
 // exact medium's), or 1 outside the grid's window.
 float sunTransmittanceEstimate(vec3 positionKm, CloudArgs cloud) {
-  if (!cloudGridContains(positionKm.xz, cloud)) {
+  if (positionKm.y >= cloud.baseAltitudeKm + cloud.thicknessKm || !cloudGridContains(positionKm.xz, cloud))
+  {
     return 1.0f;
   }
   const float opticalDepth = CloudSunGrid.SampleLevel(CloudVolumeSampler, cloudGridUvw(positionKm, cloud), 0).x;
@@ -245,9 +286,9 @@ vec3 rotateAbout(vec3 axis, float cosTheta, float phi) {
   return normalize(axis * cosTheta + tangent * (sinTheta * cos(phi)) + bitangent * (sinTheta * sin(phi)));
 }
 
-// Scattering cosine drawn from one channel's droplet phase (the row nearest this layer's effective radius).
+// Draw from the same mixture of radius rows that cloudMiePhase linearly filters.
 float samplePhaseCosine(uint channel, CloudArgs cloud, inout ReferenceRng rng) {
-  const float row = clamp(round(cloud.phaseLutRow), 0.0f, float(CLOUD_PHASE_LUT_RADII - 1));
+  const float row = clamp(floor(cloud.phaseLutRow + nextRandom(rng)), 0.0f, float(CLOUD_PHASE_LUT_RADII - 1));
   uint width, height;
   CloudPhaseInverseCdf.GetDimensions(width, height);
   const float x = nextRandom(rng) * float(width) - 0.5f;
@@ -266,12 +307,12 @@ float sampleHgCosine(float g, float u) {
   return clamp((1.0f + g * g - s * s) / (2.0f * g), -1.0f, 1.0f);
 }
 
-// What a path leaving the layer without meeting the ground sees: the sky's harmonics (both hemispheres) at the
-// top for paths going up, at the base for paths going down.
+// A ray that misses the ground escapes above the shells, even if it initially descended.
+// The top of the sky atlas represents both decks, as in the view march.
 vec3 environmentRadiance(vec3 direction) {
   float basis[CLOUD_SKY_SH_COEFFICIENTS];
   cloudShBasis(direction, basis);
-  const int altitude = direction.y > 0.0f ? CLOUD_SKY_SH_ALTITUDES - 1 : 0;
+  const int altitude = CLOUD_SKY_SH_ALTITUDES - 1;
   vec3 radiance = vec3(0.0f);
   [unroll]
   for (int m = 0; m < CLOUD_SKY_SH_COEFFICIENTS; ++m) {
@@ -312,26 +353,11 @@ bool startPath(uint2 pixel, CloudArgs cloud, AtmosphereArgs atmosphere, inout Re
     sceneDistanceKm = length(cameraReconstructViewPosition(cb.camera, directions.viewDirection, linearViewZ)) * kmPerWorldUnit;
   }
 
-  // The first collision, over both slab crossings.
   const float planetRadiusKm = atmosphere.planetRadius;
-  const float mediumScale = cloud.referenceExactBounces > 0u ? 1.0f : 1.0f - cloud.forwardPeakFraction;
-  float collisionT = -1.0f;
-  for (int piece = 0; piece < 2 && collisionT < 0.0f; ++piece) {
-    float tEntry, tExit;
-    if (!cloudSlabSpan(dirYUp, cloud, planetRadiusKm, piece, tEntry, tExit)) {
-      continue;
-    }
-    tExit = min(tExit, min(sceneDistanceKm, cloud.maxMarchKm));
-    if (tExit <= tEntry) {
-      continue;
-    }
-    const vec3 entryKm = vec3(cloud.cameraPositionKm.x + dirYUp.x * tEntry, cloudRayAltitudeKm(dirYUp, tEntry, cloud, planetRadiusKm),
-      cloud.cameraPositionKm.z + dirYUp.z * tEntry);
-    const float t = freeFlight(entryKm, dirYUp, tExit - tEntry, mediumScale, cloud, planetRadiusKm, rng);
-    if (t >= 0.0f) {
-      collisionT = tEntry + t;
-    }
-  }
+  const float limitKm = min(sceneDistanceKm, cloud.maxMarchKm);
+  const ReferenceTrace cameraRay = traceCloudRay(cloud.cameraPositionKm, dirYUp, limitKm,
+    cloud.referenceExactBounces > 0u, true, false, cloud, planetRadiusKm, rng);
+  const float collisionT = cameraRay.collisionKm;
   if (collisionT < 0.0f) {
     return false;
   }
@@ -342,8 +368,7 @@ bool startPath(uint2 pixel, CloudArgs cloud, AtmosphereArgs atmosphere, inout Re
   apUv.y = cloudClampToTexelCentres(apUv.y, float(CLOUD_SKY_AP_LUT_HEIGHT));
   const CloudAirSegment air = cloudSampleSkyAp(apUv, collisionT, cloud);
 
-  path.positionKm = vec3(cloud.cameraPositionKm.x + dirYUp.x * collisionT, cloudRayAltitudeKm(dirYUp, collisionT, cloud, planetRadiusKm),
-    cloud.cameraPositionKm.z + dirYUp.z * collisionT);
+  path.positionKm = advance(cloud.cameraPositionKm, dirYUp, collisionT, planetRadiusKm);
   path.collision = 0.0f;
   path.direction = dirYUp;
   path.throughput = cloud.albedoTint * air.transmittance;
@@ -357,67 +382,90 @@ bool startPath(uint2 pixel, CloudArgs cloud, AtmosphereArgs atmosphere, inout Re
 // added, or lost the roulette).
 bool scatterPath(CloudArgs cloud, AtmosphereArgs atmosphere, inout ReferencePath path, inout ReferenceRng rng) {
   const float planetRadiusKm = atmosphere.planetRadius;
-  const float similarity = 1.0f - cloud.forwardPeakFraction;
   const uint collision = uint(path.collision);
   const bool exact = collision < cloud.referenceExactBounces;
-  const vec3 sunDir = normalize(atmosphere.sunDirection);
-  const vec3 sunIrradiance = cloudSunIrradiance(vec3(0.0f, path.positionKm.y, 0.0f), atmosphere);
+  const float groundKm = min(kGroundAltitudeKm, 0.5f * cloud.baseAltitudeKm);
+  const bool ground = path.positionKm.y <= groundKm;
+  const float albedo = saturate(atmosphere.groundAlbedo);
+  CloudArgs medium = cloud;
+  if (cloud.upperCoverage > 0.0f && path.positionKm.y >= cloud.upperBaseKm)
+  {
+    medium.phaseLutRow = cloud.upperPhaseRow;
+    medium.truncatedAsymmetry = cloud.upperTruncatedAsymmetry;
+  }
 
-  if (path.positionKm.y < 0.5f * cloud.baseAltitudeKm) {
-    // The ground: Lambertian, lit by the sun through the clouds, the path going on upward cosine weighted.
-    const float albedo = saturate(atmosphere.groundAlbedo);
-    if (sunDir.y > 0.0f && any(sunIrradiance > vec3(0.0f))) {
-      const float transmittance = ratioTracking(path.positionKm, sunDir, exact ? 1.0f : similarity, cloud, planetRadiusKm, rng);
-      path.radiance += path.throughput * sunIrradiance * (albedo * (1.0f / kPi) * sunDir.y * transmittance);
-    }
-    path.throughput *= albedo;
-    const float u = nextRandom(rng);
-    const float phi = 2.0f * kPi * nextRandom(rng);
-    const float sinTheta = sqrt(u);
-    path.direction = vec3(sinTheta * cos(phi), sqrt(max(1.0f - u, 0.0f)), sinTheta * sin(phi));
-  } else {
-    if (any(sunIrradiance > vec3(0.0f))) {
-      const float traceProbability = clamp(sunTransmittanceEstimate(path.positionKm, cloud) * 64.0f, 1.0f / 32.0f, 1.0f);
-      if (nextRandom(rng) < traceProbability) {
-        const float transmittance = ratioTracking(path.positionKm, sunDir, exact ? 1.0f : similarity, cloud, planetRadiusKm, rng);
-        if (transmittance > 0.0f) {
+  const vec3 up = referenceUp(path.positionKm, cloud, planetRadiusKm);
+  const vec3 sunDir = normalize(atmosphere.sunDirection);
+  const float muSun = dot(sunDir, up);
+  // Recover the position in the atmosphere's tangent frame without subtracting two planet radii.
+  const vec2 rel = path.positionKm.xz - cloud.cameraPositionKm.xz;
+  const float height = path.positionKm.y - dot(rel, up.xz) / (1.0f + up.y);
+  const vec3 sunIrradiance = cloudSunIrradiance(vec3(rel.x, height, rel.y), atmosphere);
+  if (any(sunIrradiance > vec3(0.0f)) && (!ground || muSun > 0.0f))
+  {
+    const float probability = ground ? 1.0f : clamp(sunTransmittanceEstimate(path.positionKm, cloud) * 64.0f, 1.0f / 32.0f, 1.0f);
+    if (ground || nextRandom(rng) < probability)
+    {
+      const vec3 sunRay = vec3(sunDir.x, muSun, sunDir.z);
+      const ReferenceTrace toSun = traceCloudRay(path.positionKm, sunRay, 1e9f, exact, false, true, cloud, planetRadiusKm, rng);
+      if (toSun.transmittance > 0.0f)
+      {
+        vec3 phase = vec3(albedo * muSun / kPi);
+        if (!ground)
+        {
           const float cosSun = dot(path.direction, sunDir);
-          const vec3 phase = exact ? cloudMiePhase(cosSun, cloud) : vec3(cloudHgPhase(cosSun, cloud.truncatedAsymmetry));
-          path.radiance += path.throughput * sunIrradiance * phase * (transmittance / traceProbability);
+          phase = exact ? cloudMiePhase(cosSun, medium) : vec3(cloudHgPhase(cosSun, medium.truncatedAsymmetry));
         }
+        path.radiance += path.throughput * sunIrradiance * phase * (toSun.transmittance / probability);
       }
     }
+  }
 
+  if (ground)
+  {
+    path.throughput *= albedo;
+    const float u = nextRandom(rng);
+    path.direction = rotateAbout(up, sqrt(max(1.0f - u, 0.0f)), 2.0f * kPi * nextRandom(rng));
+  }
+  else
+  {
     float cosTheta;
-    if (exact) {
+    if (exact)
+    {
       const uint channel = min(uint(nextRandom(rng) * 3.0f), 2u);
-      cosTheta = samplePhaseCosine(channel, cloud, rng);
-      const vec3 phase = cloudMiePhase(cosTheta, cloud);
-      path.throughput *= cloud.albedoTint * phase / max((phase.r + phase.g + phase.b) * (1.0f / 3.0f), 1e-6f);
-    } else {
-      cosTheta = sampleHgCosine(cloud.truncatedAsymmetry, nextRandom(rng));
-      path.throughput *= cloud.albedoTint;
+      cosTheta = samplePhaseCosine(channel, medium, rng);
+      const vec3 phase = cloudMiePhase(cosTheta, medium);
+      path.throughput *= phase / max((phase.r + phase.g + phase.b) * (1.0f / 3.0f), 1e-6f);
+    }
+    else
+    {
+      cosTheta = sampleHgCosine(medium.truncatedAsymmetry, nextRandom(rng));
     }
     path.direction = rotateAbout(path.direction, cosTheta, 2.0f * kPi * nextRandom(rng));
   }
 
-  // The flight after an event is in the medium of the event it leads to.
+  // A ray leaving one deck can hit the other deck or return through the same shell on a grazing path.
   const uint next = collision + 1u;
-  const float nextScale = next < cloud.referenceExactBounces ? 1.0f : similarity;
-  const float tExit = cloudSlabExitDistance(path.positionKm.y, path.direction.y, cloud, planetRadiusKm);
-  const float t = tExit > 0.0f ? freeFlight(path.positionKm, path.direction, tExit, nextScale, cloud, planetRadiusKm, rng) : -1.0f;
-  if (t < 0.0f) {
-    // Out through the base, the ground is next; the next event bounces off it.
-    const float tGround = path.direction.y < 0.0f ? cloudShellDistance(path.positionKm.y, path.direction.y, kGroundAltitudeKm, planetRadiusKm) : -1.0f;
-    if (tGround > 0.0f) {
-      path.positionKm = advance(path.positionKm, path.direction, tGround, planetRadiusKm);
-      path.positionKm.y = kGroundAltitudeKm;
-    } else {
-      path.radiance += path.throughput * environmentRadiance(path.direction);
-      return false;
-    }
-  } else {
-    path.positionKm = advance(path.positionKm, path.direction, t, planetRadiusKm);
+  const float mu = dot(path.direction, up);
+  const vec3 ray = vec3(path.direction.x, mu, path.direction.z);
+  const float tGround = mu < 0.0f ? cloudShellDistance(path.positionKm.y, mu, groundKm, planetRadiusKm) : -1.0f;
+  const ReferenceTrace flight = traceCloudRay(path.positionKm, ray, tGround > 0.0f ? tGround : 1e9f,
+    next < cloud.referenceExactBounces, false, false, cloud, planetRadiusKm, rng);
+  if (flight.collisionKm >= 0.0f)
+  {
+    // Apply the tint once per cloud collision, including arrivals from the ground.
+    path.throughput *= cloud.albedoTint;
+    path.positionKm = advance(path.positionKm, ray, flight.collisionKm, planetRadiusKm);
+  }
+  else if (tGround > 0.0f)
+  {
+    path.positionKm = advance(path.positionKm, ray, tGround, planetRadiusKm);
+    path.positionKm.y = groundKm;
+  }
+  else
+  {
+    path.radiance += path.throughput * environmentRadiance(path.direction);
+    return false;
   }
   path.collision = float(next);
 
@@ -524,7 +572,7 @@ void main(uint2 tile : SV_DispatchThreadID) {
     const vec4 march = CloudMarchLayer[pixel];
     const vec4 sum = ReferenceAccumulation[pixel];
     const vec4 mean = count > 0.0f ? sum / count : march;
-    ReferenceLayerOutput[pixel] = mean;
+    ReferenceLayerOutput[pixel] = vec4(min(mean.rgb, vec3(float16Max)), mean.a);
     pooledReference += sum;
     pooledMarch += march * count;
     pooledCount += count;

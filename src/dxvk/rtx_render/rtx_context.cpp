@@ -1913,6 +1913,10 @@ namespace dxvk {
 
     // The cloud layer's bakes read the atmosphere's LUTs, so they follow them.
     constants.cloudArgs = m_clouds->update(*this, constants.atmosphereArgs, cameraManager.getMainCamera(), downscaledExtent, constants.debugView);
+    if (m_clouds->getHistoryReset()) {
+      // Shadow shafts can persist after a cloud layer disappears.
+      constants.atmosphereArgs.aerialPerspectiveHistoryValid = 0u;
+    }
 
     constants.isLastCompositeOutputValid = restirGI.isActive() && restirGI.getLastCompositeOutput().matchesWriteFrameIdx(frameIdx - 1);
     constants.isZUp = RtxOptions::zUp();
@@ -2384,7 +2388,8 @@ namespace dxvk {
 
   void RtxContext::dispatchRayReconstruction(const Resources::RaytracingOutput& rtOutput) {
     DxvkRayReconstruction& rayReconstruction = m_common->metaRayReconstruction();
-    rayReconstruction.dispatch(this, m_execBarriers, rtOutput, m_resetHistory, GlobalTime::get().deltaTimeMs());
+    // Reconstruction can retain blocks of the previous sky after a weather change.
+    rayReconstruction.dispatch(this, m_execBarriers, rtOutput, m_resetHistory || m_clouds->getHistoryReset(), GlobalTime::get().deltaTimeMs());
   }
 
   void RtxContext::dispatchNIS(const Resources::RaytracingOutput& rtOutput) {

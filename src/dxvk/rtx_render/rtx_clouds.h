@@ -21,12 +21,13 @@
 */
 #pragma once
 
+#include <functional>
+
 #include "rtx_resources.h"
 #include "rtx_common_object.h"
 #include "rtx_option.h"
 #include "rtx/pass/clouds/cloud_args.h"
 #include "rtx/pass/atmosphere/atmosphere_args.h"
-#include <functional>
 
 namespace dxvk {
 
@@ -79,9 +80,11 @@ public:
   explicit RtxClouds(DxvkDevice* device);
 
   /**
-   * \brief Whether clouds render this frame: enabled under the Physical Atmosphere.
+   * \brief Returns whether either cloud layer can contribute to the physical sky.
    */
   static bool isActive();
+
+  bool getHistoryReset() const { return m_resetHistory; }
 
   /**
    * \brief This frame's cloud parameters, and every bake that is due. Must follow RtxAtmosphere::computeLuts.
@@ -165,12 +168,33 @@ public:
     "Shape and microphysics preset: Custom (0), Cumulus Humilis (1), Cumulus Mediocris (2), Cumulus Congestus (3),\n"
     "Stratocumulus (4), Altocumulus (5), Stratus (6). Presets override the options marked (genus).",
     args.minValue = CloudGenus::Custom, args.maxValue = CloudGenus::Stratus);
+  static constexpr int kMaxWeatherSeed = 999999;
+  RTX_OPTION_ARGS("rtx.clouds", int, weatherSeed, 0,
+    "Selects the layout of cloud clusters within a genus. Use a fixed number for repeatable skies or -1 for a new layout each launch.",
+    args.minValue = -1, args.maxValue = kMaxWeatherSeed);
+
+  RTX_OPTION_ARGS("rtx.clouds", float, development, 0.75f,
+    "Groups shallow and deep updrafts in Cumulus Mediocris and Congestus. Zero disables mixed growth.",
+    args.minValue = 0.0f, args.maxValue = 1.0f);
+  RTX_OPTION_ARGS("rtx.clouds", float, spreading, 0.6f,
+    "Strength of lateral spreading where Cumulus Mediocris and Congestus reach a stable layer.",
+    args.minValue = 0.0f, args.maxValue = 1.0f);
+  RTX_OPTION_ARGS("rtx.clouds", float, spreadHeight, 0.56f,
+    "Height of the stable layer as a fraction of the primary cloud depth above its base.",
+    args.minValue = 0.2f, args.maxValue = 0.9f);
+  RTX_OPTION_ARGS("rtx.clouds", float, upperCoverage, 0.0f,
+    "Coverage of a separate broken Altocumulus layer. Zero disables it.",
+    args.minValue = 0.0f, args.maxValue = 1.0f);
+  static constexpr float kMaxUpperBaseMeters = 7000.0f;
+  RTX_OPTION_ARGS("rtx.clouds", float, upperBaseAltitudeMeters, 4500.0f,
+    "Minimum Altocumulus base above sea level. It clears the primary layer by at least 350 m and switches off above 7000 m.",
+    args.minValue = 2000.0f, args.maxValue = kMaxUpperBaseMeters);
 
   // Layer (genus)
   RTX_OPTION("rtx.clouds", float, baseAltitudeMeters, 1300.0f, "(genus) Altitude of the cloud base above sea level, on the same datum as rtx.atmosphere.altitude.");
   RTX_OPTION("rtx.clouds", float, thicknessMeters, 2500.0f, "(genus) Depth of the cloud layer.");
   RTX_OPTION("rtx.clouds", float, coverage, 0.45f, "(genus) Fraction of the sky the layer covers, 0 to 1.");
-  RTX_OPTION("rtx.clouds", float, coverageSpread, 0.0f, "Amplitude of the large scale variation of the coverage.");
+  RTX_OPTION("rtx.clouds", float, coverageSpread, 0.0f, "Groups clouds into banks and clearings. Set this and Custom coverage to zero to hide the primary layer.");
   RTX_OPTION("rtx.clouds", float, coverageSpreadScaleKm, 16.0f, "Size of the patches over which the coverage varies: denser and sparser clusters of clouds.");
   RTX_OPTION("rtx.clouds", float, horizonBias, 0.0f,
     "Shifts the cloud cover between overhead and the horizon by shrinking the clouds on one side: above 0 those overhead\n"
@@ -202,7 +226,7 @@ public:
   RTX_OPTION("rtx.clouds", float, detailScale, 12.0f, "Detail volume repeats per tile.");
   RTX_OPTION("rtx.clouds", float, nominalCoverage, 0.0f, "Coverage the body field is baked at; 0 follows the live coverage (re-baked as it changes).");
   RTX_OPTION("rtx.clouds", float, coverageOffsetKm, 0.2f, "Level set shift per unit of coverage away from the baked nominal.");
-  RTX_OPTION("rtx.clouds", float, profileDepthKm, 0.7f, "Depth below the surface over which the density ramps to full.");
+  RTX_OPTION("rtx.clouds", float, profileDepthKm, 0.7f, "Depth in km over which density reaches its maximum. Presets shorten the ramp to fit shallow banks.");
   RTX_OPTION("rtx.clouds", float, bodyErosion, 1.5f, "Height varying carve of the baked bodies, for overhangs and lumps.");
   RTX_OPTION("rtx.clouds", float, stepScale, 0.95f, "Safety factor of the empty space skipping on the body distance field; 0 disables it.");
   RTX_OPTION("rtx.clouds", float, erosionStrength, 0.58f, "Value erosion of the body by the detail volume.");
@@ -213,7 +237,7 @@ public:
   RTX_OPTION("rtx.clouds", float, edgeErosion, 0.0f, "Wispy strands cut through the outer shell.");
   RTX_OPTION("rtx.clouds", float, fineDetailStrength, 0.0f, "A finer erosion band, faded out between 3 and 9 km.");
   RTX_OPTION("rtx.clouds", float, edgeDetail, 1.0f, "Fine detail along wispy clouds' edges, cutting strands into the rim and drawing others out past it; none on billowy erosion, faded out between 10 and 16 km.");
-  RTX_OPTION("rtx.clouds", float, shapeVarietyKm, 1.35f, "Amplitude of the mid frequency lobes that break bodies into clusters, at most 0.65 x their wavelength (beyond that the surface folds).");
+  RTX_OPTION("rtx.clouds", float, shapeVarietyKm, 1.35f, "Size of the lobes that break cloud bodies into clusters. The wavelength, cell spacing and layer depth limit their size.");
   RTX_OPTION("rtx.clouds", float, shapeVarietyWavelengthKm, 2.1f, "Wavelength of those lobes.");
   RTX_OPTION("rtx.clouds", float, curlStrengthMeters, 60.0f, "Domain warp of the erosion field (Schneider and Vos 2015's curl distortion), strongest at the base.");
   RTX_OPTION("rtx.clouds", float, nearDetailStrength, 0.5f, "An extra fine erosion octave close to the camera, where the detail volume's texels would show.");
@@ -225,7 +249,7 @@ public:
   RTX_OPTION("rtx.clouds", float, windSpeed, 10.0f, "Wind speed at cloud level, m/s: 5 to 15 is typical of the lower troposphere. The field moves with it.");
   RTX_OPTION("rtx.clouds", float, windDirection, 45.0f, "Direction the wind blows toward, degrees (0 = +X, 90 = +Z in the atmosphere's frame).");
   RTX_OPTION("rtx.clouds", float, evolutionRise, 2.0f, "Convective rise of the detail field, m/s: clouds boil.");
-  RTX_OPTION("rtx.clouds", float, evolutionShear, 2.0f, "Downwind shear of the detail field's tops, m/s.");
+  RTX_OPTION("rtx.clouds", float, evolutionShear, 2.0f, "Initial downwind speed of detail at cloud tops in m/s. The lean levels off at 75% of the layer depth.");
   RTX_OPTION("rtx.clouds", float, detailBaseShearKm, 0.2f, "Static downwind lean of the detail at the base.");
 
   // Lighting. The octave and diffusion defaults are fitted to Monte Carlo transport through water cloud slabs.
@@ -237,7 +261,7 @@ public:
   RTX_OPTION("rtx.clouds", float, diffusionAnisotropy, 1.0f, "Weight of the diffusion field's flux term (Eddington's 3 mu): faces the diffused light leaves by glow brighter than those it runs along. 1 = Eddington.");
   RTX_OPTION("rtx.clouds", float, diffuseTransmissionK, 0.75f, "k of the diffuse transmittance 1 / (1 + k (1 - g) tau) of sky light into the cloud; 3/4 is Eddington's.");
   RTX_OPTION("rtx.clouds", float, ambientStrength, 1.0f, "Scale of the sky and ground light on the clouds. 1 = physical.");
-  RTX_OPTION("rtx.clouds", float, groundBounceStrength, 1.0f, "Scale of the ground's light on the cloud bases. 1 = physical.");
+  RTX_OPTION("rtx.clouds", float, groundBounceStrength, 0.6f, "Scale of reflected ground light on cloud bases. The default models darker terrain. 1 uses the atmosphere's full ground albedo.");
   RTX_OPTION("rtx.clouds", float, groundDiffuseShare, 0.35f, "Share of the shadowed sunlight the ground still receives diffusely through the clouds.");
   RTX_OPTION("rtx.clouds", Vector3, albedoTint, Vector3(1.0f, 1.0f, 1.0f), "Stylisation: tints the scattered light. 1 = physical (water barely absorbs in the visible).");
   RTX_OPTION("rtx.clouds", float, shadowTapRangeMeters, 250.0f, "Range of the full resolution taps toward the sun ahead of the optical depth grid.");
@@ -292,9 +316,13 @@ private:
     float dropletConcentration;
   };
   static GenusSettings getGenusSettings();
+  static bool supportsDevelopment();
+  static float getUpperBaseMeters();
+  static int getWeatherSeed();
 
   // Inputs of the body field's bake; a change starts a re-bake.
   struct NvdfKey {
+    uint32_t weatherSeed = 0;
     float cellSizeKm = -1.0f;
     float tileKm = -1.0f;
     float columnFeather = -1.0f;
@@ -302,8 +330,11 @@ private:
     float columnTopVariation = -1.0f;
     float columnBaseVariation = -1.0f;
     float columnTopFlatten = -1.0f;
+    float development = 0.0f;
+    float spreading = 0.0f;
+    float spreadHeight = 0.0f;
     float nominalCoverage = -1.0f;
-    float thicknessQuantised = -1.0f;
+    float thicknessKm = -1.0f;
     float bodyErosion = -1.0f;
     bool operator==(const NvdfKey& other) const;
   };
@@ -363,8 +394,8 @@ private:
   void bakeSunGridMips(Rc<DxvkContext> ctx);
   // The diffusion floor's solve over a cascade: its cells from the sun grid when that changed, then red-black sweeps.
   void bakeDiffusion(Rc<DxvkContext> ctx, uint32_t cascade, bool cellsChanged, uint32_t sweeps);
-  // The sky light's harmonics in full, or with groundOnly only re-weighted by the ground's light under the clouds.
-  void bakeSkySh(Rc<DxvkContext> ctx, bool groundOnly);
+  // Reuses the clear sky harmonics when only the illumination below the clouds changes.
+  void bakeSkySh(Rc<DxvkContext> ctx, bool groundOnly, bool layered);
   void bakeSkyAp(Rc<DxvkContext> ctx, uint32_t period, uint32_t phase);
   void bakeDome(Rc<DxvkContext> ctx, uint32_t interleave);
   void dispatchReference(RtxContext& ctx, const Resources::RaytracingOutput& rtOutput);
@@ -443,6 +474,7 @@ private:
   uint32_t m_layerIndex = 0;
   VkExtent3D m_screenExtent = { 0, 0, 0 };
   bool m_screenHistoryValid = false;
+  bool m_resetHistory = false;
   bool m_screenRanThisFrame = false;
 
   bool m_initialized = false;
@@ -453,7 +485,6 @@ private:
   bool m_nvdfBakeActive = false;
   bool m_nvdfValid = false;
   uint32_t m_nvdfJumpIndex = 0;
-  float m_publishedNominalCoverage = 0.0f;
   bool m_gridsNeedFullBake = true;
 
   // The far field shadow map bakes a quarter of its rows a frame.
@@ -478,6 +509,7 @@ private:
   // The inputs key without the field's evolution.
   uint64_t m_lastRestartKey = 0;
   uint64_t m_skyLightKey = 0;
+  Vector3 m_lastSunDirection = Vector3(0.0f);
   // The camera's place in the field the bakes last restarted from for the horizon bias, which follows the camera.
   Vector2 m_horizonBiasAnchorKm = Vector2(0.0f, 0.0f);
   bool m_horizonBiasAnchored = false;

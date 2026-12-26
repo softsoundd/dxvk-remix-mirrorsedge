@@ -33,14 +33,44 @@
 // sunlight, which the exponential octaves underestimate deep inside thick cloud: P1 diffusion solved through the
 // clouds over the grids' windows (cloud_diffusion), a two-stream slab along the sun beyond them (Meador and Weaver
 // 1980). Sky and ground light come from L2 spherical harmonics of the sky at cloud altitude,
-// convolved with the truncated phase's Legendre moments and passed through the cloud above and below by the
-// two-stream diffuse transmittance 1 / (1 + k (1 - g) tau), floored by the diffusion field of the light each
-// hemisphere lets in.
+// convolved with the truncated phase's Legendre moments. Two streams share
+// the light reflected between the portions of the column above and below.
 
 #include "rtx/pass/clouds/cloud_bindings.slangh"
 #include "rtx/pass/clouds/cloud_field.slangh"
+#include "rtx/pass/clouds/cloud_transport.slangh"
 
 static const float kCloudInv4Pi = 0.0795774715f;
+
+// A one-texel guard inside the map keeps the bilinear footprint away from the
+// harmonics as the origin snaps. Fade to the field mean over the outer band.
+vec2 cloudReturnAt(vec2 xz, CloudArgs cloud, bool downward)
+{
+  if (cloudPrimaryEmpty(cloud))
+  {
+    return vec2(0.0f);
+  }
+  const float stepKm = cloudReturnTexelKm(cloud);
+  const float side = float(CLOUD_RETURN_MAP_SIZE);
+  const float weight = cloudWindowWeight(xz, (side - 2.0f) * stepKm,
+    CLOUD_RETURN_MAP_SIZE - 2, kCloudFarWindowBandKm, cloud);
+  vec2 reflected = vec2(0.0f);
+  if (weight > 0.0f)
+  {
+    const vec2 delta = (cloudFieldXz(xz, cloud) - cloudReturnOriginKm(cloud)) / stepKm;
+    const float rows = float(2 * CLOUD_SKY_SH_ALTITUDES);
+    const vec2 uv = (delta + 0.5f * side + vec2(0.0f, rows)) / vec2(side, side + rows);
+    const vec4 flux = CloudSkySh.SampleLevel(CloudLutSampler, uv, 0);
+    reflected = downward ? flux.zw : flux.xy;
+  }
+  if (weight < 1.0f)
+  {
+    const int first = downward ? 2 : 0;
+    const vec2 distant = vec2(CloudSkySh.Load(int3(first, 0, 0)).a, CloudSkySh.Load(int3(first + 1, 0, 0)).a);
+    reflected = lerp(distant, reflected, weight);
+  }
+  return reflected;
+}
 
 float cloudHgPhase(float cosTheta, float g) {
   const float g2 = g * g;
@@ -142,54 +172,87 @@ vec4 cloudSampleSunGrid(vec3 uvw, uint mip) {
   return CloudSunGrid.SampleLevel(CloudVolumeSampler, uvw, float(mip));
 }
 
-// Optical depth (extinction weighted density x km) from a cloud frame position toward the sun, by a few live
-// coarse taps: for positions the grids' windows do not cover.
-float cloudLiveSunOpticalDepth(vec3 positionKm, vec3 sunDir, vec2 controls, float jitter, CloudArgs cloud, float planetRadiusKm) {
-  const float tExit = cloudSlabExitDistance(positionKm.y, sunDir.y, cloud, planetRadiusKm);
-  if (tExit <= 0.0f) {
-    return kCloudOccludedOpticalDepth;
-  }
-  const int taps = 6;
-  const float span = min(tExit, 6.0f);
-  const float dt = span / float(taps);
+// The live taps follow the same curved layer as the sun grid.
+float cloudTapSunOpticalDepth(
+  vec3 positionKm, vec3 sunDir, vec2 controls, float jitter, uint taps, float spanKm, CloudArgs cloud, float planetRadiusKm,
+  float footprintKm = 0.0f)
+{
+  const float dt = spanKm / float(taps);
+  const bool variesByColumn = (cloud.coverageSpread != 0.0f || cloud.typeSpread != 0.0f) && abs(sunDir.y) < 1.0f;
   float opticalDepth = 0.0f;
-  for (int i = 0; i < taps; ++i) {
-    const float t = (float(i) + jitter) * dt;
+  for (uint i = 0u; i < taps; ++i)
+  {
+    // When replacing the far grid, put more of the six taps close to the
+    // shading point. Integrate each quadratic interval with its own width.
+    const float start = float(i) * dt;
+    const float width = footprintKm > 0.0f ? dt * (2.0f * float(i) + 1.0f) / float(taps) : dt;
+    const float t = (footprintKm > 0.0f ? start * float(i) / float(taps) : start) + jitter * width;
     const vec3 p = vec3(positionKm.x + sunDir.x * t, cloudAltitudeAlong(positionKm.y, sunDir.y, t, planetRadiusKm), positionKm.z + sunDir.z * t);
-    opticalDepth += cloudSampleExtinctionDensity(p, controls.x, controls.y, true, cloud, CloudNvdf, CloudDetailNoise, CloudVolumeSampler) * dt;
+    vec2 tapControls = controls;
+    if (variesByColumn)
+    {
+      tapControls = cloudControls(p.xz, cloud);
+    }
+    float emptyKm;
+    opticalDepth += cloudSampleExtinctionDensity(p, tapControls.x, tapControls.y, footprintKm <= 0.0f, footprintKm,
+      cloud, CloudNvdf, CloudDetailNoise, CloudVolumeSampler, emptyKm) * width;
   }
   return opticalDepth;
 }
 
-// Optical depth toward the sun from a sample: fine live taps over the first shadowTapRangeKm, which resolve the
-// self-shadowing finer than a grid texel, then the grids (or the live fallback beyond their windows) from the
-// end of that range, each window passing to what lies beyond it over its edge band. outEndUvw is where the near
-// grid was read, for the octaves' coarser mips, outNearWeight that grid's share, and outFineOpticalDepth the fine
-// taps' share.
-float cloudSampleSunOpticalDepth(
-  vec3 positionKm, vec3 sunDir, vec2 controls, float jitter, uint fineTaps, CloudArgs cloud, float planetRadiusKm,
-  out vec3 outEndUvw, out float outNearWeight, out float outFineOpticalDepth)
+// Beyond the grids filter the same two detail bands as the visible ray.
+float cloudLiveSunOpticalDepth(vec3 positionKm, vec3 sunDir, vec2 controls, float jitter, CloudArgs cloud, float planetRadiusKm, float footprintKm)
 {
-  float opticalDepth = 0.0f;
-  vec3 endKm = positionKm;
-  if (fineTaps > 0u && cloud.shadowTapRangeKm > 0.0f) {
-    const float dt = cloud.shadowTapRangeKm / float(fineTaps);
-    for (uint i = 0u; i < fineTaps; ++i) {
-      const vec3 p = positionKm + sunDir * ((float(i) + jitter) * dt);
-      opticalDepth += cloudSampleExtinctionDensity(p, controls.x, controls.y, true, cloud, CloudNvdf, CloudDetailNoise, CloudVolumeSampler) * dt;
-    }
-    endKm = positionKm + sunDir * cloud.shadowTapRangeKm;
+  const float tExit = cloudSlabExitDistance(positionKm.y, sunDir.y, cloud, planetRadiusKm);
+  if (tExit <= 0.0f)
+  {
+    return kCloudOccludedOpticalDepth;
   }
-  outFineOpticalDepth = opticalDepth;
+  return cloudTapSunOpticalDepth(positionKm, sunDir, controls, jitter, 6u, min(tExit, 6.0f), cloud, planetRadiusKm, footprintKm);
+}
 
-  outEndUvw = cloudGridUvw(endKm, cloud);
+// Fine taps resolve self-shadowing before the grids take over. All octaves share the fine taps and
+// the weighted contribution beyond the near grid. Only the near grid's mip changes between octaves.
+float cloudSampleSunOpticalDepth(
+  vec3 positionKm, vec3 sunDir, vec2 controls, float jitter, uint fineTaps, CloudArgs cloud, float planetRadiusKm, float footprintKm,
+  out vec3 outEndUvw, out float outNearWeight, out float outSharedDepth)
+{
+  outEndUvw = vec3(0.0f);
   outNearWeight = 0.0f;
-  if (endKm.y >= cloud.baseAltitudeKm + cloud.thicknessKm) {
-    return opticalDepth;
+  outSharedDepth = 0.0f;
+  vec3 endKm = positionKm;
+  if (fineTaps && cloud.shadowTapRangeKm > 0.0f)
+  {
+    const float tExit = cloudSlabExitDistance(positionKm.y, sunDir.y, cloud, planetRadiusKm);
+    if (tExit <= 0.0f)
+    {
+      return kCloudOccludedOpticalDepth;
+    }
+
+    // Keep every tap inside the layer. At either exit the taps cover the whole path to the sun.
+    const float spanKm = min(tExit, cloud.shadowTapRangeKm);
+    outSharedDepth = cloudTapSunOpticalDepth(positionKm, sunDir, controls, jitter, fineTaps, spanKm, cloud, planetRadiusKm);
+    if (spanKm >= tExit)
+    {
+      return outSharedDepth;
+    }
+
+    endKm = positionKm + sunDir * spanKm;
+    endKm.y = cloudAltitudeAlong(positionKm.y, sunDir.y, spanKm, planetRadiusKm);
   }
+
+  // Rounding the altitude at planet scale can put the endpoint on the boundary.
+  if (endKm.y <= cloud.baseAltitudeKm || endKm.y >= cloud.baseAltitudeKm + cloud.thicknessKm)
+  {
+    return outSharedDepth;
+  }
+
+  float nearDepth = 0.0f;
+  outEndUvw = cloudGridUvw(endKm, cloud);
   outNearWeight = cloudNearWindowWeight(endKm.xz, cloud);
-  if (outNearWeight > 0.0f) {
-    opticalDepth += outNearWeight * CloudSunGrid.SampleLevel(CloudVolumeSampler, outEndUvw, 0).x;
+  if (outNearWeight > 0.0f)
+  {
+    nearDepth = outNearWeight * CloudSunGrid.SampleLevel(CloudVolumeSampler, outEndUvw, 0).x;
   }
   if (outNearWeight < 1.0f) {
     const float farWeight = cloudFarWindowWeight(endKm.xz, cloud);
@@ -198,28 +261,70 @@ float cloudSampleSunOpticalDepth(
       beyond += farWeight * CloudSunGridFar.SampleLevel(CloudVolumeSampler, cloudFarGridUvw(endKm, cloud), 0).x;
     }
     if (farWeight < 1.0f) {
-      beyond += (1.0f - farWeight) * cloudLiveSunOpticalDepth(endKm, sunDir, controls, jitter, cloud, planetRadiusKm);
+      beyond += (1.0f - farWeight) * cloudLiveSunOpticalDepth(endKm, sunDir, controls, jitter, cloud, planetRadiusKm, footprintKm);
     }
-    opticalDepth += (1.0f - outNearWeight) * beyond;
+    outSharedDepth += (1.0f - outNearWeight) * beyond;
   }
-  return opticalDepth;
+  return outSharedDepth + nearDepth;
+}
+
+// Relative loss of diffuse transmission to a neighbouring column. Equal
+// depths (a uniform slab) already have the correct one-dimensional solution.
+vec2 cloudAmbientBlockage(vec2 centre, vec2 neighbour, float k)
+{
+  // Cosine-weighted mean of 1/mu over mu in [0, cos(45 degrees)].
+  const float slant = 2.0f * sqrt(2.0f) * k;
+  return slant * max(neighbour - centre, vec2(0.0f)) / (1.0f + slant * neighbour);
+}
+
+// Estimate the part of each hemisphere hidden by nearby lobes. The four
+// columns sample azimuth. Grazing directions beyond 45 degrees carry half
+// of the cosine-weighted irradiance. Leave the other half to the column
+// itself. Both hemispheres fit in the same pair of depth channels.
+vec2 cloudAmbientVisibility(Texture3D<float2> grid, vec3 uvw, vec2 centre, float k, float radiusUv)
+{
+  const vec3 dx = vec3(radiusUv, 0.0f, 0.0f);
+  const vec3 dz = vec3(0.0f, 0.0f, radiusUv);
+  const vec2 blocked =
+      cloudAmbientBlockage(centre, grid.SampleLevel(CloudVolumeSampler, uvw + dx, 0), k)
+    + cloudAmbientBlockage(centre, grid.SampleLevel(CloudVolumeSampler, uvw - dx, 0), k)
+    + cloudAmbientBlockage(centre, grid.SampleLevel(CloudVolumeSampler, uvw + dz, 0), k)
+    + cloudAmbientBlockage(centre, grid.SampleLevel(CloudVolumeSampler, uvw - dz, 0), k);
+  return 1.0f - (0.5f / 4.0f) * blocked;
+}
+
+// Keep the complete neighbourhood inside the toroidal window while it fades out.
+float cloudAmbientWindowWeight(float weight, float bandKm, float radiusKm)
+{
+  return saturate((weight * bandKm - radiusKm) / (bandKm - radiusKm));
 }
 
 // Optical depths up and down to the slab's top and base, from the ambient grid's cascades, or estimated from the
 // height and the local density beyond their windows, passing from one to the next over the windows' edge bands.
-vec2 cloudVerticalOpticalDepth(vec3 positionKm, float heightFraction, float localDensity, CloudArgs cloud) {
-  const float nearWeight = cloudNearWindowWeight(positionKm.xz, cloud);
+vec2 cloudVerticalOpticalDepth(vec3 positionKm, float heightFraction, float localDensity, float k, CloudArgs cloud,
+  out vec2 visibility)
+{
+  const float radiusKm = min(0.5f, 0.25f * min(cloud.cellSizeKm, cloud.thicknessKm * cloud.columnTopFlatten));
+  const float nearWeight = cloudAmbientWindowWeight(cloudNearWindowWeight(positionKm.xz, cloud), kCloudNearWindowBandKm, radiusKm);
   vec2 opticalDepths = vec2(0.0f);
+  visibility = vec2(0.0f);
   if (nearWeight > 0.0f) {
-    opticalDepths += nearWeight * CloudAmbientGrid.SampleLevel(CloudVolumeSampler, cloudGridUvw(positionKm, cloud), 0);
+    const vec3 uvw = cloudGridUvw(positionKm, cloud);
+    const vec2 depth = CloudAmbientGrid.SampleLevel(CloudVolumeSampler, uvw, 0);
+    opticalDepths += nearWeight * depth;
+    visibility += nearWeight * cloudAmbientVisibility(CloudAmbientGrid, uvw, depth, k, radiusKm / cloud.gridExtentKm);
   }
   if (nearWeight < 1.0f) {
-    const float farWeight = cloudFarWindowWeight(positionKm.xz, cloud);
+    const float farWeight = cloudAmbientWindowWeight(cloudFarWindowWeight(positionKm.xz, cloud), kCloudFarWindowBandKm, radiusKm);
     vec2 beyond = vec2(0.0f);
     if (farWeight > 0.0f) {
-      beyond += farWeight * CloudAmbientGridFar.SampleLevel(CloudVolumeSampler, cloudFarGridUvw(positionKm, cloud), 0);
+      const vec3 uvw = cloudFarGridUvw(positionKm, cloud);
+      const vec2 depth = CloudAmbientGridFar.SampleLevel(CloudVolumeSampler, uvw, 0);
+      beyond += farWeight * depth;
+      visibility += (1.0f - nearWeight) * farWeight * cloudAmbientVisibility(CloudAmbientGridFar, uvw, depth, k, radiusKm / cloud.farGridExtentKm);
     }
     if (farWeight < 1.0f) {
+      visibility += (1.0f - nearWeight) * (1.0f - farWeight);
       beyond += (1.0f - farWeight) * vec2(1.0f - heightFraction, heightFraction) * cloud.thicknessKm * (0.5f * localDensity);
     }
     opticalDepths += (1.0f - nearWeight) * beyond;
@@ -276,10 +381,23 @@ vec3 cloudSunIrradiance(vec3 atmospherePosition, AtmosphereArgs atmosphere) {
   return atmosphere.sunDiscIlluminance * atmosphere.sunRayBrightness * shadowing;
 }
 
+// A slab has no lateral escape. Approximate the visible lit fraction of an
+// isolated, unresolved lobe by the phase of a sphere. Only apply this in
+// thick columns. Thin ones still transmit light through their shaded side.
+float cloudFarDiffuseWeight(float tau0, float sunward, float cosTheta)
+{
+  const float litFraction = saturate(0.5f * (1.0f - cosTheta));
+  const float lateralEscape = sunward * (1.0f - litFraction) * smoothstep(1.0f, 4.0f, tau0);
+  // Blend the one- and two-event probabilities. The sphere comparison
+  // favours a quarter of the latter in partially transmitting columns.
+  const float scattered = max(1.0f - (1.0f + 0.25f * tau0) * exp(-tau0), 0.0f);
+  return scattered * (1.0f - lateralEscape);
+}
+
 // localDensity is the sample's extinction weighted density; fineShadowTaps the full resolution taps toward the sun.
 vec3 cloudEvalSource(
   vec3 positionKm, vec3 atmospherePosition, float heightFraction, float localDensity, vec2 controls, float jitter,
-  uint fineShadowTaps, CloudRayContext ray, CloudArgs cloud, AtmosphereArgs atmosphere)
+  uint fineShadowTaps, float footprintKm, float viewTransmittance, float stepTau, CloudRayContext ray, CloudArgs cloud, AtmosphereArgs atmosphere)
 {
   vec3 source = vec3(0.0f);
   const vec3 sunDir = normalize(atmosphere.sunDirection);
@@ -287,15 +405,19 @@ vec3 cloudEvalSource(
   const float f = cloud.forwardPeakFraction;
   const float sigmaScaled = sigma * (1.0f - f);
   const float transport = (1.0f - cloud.asymmetry) * sigma;
-  const vec2 odVertical = cloudVerticalOpticalDepth(positionKm, heightFraction, localDensity, cloud);
+  const float k = cloud.diffuseTransmissionK * transport;
+  vec2 visibility;
+  const vec2 odVertical = cloudVerticalOpticalDepth(positionKm, heightFraction, localDensity, k, cloud, visibility);
 
   const vec3 sunIrradiance = cloudSunIrradiance(atmospherePosition, atmosphere);
+  float scatteredBeam = 0.0f;
+  float neighbouringBeam = 0.0f;
   if (any(sunIrradiance > vec3(0.0f))) {
     vec3 endUvw;
     float nearWeight;
-    float odFine;
+    float odShared;
     const float odSun = cloudSampleSunOpticalDepth(
-      positionKm, sunDir, controls, jitter, fineShadowTaps, cloud, atmosphere.planetRadius, endUvw, nearWeight, odFine);
+      positionKm, sunDir, controls, jitter, fineShadowTaps, cloud, atmosphere.planetRadius, footprintKm, endUvw, nearWeight, odShared);
 
     // Single scattering with the TMS correction: the exact phase under the delta-M scaled attenuation, since
     // light scattered within the diffraction peak still travels sunward.
@@ -310,7 +432,7 @@ vec3 cloudEvalSource(
       energy *= cloud.msEnergyFalloff;
       extinction *= cloud.msExtinctionFalloff;
       const uint mip = min(i + 1u, uint(CLOUD_SUN_GRID_MIP_COUNT - 1));
-      const float odOctave = nearWeight > 0.0f ? lerp(odSun, odFine + cloudSampleSunGrid(endUvw, mip).x, nearWeight) : odSun;
+      const float odOctave = nearWeight > 0.0f ? odShared + nearWeight * cloudSampleSunGrid(endUvw, mip).x : odSun;
       octaves += energy * ray.phaseOctaves[i] * exp(-extinction * sigmaScaled * odOctave);
     }
     octaves *= 1.0f - f;
@@ -319,54 +441,92 @@ vec3 cloudEvalSource(
     // clouds in 3D (cloud_diffusion). Beyond them a two-stream slab along the sun stands in: the fluence falls
     // linearly with transport depth from the lit side, Eddington's radiance toward the eye
     // I = (T E / 4 pi)(2 + 3 (tau0 - tau) + 3 mu) with total transmission T = (5 / 3) / (4 / 3 + tau0), the column
-    // taken as the live taps' depth either side of the sample. The slab receives the beam as E cos i, the ratio of
+    // estimated from the live sun taps and the depth toward the base. The slab receives the beam as E cos i, the ratio of
     // the vertical to the sun's optical depth telling a deck (mu0, flux down) from a lone cloud (about 1, flux
     // along the sun). Diffusion holds only in a column thick enough to diffuse. The one passes to the other over the
     // far window's edge band.
-    const float farWeight = cloudFarWindowWeight(positionKm.xz, cloud);
+    // Cross-fade the diffusion solutions over the outer quarter of the
+    // grid. The narrower sun-depth handoff still bounds live tap cost.
+    const float farWeight = smoothstep(0.0f, 1.0f, cloudWindowWeight(positionKm.xz, cloud.farGridExtentKm,
+      CLOUD_FAR_GRID_SIZE_XZ, 0.125f * cloud.farGridExtentKm, cloud));
     float diffuse = 0.0f;
     if (farWeight > 0.0f) {
       diffuse += farWeight * cloudDiffusionFloor(positionKm, localDensity, transport, ray.dirYUp, cloud);
     }
     if (farWeight < 1.0f) {
       const float tau = transport * odSun;
-      const float tau0 = 2.0f * tau;
       const float mu0 = max(sunDir.y, 0.05f);
       const float obliquity = clamp(odVertical.x / max(odSun, 1e-4f), mu0, 1.0f);
       const float sunward = saturate((obliquity - mu0) / max(1.0f - mu0, 1e-3f));
       const float fluxCosine = lerp(ray.dirYUp.y, ray.cosTheta, sunward);
-      diffuse += (1.0f - farWeight) * (5.0f / 3.0f) / (4.0f / 3.0f + tau0) * kCloudInv4Pi * obliquity * (1.0f - exp(-tau0))
-        * max(2.0f + 3.0f * tau + 3.0f * cloud.msFloorAnisotropy * fluxCosine, 0.0f);
+      // The front of a broken cloud can be much closer than the slab base.
+      // On the transmission side, bound the remaining depth by the clear
+      // path back to the eye. Use the step midpoint for thin intervals and
+      // one extinction length for an opaque interval. This keeps coarse
+      // horizon steps from treating the visible skin as a bright interior.
+      const float viewTau = (1.0f - cloud.asymmetry) * (min(0.5f * stepTau, 1.0f) - log(max(viewTransmittance, 1e-6f)));
+      const float columnAway = lerp(transport * odVertical.y / mu0, tau, sunward);
+      const float tauAway = lerp(columnAway, min(columnAway, viewTau), smoothstep(-0.5f, 0.0f, fluxCosine));
+      const float tau0 = tau + tauAway;
+      // The grid excludes air below the diffusion threshold. A wisp on
+      // a sun ray through a distant, disconnected core must not inherit
+      // that core's diffuse light. Soften the cutoff as the grid filter does.
+      const float medium = smoothstep(0.0f, 2.0f * kCloudDiffusionMinDensity, localDensity);
+      const float diffuseWeight = medium * cloudFarDiffuseWeight(tau0, sunward, ray.cosTheta);
+      diffuse += (1.0f - farWeight) * (5.0f / 3.0f) / (4.0f / 3.0f + tau0) * kCloudInv4Pi * obliquity * diffuseWeight
+        * max(2.0f + 3.0f * tauAway + 3.0f * cloud.msFloorAnisotropy * fluxCosine, 0.0f);
     }
 
-    sun += vec3(max(octaves, cloud.msFloorWeight * diffuse));
+    // Split the light leaving the upper layer into a narrow beam and a diffuse
+    // component. Only the beam retains the solar phase function.
+    const float depth = cloudUpperDepth(positionKm, sunDir, cloud, atmosphere.planetRadius) * (1.0f - cloud.upperForwardPeak);
+    const float beam = exp(-depth);
+    // The neighbour can catch light that this column misses. Attenuate
+    // only the excess slanted path, important under a low sun.
+    const float excess = max(0.0f, odSun - (odVertical.x + odVertical.y));
+    neighbouringBeam = beam * cloudDiffuseTransmission(transport * excess);
+    scatteredBeam = max(cloudDiffuseTransmission(depth * (1.0f - cloud.upperTruncatedAsymmetry)) - beam, 0.0f);
+    sun = beam * (sun + vec3(max(octaves, cloud.msFloorWeight * diffuse)));
     source += sunIrradiance * sun;
   }
 
-  // Sky and ground light: singly scattered through the cloud above and below it, floored like the sun's by the
-  // two-stream diffusion field of the light each hemisphere lets in through the column's top or base (a thick
-  // cloud's face reflects most of its light, which a single scatter of the forward peaked phase barely turns
-  // back). Diffuse incidence takes T = 1.5 / (4 / 3 + tau0).
-  const float k = cloud.diffuseTransmissionK * transport;
-  const float transmissionUp = 1.0f / (1.0f + k * odVertical.x);
-  const float transmissionDown = 1.0f / (1.0f + k * odVertical.y);
+  const float above = saturate(0.5f + 0.75f * cloud.truncatedAsymmetry * ray.dirYUp.y);
   vec3 ambientUp;
   vec3 ambientDown;
   cloudAmbientAtHeight(ray, heightFraction, ambientUp, ambientDown);
   vec3 irradianceUp;
   vec3 irradianceDown;
   cloudIrradianceAtHeight(ray, heightFraction, irradianceUp, irradianceDown);
+  if (cloud.upperCoverage > 0.0f)
+  {
+    const vec2 reflected = cloudReturnAt(positionKm.xz, cloud, true);
+    const vec3 returned = (sunIrradiance * (max(sunDir.y, 0.0f) * reflected.x) + irradianceUp * reflected.y) * cloud.albedoTint;
+    const vec3 incident = returned + sunIrradiance * (max(sunDir.y, 0.0f) * scatteredBeam);
+    ambientUp += incident * (above / kPi);
+    irradianceUp += incident;
+  }
 
-  const float tauToTop = transport * odVertical.x;
-  const float tauToBase = transport * odVertical.y;
-  const float tau0Vertical = tauToTop + tauToBase;
-  const float diffuseFactor = 1.5f / (4.0f / 3.0f + tau0Vertical) * kCloudInv4Pi * (1.0f - exp(-tau0Vertical));
-  // Sky light enters by the top and its flux runs down; the ground's by the base, its flux up.
-  const float fromSky = diffuseFactor * max(2.0f + 3.0f * tauToBase + 3.0f * cloud.msFloorAnisotropy * ray.dirYUp.y, 0.0f);
-  const float fromGround = diffuseFactor * max(2.0f + 3.0f * tauToTop - 3.0f * cloud.msFloorAnisotropy * ray.dirYUp.y, 0.0f);
-  source += cloud.ambientStrength * (
-    max(transmissionUp * ambientUp, cloud.msFloorWeight * fromSky * irradianceUp) +
-    max(transmissionDown * ambientDown, cloud.msFloorWeight * fromGround * irradianceDown));
+  // The SH convolution already includes the truncated phase's hemisphere
+  // weights. Normalize those lobes before applying the full moment once.
+  // Reflected light has lost its direction and uses irradiance / pi.
+  const vec2 depth = k * odVertical;
+  const vec4 terms = cloudAmbientTerms(ray.dirYUp.y, cloud.asymmetry, depth);
+  const vec2 lobe = terms.xy / max(vec2(above, 1.0f - above), vec2(1e-4f));
+  const vec3 direct = visibility.x * lobe.x * ambientUp + visibility.y * lobe.y * ambientDown;
+  const vec3 reflected = visibility.x * terms.z * irradianceUp + visibility.y * terms.w * irradianceDown;
+
+  // Grazing directions blocked by neighbouring lobes see scattered light.
+  // A round lobe intercepts the beam over a quarter of its surface and
+  // sees equal shares of the two hemispheres under diffuse illumination.
+  const float covered = dot(1.0f - visibility, terms.xy + terms.zw);
+  const vec3 neighbour = 0.25f * neighbouringBeam * sunIrradiance + 0.5f * (irradianceUp + irradianceDown);
+  const vec3 balanced = direct + (reflected + covered * neighbour * cloud.albedoTint) / kPi;
+
+  // A wisp in the same column as a disconnected core should retain its
+  // single scatter. Preserve that limit when diffusion is disabled, too.
+  const vec3 single = visibility.x * ambientUp / (1.0f + depth.x) + visibility.y * ambientDown / (1.0f + depth.y);
+  const float mediumWeight = smoothstep(0.0f, 2.0f * kCloudDiffusionMinDensity, localDensity);
+  source += cloud.ambientStrength * lerp(single, max(1.0f, cloud.msFloorWeight) * balanced, mediumWeight * saturate(cloud.msFloorWeight));
 
   return source;
 }

@@ -23,6 +23,12 @@
 
 // Bindings of the cloud compute passes. Every pass uses its own subset of this one layout, so the field and
 // lighting headers can refer to the resources by name wherever they are compiled.
+
+// The sky texture holds the harmonics first, followed by a square map of light
+// reflected between cloud layers. One group filters each tile of the map.
+#define CLOUD_RETURN_MAP_SIZE 64
+#define CLOUD_RETURN_TILE_SIZE 8
+
 #define CLOUD_BINDING_CONSTANTS                  0
 #define CLOUD_BINDING_CAMERA                     1
 #define CLOUD_BINDING_VOLUME_SAMPLER             2   // Trilinear, repeats; non-periodic axes clamp in the shader

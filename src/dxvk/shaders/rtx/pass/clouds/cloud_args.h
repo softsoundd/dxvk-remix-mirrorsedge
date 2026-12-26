@@ -205,10 +205,10 @@ struct CloudArgs {
   uint referenceMaxBounces;
   uint referenceBouncesPerFrame;  // Collisions each reference tile's path advances by per frame
   uint referenceExactBounces;     // Collisions by the exact phase before the reference's paths go delta-M similar
-  uint pad0;
+  uint weatherSeed;  // Includes the genus so each preset has its own layout.
 
   vec2 windStepKm;    // The field's displacement since the last frame, x / z
-  float riseStepKm;   // The detail's convective rise since the last frame
+  float riseStepKm;   // Includes the motion of the atmosphere's datum relative to the world.
   float shearStepKm;  // The detail's downwind shear at the top since the last frame
 
   // Overhead against horizon bias: shrinks the clouds within horizonBiasStartKm of the camera (bias > 0) or beyond
@@ -220,9 +220,25 @@ struct CloudArgs {
 
   float edgeDetailStrength;  // Displacement of the eroded edge by a finer detail octave near the camera, 0 = none
   float glossyShareCosine;   // Cosine within which a glossy ray takes its 2x2 block's first ray's clouds, above 1 for none
-  uint pad2;
-  uint pad3;
+  float development;
+  float spreading;
+
+  float spreadHeight;
+  float upperBaseKm;
+  float upperCoverage;
+  float upperOpticalDepth;
+
+  float upperForwardPeak;
+  float upperPhaseRow;
+  float upperRiseStepKm;
+  float upperTruncatedAsymmetry;
 };
+
+// A pinned field can still contain shapes when live coverage drops to zero.
+inline bool cloudPrimaryEmpty(CloudArgs cloud)
+{
+  return cloud.extinctionKm <= 0.0f || (cloud.coverage <= 0.0f && cloud.coverageSpread == 0.0f);
+}
 
 // Constant buffer of the cloud passes: this frame's cloud and atmosphere parameters together. The cloud
 // parameters lead, so passes with their own AtmosphereArgs block bind just that leading range as a

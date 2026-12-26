@@ -1,0 +1,144 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+
+#pragma once
+
+#include "rtx/pass/clouds/cloud_args.h"
+#include "rtx/pass/clouds/cloud_noise.slangh"
+
+// In a deep layer, narrow neighbouring cells feed a broader parent updraft.
+float cloudUpdraftSpacingKm(CloudArgs cloud)
+{
+  const float depth = cloud.thicknessKm * cloud.columnTopFlatten;
+  const float spacing = max(cloud.cellSizeKm, 0.25f);
+  return max(spacing, lerp(spacing, depth, 0.75f));
+}
+
+// Offset only the wrapped lattice IDs. The fractional coordinates keep their precision even at large seeds.
+float cloudPlacementNoise(vec2 p, float period, vec2 key)
+{
+  const vec2 cell = floor(p);
+  const vec2 lo = cell - period * floor(cell / period) + key;
+  const vec2 hi = cell + 1.0f - period * floor((cell + 1.0f) / period) + key;
+  return cloudValueNoise2D(lo, hi, frac(p), 53.1f);
+}
+
+float cloudPlacementFbm(vec2 uv, float cells, vec2 key)
+{
+  return (4.0f * cloudPlacementNoise(uv * cells, cells, key)
+        + 2.0f * cloudPlacementNoise(uv * (cells * 2.0f), cells * 2.0f, key + 41.0f)
+        + cloudPlacementNoise(uv * (cells * 4.0f), cells * 4.0f, key + 83.0f)) / 7.0f;
+}
+
+// The dome has zero slope at the centre and meets the linear flank with matching slope.
+float cloudUpdraftFalloff(float distance)
+{
+  const float dome = saturate(1.0f - distance / 0.36f);
+  return saturate(1.0f - distance + distance * dome * dome);
+}
+
+// Each updraft has its own strength and growth. Blend heights across overlapping cores to keep
+// their shared top continuous. A core reaches at most one cell, so the nine neighbours suffice.
+vec2 cloudPlacementCells(vec2 uv, float cells, vec2 key)
+{
+  const vec2 p = uv * cells;
+  const vec2 cell = floor(p);
+  const vec2 f = frac(p);
+  float core = 0.0f;
+  float weight = 0.0f;
+  float height = 0.0f;
+  for (int y = -1; y <= 1; ++y)
+  {
+    for (int x = -1; x <= 1; ++x)
+    {
+      const vec2 neighbour = vec2(float(x), float(y));
+      const vec2 id = cell + neighbour;
+      const vec2 wrapped = id - cells * floor(id / cells) + key;
+      const vec2 centre = vec2(cloudLatticeHash(wrapped, 11.3f), cloudLatticeHash(wrapped, 43.0f));
+      const float vigour = cloudLatticeHash(wrapped, 71.9f);
+      const float growth = cloudLatticeHash(wrapped, 93.1f);
+      const float distance = length(neighbour + centre - f);
+      const float influence = cloudUpdraftFalloff(distance) * lerp(0.56f, 1.24f, vigour);
+      const float w = pow(influence, 4.0f);
+      core = max(core, influence);
+      weight += w;
+      // A broad cell need not be mature. Keep growth mostly independent of its footprint.
+      height += w * lerp(growth, vigour, 0.1f);
+    }
+  }
+  return vec2(core, height / max(weight, 1e-5f));
+}
+
+vec2 cloudPlacementCluster(vec2 uv, float cells, vec2 key, float developmentBias)
+{
+  // Warp the spacing, then let smaller turrets break up the rims and fill some of the gaps.
+  const vec2 warp = vec2(cloudPlacementFbm(uv, cells, key + 143.0f), cloudPlacementFbm(uv, cells, key + 257.0f));
+  const vec2 warped = uv + (warp - 0.5f) * (0.55f / cells);
+  const vec2 primary = cloudPlacementCells(warped, cells, key);
+  const vec2 secondary = cloudPlacementCells(warped, cells * 2.0f, key + 391.0f);
+  const float lobes = cloudPlacementFbm(warped, cells * 2.0f, key + 503.0f) - 0.5f;
+  // Shallow convection breaks into smaller separate puffs. Strong convection favours a
+  // dominant parent with a broader core. Keep both populations on the same warped lattice.
+  const float young = saturate(-developmentBias);
+  const float mature = saturate(developmentBias);
+  const float strength = lerp(primary.x, secondary.x, 0.28f + 0.33f * young - 0.14f * mature) + 0.45f * lobes;
+  const float height = lerp(primary.y, secondary.y, 0.2f + 0.32f * young - 0.10f * mature) + 0.35f * lobes;
+  return vec2(strength, height);
+}
+
+// Adjacent integer cell counts blend so spacing can vary continuously on a periodic tile.
+vec3 cloudPlacement(vec2 uv, float cells, uint seed, float development)
+{
+  // Scatter consecutive seeds across the lattice to avoid shifting the pattern by one cell.
+  const vec2 key = cloudWeatherKey(seed);
+  // A half-tile difference has zero mean for every seed. Wet banks and clearings keep their
+  // contrast without a few coarse noise values setting the cover of the entire sky.
+  const float moisture = (cloudPlacementFbm(uv, 2.0f, key + 601.0f)
+                        - cloudPlacementFbm(uv + 0.5f, 2.0f, key + 601.0f)) * 0.70710678f;
+  // Neighbouring cells share an environment, but a moist bank need not be convective
+  // throughout. Use an independent, periodic instability pattern with a small moisture bias.
+  float bias = 0.0f;
+  if (development > 0.0f)
+  {
+    const float instability = cloudPlacementFbm(uv, 2.0f, key + 877.0f)
+                            - cloudPlacementFbm(uv + 0.5f, 2.0f, key + 877.0f);
+    bias = development * (2.0f * smoothstep(-0.32f, 0.32f, instability + 0.36f * moisture) - 1.0f);
+  }
+  const float lo = floor(cells);
+  const float hi = min(lo + 1.0f, 32.0f);
+  const float blend = smoothstep(0.0f, 1.0f, cells - lo);
+  // Mixing two lattices halves their variance at the midpoint. Restore the contrast
+  // around the measured mean so a spacing edit doesn't periodically clear the sky.
+  const vec2 mean = vec2(0.525f, 0.5f);
+  const vec2 mixedCluster = lerp(cloudPlacementCluster(uv, lo, key, bias), cloudPlacementCluster(uv, hi, key, bias), blend);
+  const vec2 cluster = mean + (mixedCluster - mean) * rsqrt(blend * blend + (1.0f - blend) * (1.0f - blend));
+  const float lift = cloudPlacementFbm(uv, 3.0f, key + 739.0f);
+  // Restore some of the growth spread lost to averaging overlapping cells. Keep a
+  // common condensation level underneath the young and the fully developed towers.
+  const float growth = smoothstep(0.0f, 1.0f, cluster.y + 0.4f * moisture + 0.46f * bias);
+  return saturate(vec3(cluster.x + 0.065f + 0.54f * moisture, growth, lift));
+}
+
+vec3 cloudPlacement(vec2 uv, float cells, uint seed)
+{
+  return cloudPlacement(uv, cells, seed, 0.0f);
+}

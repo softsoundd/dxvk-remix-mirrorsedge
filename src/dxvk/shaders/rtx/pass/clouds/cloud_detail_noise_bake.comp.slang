@@ -40,7 +40,8 @@ RWTexture3D<float4> detailOutput;
 static const float kLowFrequencyCycles = 6.0f;
 static const float kHighFrequencyCycles = 16.0f;
 
-float alligator3DPeriodic(vec3 p, float seed, vec3 period) {
+float alligator3DPeriodic(vec3 p, float seed, vec3 period, bool billowy)
+{
   const vec3 cell = floor(p);
   const vec3 f = p - cell;
   float m1 = 0.0f;
@@ -59,8 +60,11 @@ float alligator3DPeriodic(vec3 p, float seed, vec3 period) {
           cloudHash31(wrapped + vec3(seed, seed + 47.113f, seed)),
           cloudHash31(wrapped + vec3(seed, seed, seed + 73.951f)));
         const float amplitude = 0.25f + 0.75f * cloudHash31(wrapped + vec3(seed + 5.771f, seed + 9.043f, seed + 1.229f));
-        const float d = length(offset + feature - f);
-        const float k = amplitude * pow(saturate(1.0f - d * 0.7071f), 1.6f);
+        // The creased wisp kernel has a sharp apex. Billows need a round top
+        // and a smooth join at the edge of their one-cell support instead.
+        const vec3 delta = offset + feature - f;
+        const float cap = saturate(1.0f - dot(delta, delta));
+        const float k = amplitude * (billowy ? cap * cap : pow(saturate(1.0f - length(delta) * 0.7071f), 1.6f));
         m2 = max(m2, min(m1, k));
         m1 = max(m1, k);
       }
@@ -69,13 +73,14 @@ float alligator3DPeriodic(vec3 p, float seed, vec3 period) {
   return saturate((m1 - m2) * 1.25f);
 }
 
-float alligatorFbm3DPeriodic(vec3 p, int octaves, float seed, vec3 basePeriod) {
+float alligatorFbm3DPeriodic(vec3 p, int octaves, float seed, vec3 basePeriod, bool billowy = false)
+{
   float value = 0.0f;
   float amplitude = 0.5f;
   float total = 0.0f;
   vec3 period = basePeriod;
   for (int i = 0; i < octaves; ++i) {
-    value += amplitude * alligator3DPeriodic(p, seed + 13.7f * float(i), period);
+    value += amplitude * alligator3DPeriodic(p, seed + 13.7f * float(i), period, billowy);
     total += amplitude;
     amplitude *= 0.5f;
     p *= 2.0f;
@@ -117,20 +122,21 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   // rather than round webs.
   const vec3 wispSqueeze = vec3(1.0f, 2.0f, 1.0f);
   const vec3 lowPeriodWisp = vec3(kLowFrequencyCycles) * wispSqueeze;
-  const vec3 highPeriodWisp = vec3(kHighFrequencyCycles) * wispSqueeze;
+  // The finest octave needs more than two vertical texels per cell after warping.
+  const vec3 highPeriodWisp = vec3(kHighFrequencyCycles) * vec3(1.0f, 1.5f, 1.0f);
   const float curlWarpCells = 0.55f;
   const vec3 warpLow = curlNoise3DPeriodic(p * lowPeriodWisp, 101.3f, lowPeriodWisp) * curlWarpCells;
-  const vec3 warpHigh = curlNoise3DPeriodic(p * highPeriodWisp, 227.9f, highPeriodWisp) * curlWarpCells;
+  const vec3 warpHigh = curlNoise3DPeriodic(p * highPeriodWisp, 227.9f, highPeriodWisp) * (0.7f * curlWarpCells);
   const float wispyLow = pow(saturate(1.0f - alligatorFbm3DPeriodic(p * lowPeriodWisp + warpLow, 3, 23.1f, lowPeriodWisp)), 2.0f);
   const float wispyHigh = pow(saturate(1.0f - alligatorFbm3DPeriodic(p * highPeriodWisp + warpHigh, 2, 41.7f, highPeriodWisp)), 2.0f);
 
-  const float billowyLow = saturate(alligatorFbm3DPeriodic(p * kLowFrequencyCycles, 3, 7.9f, vec3(kLowFrequencyCycles)));
-  const float billowyHigh = saturate(alligatorFbm3DPeriodic(p * kHighFrequencyCycles, 2, 13.3f, vec3(kHighFrequencyCycles)));
+  const float billowyLow = saturate(alligatorFbm3DPeriodic(p * kLowFrequencyCycles, 3, 7.9f, vec3(kLowFrequencyCycles), true));
+  const float billowyHigh = saturate(alligatorFbm3DPeriodic(p * kHighFrequencyCycles, 2, 13.3f, vec3(kHighFrequencyCycles), true));
 
   // Every channel recentred to a mean of 0.5, so the silhouette wobble, the interior texture and the de-tiling's
-  // variance restoration share one centre. The means are the kernels' above, measured by Monte Carlo (the curl
-  // warp preserves measure, so it cannot shift them); a change to a kernel needs them measured again.
-  const vec4 rawChannelMean = vec4(0.7224f, 0.7267f, 0.1555f, 0.1542f);
+  // variance restoration share one centre. The wisp means use Monte Carlo.
+  // The billow offsets include saturation and RGBA8 rounding over the entire tile.
+  const vec4 rawChannelMean = vec4(0.7224f, 0.7267f, 0.2369232f, 0.2310388f);
   const vec4 raw = vec4(wispyLow, wispyHigh, billowyLow, billowyHigh);
   detailOutput[threadId] = saturate(raw + (vec4(0.5f) - rawChannelMean));
 }

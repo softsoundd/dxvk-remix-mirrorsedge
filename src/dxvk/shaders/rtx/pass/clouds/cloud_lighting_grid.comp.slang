@@ -35,6 +35,7 @@
 
 #include "rtx/pass/clouds/cloud_binding_indices.h"
 #include "rtx/pass/clouds/cloud_field.slangh"
+#include "rtx/pass/clouds/cloud_transport.slangh"
 
 layout(binding = CLOUD_BINDING_CONSTANTS)
 ConstantBuffer<CloudConstants> constants;
@@ -57,7 +58,9 @@ RWTexture3D<float2> ambientGridOutput;
 layout(push_constant)
 ConstantBuffer<CloudPassArgs> passArgs;
 
-groupshared vec2 columnControls[32];
+// One group owns eight complete columns, including when the grid interleaves.
+groupshared vec2 columnControls[8];
+groupshared float columnDensity[CLOUD_GRID_SIZE_Y][8];
 
 float bakeDensity(vec3 positionKm, vec2 controls, CloudArgs cloud) {
   return cloudSampleExtinctionDensity(positionKm, controls.x, controls.y, false, cloud, nvdf, detailNoise, volumeSampler);
@@ -94,9 +97,7 @@ CloudLine lineBegin(vec3 positionKm, vec2 controls, float voxelFootprintKm, Clou
   return line;
 }
 
-// A sample of the line at t: the field's density, or zero where the line is known to be empty. The far section
-// reads the coverage field at each sample, since it varies over the section's tens of km, which no sample's empty
-// radius bounds.
+// Oblique sun rays can cross several local coverage patches before reaching the far section.
 float lineDensity(inout CloudLine line, vec3 positionKm, vec3 direction, float t, vec2 controls, bool far, CloudArgs cloud, float planetRadiusKm) {
   if (!far && t < line.emptyUntilKm) {
     return 0.0f;
@@ -106,6 +107,10 @@ float lineDensity(inout CloudLine line, vec3 positionKm, vec3 direction, float t
     return bakeDensity(p, cloudControls(p.xz, cloud), cloud);
   }
   float emptyKm;
+  if ((cloud.coverageSpread != 0.0f || cloud.typeSpread != 0.0f) && abs(direction.y) < 1.0f)
+  {
+    controls = cloudControls(p.xz, cloud);
+  }
   const float density = bakeDensity(p, controls, cloud, emptyKm);
   line.emptyUntilKm = t + emptyKm;
   return density;
@@ -134,7 +139,7 @@ void lineSection(
 // Optical depth from a voxel toward the sun to the slab's exit, finer near the voxel and coarse over the long
 // paths of a low sun; density is the voxel's own.
 float marchTowardSun(
-  vec3 positionKm, vec3 sunDir, vec2 controls, float voxelFootprintKm, CloudArgs cloud, float planetRadiusKm, out float density)
+  vec3 positionKm, vec3 sunDir, vec2 controls, float voxelFootprintKm, float chordKm, CloudArgs cloud, float planetRadiusKm, out float density)
 {
   CloudLine line = lineBegin(positionKm, controls, voxelFootprintKm, cloud);
   density = line.density;
@@ -144,7 +149,19 @@ float marchTowardSun(
   }
   const vec2 fieldXz = cloudFieldXz(positionKm.xz, cloud);
   const float along = dot(vec3(fieldXz.x, positionKm.y, fieldXz.y), sunDir);
-  lineSection(line, positionKm, sunDir, along, min(tExit, 3.0f), 0.3f, controls, false, cloud, planetRadiusKm);
+
+  // Aim for four shared planes through a shallow bank. Limit the extra work to eight planes across the slab.
+  const float bankDepthKm = cloud.thicknessKm * max(cloud.columnTopFlatten, 0.5f);
+  const float spacingKm = min(0.3f, 0.25f * bankDepthKm / max(abs(sunDir.y), 1e-3f));
+  // Resolve an exposed cell before a long trapezoid smears its density
+  // into clear air. Keep every shared plane on either side of the tap,
+  // including when a rotating sun moves a plane across the ray origin.
+  const float tapKm = cloudSunRefinementKm(chordKm, spacingKm, density);
+  if (tapKm > 0.0f && tapKm < tExit)
+  {
+    lineSection(line, positionKm, sunDir, along, tapKm, spacingKm, controls, false, cloud, planetRadiusKm);
+  }
+  lineSection(line, positionKm, sunDir, along, min(tExit, 3.0f), spacingKm, controls, false, cloud, planetRadiusKm);
   if (tExit > 3.0f && line.opticalDepth < kCloudOccludedOpticalDepth) {
     lineSection(line, positionKm, sunDir, along, min(tExit, 12.0f), 0.6f, controls, false, cloud, planetRadiusKm);
   }
@@ -154,31 +171,8 @@ float marchTowardSun(
   return min(line.opticalDepth, kCloudOccludedOpticalDepth);
 }
 
-// Optical depth straight up or down to the slab's top or base.
-float marchVerticalOpticalDepth(vec3 positionKm, float sign, vec2 controls, CloudArgs cloud) {
-  const int taps = 6;
-  const float boundary = sign > 0.0f ? cloud.baseAltitudeKm + cloud.thicknessKm : cloud.baseAltitudeKm;
-  const float distance = abs(boundary - positionKm.y);
-  if (distance <= 0.0f) {
-    return 0.0f;
-  }
-  const float stepLength = distance / float(taps);
-  float opticalDepth = 0.0f;
-  float emptyUntilKm = 0.0f;
-  [unroll]
-  for (int i = 0; i < taps; ++i) {
-    const float t = (float(i) + 0.5f) * stepLength;
-    if (t >= emptyUntilKm) {
-      float emptyKm;
-      opticalDepth += bakeDensity(positionKm + vec3(0.0f, sign * t, 0.0f), controls, cloud, emptyKm) * stepLength;
-      emptyUntilKm = t + emptyKm;
-    }
-  }
-  return opticalDepth;
-}
-
 [shader("compute")]
-[numthreads(8, 8, 4)]
+[numthreads(8, CLOUD_GRID_SIZE_Y, 1)]
 void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID) {
   const CloudArgs cloud = constants.cloud;
   const AtmosphereArgs atmosphere = constants.atmosphere;
@@ -204,20 +198,33 @@ void main(uint3 dispatchId : SV_DispatchThreadID, uint3 groupThreadId : SV_Group
   const float voxelFootprintKm = voxelKm * exp2(-cloud.detailLodBias);
 
   // The coverage and type fields are the same for every voxel of a column.
-  const uint columnIndex = groupThreadId.z * 8u + groupThreadId.x;
+  const uint columnIndex = groupThreadId.x;
   if (groupThreadId.y == 0u) {
     columnControls[columnIndex] = cloudControls(positionKm.xz, cloud);
   }
   GroupMemoryBarrierWithGroupSync();
   const vec2 controls = columnControls[columnIndex];
 
+  const vec3 sunDir = normalize(atmosphere.sunDirection);
+  const float chordKm = cloudCellChordKm(sunDir, vec3(windowExtentKm / float(sizeXZ),
+    cloud.thicknessKm / float(CLOUD_GRID_SIZE_Y), windowExtentKm / float(sizeXZ)));
   float density;
   const float towardSun = marchTowardSun(
-    positionKm, normalize(atmosphere.sunDirection), controls, voxelFootprintKm, cloud, atmosphere.planetRadius, density);
-  const vec2 vertical = vec2(
-    marchVerticalOpticalDepth(positionKm, 1.0f, controls, cloud),
-    marchVerticalOpticalDepth(positionKm, -1.0f, controls, cloud));
-
+    positionKm, sunDir, controls, voxelFootprintKm, chordKm, cloud, atmosphere.planetRadius, density);
   sunGridOutput[voxel] = vec2(towardSun, density);
-  ambientGridOutput[voxel] = vertical;
+
+  // Reuse the filtered samples already taken for the sun grid. Every height
+  // sees the same column, with half of its own cell on either side. Sum the
+  // two paths separately to retain short paths under optically thick decks.
+  columnDensity[voxel.y][columnIndex] = density;
+  GroupMemoryBarrierWithGroupSync();
+  vec2 vertical = vec2(0.0f);
+  [unroll]
+  for (uint y = 0u; y < CLOUD_GRID_SIZE_Y; ++y)
+  {
+    const float d = columnDensity[y][columnIndex];
+    vertical.x += y > voxel.y ? d : 0.0f;
+    vertical.y += y < voxel.y ? d : 0.0f;
+  }
+  ambientGridOutput[voxel] = (vertical + 0.5f * density) * (cloud.thicknessKm / float(CLOUD_GRID_SIZE_Y));
 }

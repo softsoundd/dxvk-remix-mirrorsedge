@@ -28,12 +28,10 @@
 
 #include "rtx/pass/clouds/cloud_binding_indices.h"
 #include "rtx/pass/clouds/cloud_common.slangh"
+#include "rtx/pass/clouds/cloud_transport.slangh"
 
 layout(binding = CLOUD_BINDING_CONSTANTS)
 ConstantBuffer<CloudConstants> constants;
-
-layout(binding = CLOUD_BINDING_VOLUME_SAMPLER)
-SamplerState volumeSampler;
 
 layout(binding = CLOUD_BINDING_BAKE_INPUT)
 Texture3D<float2> sunGrid;
@@ -45,11 +43,6 @@ RWTexture3D<float2> cellsOutput;
 layout(push_constant)
 ConstantBuffer<CloudPassArgs> passArgs;
 
-float sunTransmittance(vec3 uvw, CloudArgs cloud) {
-  uvw.y = cloudClampToTexelCentres(uvw.y, float(CLOUD_GRID_SIZE_Y));
-  return exp(-cloud.extinctionKm * (1.0f - cloud.forwardPeakFraction) * sunGrid.SampleLevel(volumeSampler, uvw, 0).x);
-}
-
 [shader("compute")]
 [numthreads(8, 4, 8)]
 void main(uint3 voxel : SV_DispatchThreadID) {
@@ -58,7 +51,8 @@ void main(uint3 voxel : SV_DispatchThreadID) {
     return;
   }
   const CloudArgs cloud = constants.cloud;
-  const float density = sunGrid.Load(int4(voxel, 0)).y;
+  const vec2 cell = sunGrid.Load(int4(voxel, 0));
+  const float density = cell.y;
   if (density < kCloudDiffusionMinDensity) {
     cellsOutput[voxel] = vec2(0.0f);
     return;
@@ -66,10 +60,7 @@ void main(uint3 voxel : SV_DispatchThreadID) {
   const vec3 gridSize = vec3(float(sizeXZ), float(CLOUD_GRID_SIZE_Y), float(sizeXZ));
   const float windowExtentKm = bool(passArgs.level) ? cloud.farGridExtentKm : cloud.gridExtentKm;
   const vec3 extentKm = vec3(windowExtentKm, cloud.thicknessKm, windowExtentKm);
-  const float h = min(extentKm.x / gridSize.x, extentKm.y / gridSize.y);
-  const vec3 uvw = (vec3(voxel) + 0.5f) / gridSize;
-  const vec3 halfStep = normalize(constants.atmosphere.sunDirection) * (0.5f * h) / extentKm;
-  const float tau = cloud.extinctionKm * (1.0f - cloud.forwardPeakFraction) * density * h;
-  const float q = sunTransmittance(uvw + halfStep, cloud) * (1.0f - exp(-tau)) / h;
+  const float chordKm = cloudCellChordKm(normalize(constants.atmosphere.sunDirection), extentKm / gridSize);
+  const float q = cloudBeamDeposit(cell.x, density, chordKm, cloud.extinctionKm * (1.0f - cloud.forwardPeakFraction));
   cellsOutput[voxel] = vec2(q, density);
 }

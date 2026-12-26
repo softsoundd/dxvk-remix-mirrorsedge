@@ -33,6 +33,14 @@ float cloudHash31(vec3 p) {
   return float(n) / 4294967296.0f;
 }
 
+// Offset integer lattice IDs only. Adding a large weather seed to the
+// continuous coordinates would quantise the field as the wind moves it.
+vec2 cloudWeatherKey(uint seed)
+{
+  const uint mixed = seed * 0x9e3779b9u;
+  return vec2(float(mixed & 0xffffu), float(mixed >> 16u));
+}
+
 // Coordinates are mixed separately so mirrored lattice ids do not share a value.
 float cloudLatticeHash(vec2 cell, float seed) {
   uint n = uint(int(cell.x)) * 0x9e3779b9u
@@ -108,36 +116,19 @@ float cloudFbmPeriodic(vec3 p, int octaves, float seed, vec3 basePeriod) {
   return value;
 }
 
-// 2D Worley feature point inside a unit cell.
-vec2 cloudWorleyFeaturePoint2D(vec2 cellId, float seed) {
-  const uint3 q = uint3(int3(int(cellId.x * 1597.0f), int(cellId.y * 2549.0f), int(seed * 3571.0f)));
-  const uint n = (q.x ^ q.y ^ q.z) * 2654435761u;
-  const uint na = (n >> 16u) ^ n;
-  uint nb = na * 2654435761u + 1013904223u;
-  nb = (nb >> 16u) ^ nb;
-  return vec2(float(na) / 4294967296.0f, float(nb) / 4294967296.0f);
+// Four shared lattice corners keep the local weather affordable at every march sample.
+float cloudValueNoise2D(vec2 lo, vec2 hi, vec2 f, float seed)
+{
+  const vec2 w = smoothstep(0.0f, 1.0f, f);
+  const float a = cloudLatticeHash(lo, seed);
+  const float b = cloudLatticeHash(vec2(hi.x, lo.y), seed);
+  const float c = cloudLatticeHash(vec2(lo.x, hi.y), seed);
+  const float d = cloudLatticeHash(hi, seed);
+  return lerp(lerp(a, b, w.x), lerp(c, d, w.x), w.y);
 }
 
-// 2D Worley F1 in about [0, 1] over unit cells. Extrema sit at random positions inside each cell, so the field
-// has no grid of maxima at any scale.
-float cloudWorleyNoise2D(vec2 p, float seed) {
-  const vec2 sp = p + vec2(seed * 13.7f, seed * 7.3f);
-  const vec2 cell = floor(sp);
-  const vec2 f = sp - cell;
-  float minDistSq = 4.0f;
-  [unroll]
-  for (int dy = -1; dy <= 1; ++dy) {
-    [unroll]
-    for (int dx = -1; dx <= 1; ++dx) {
-      const vec2 offset = vec2(float(dx), float(dy));
-      const vec2 d = (offset + cloudWorleyFeaturePoint2D(cell + offset, seed)) - f;
-      minDistSq = min(minDistSq, dot(d, d));
-    }
-  }
-  return saturate(sqrt(minDistSq));
-}
-
-// Weather scale control field in [0, 1], mean about 0.5: high at cluster centres, low in the gaps between.
-float cloudControlField2D(vec2 p, float seed) {
-  return saturate(1.0f - cloudWorleyNoise2D(p, seed));
+float cloudControlField2D(vec2 p, float seed, vec2 key)
+{
+  const vec2 cell = floor(p) + key;
+  return cloudValueNoise2D(cell, cell + 1.0f, frac(p), seed);
 }

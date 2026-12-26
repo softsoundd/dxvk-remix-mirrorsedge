@@ -19,6 +19,11 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
+#include <algorithm>
+#include <cmath>
+#include <random>
+#include <vector>
+
 #include "rtx_clouds.h"
 #include "rtx_cloud_optics_tables.h"
 #include "dxvk_device.h"
@@ -49,9 +54,6 @@
 #include <rtx_shaders/cloud_screen.h>
 #include <rtx_shaders/cloud_glossy.h>
 #include <rtx_shaders/cloud_reference.h>
-#include <algorithm>
-#include <cmath>
-#include <vector>
 
 namespace dxvk {
 
@@ -166,7 +168,6 @@ namespace dxvk {
       PUSH_CONSTANTS(CloudPassArgs)
       BEGIN_PARAMETER()
         CONSTANT_BUFFER(CLOUD_BINDING_CONSTANTS)
-        SAMPLER(CLOUD_BINDING_VOLUME_SAMPLER)
         TEXTURE3D(CLOUD_BINDING_BAKE_INPUT)
         RW_TEXTURE3D(CLOUD_BINDING_BAKE_OUTPUT)
       END_PARAMETER()
@@ -204,6 +205,9 @@ namespace dxvk {
         CONSTANT_BUFFER(CLOUD_BINDING_CONSTANTS)
         SAMPLER(CLOUD_BINDING_VOLUME_SAMPLER)
         TEXTURE3D(CLOUD_BINDING_SUN_GRID)
+        TEXTURE3D(CLOUD_BINDING_SUN_GRID_FAR)
+        TEXTURE3D(CLOUD_BINDING_AMBIENT_GRID)
+        TEXTURE3D(CLOUD_BINDING_AMBIENT_GRID_FAR)
         TEXTURE2D(CLOUD_BINDING_TRANSMITTANCE_LUT)
         TEXTURE2D(CLOUD_BINDING_MULTISCATTERING_LUT)
         TEXTURE2D(CLOUD_BINDING_AEROSOL_PHASE_LUT)
@@ -318,6 +322,12 @@ namespace dxvk {
 
     constexpr float kCloudPi = 3.14159265358979323846f;
 
+    // The field controls are authored at the scale of the default cumulus layer.
+    constexpr float kMediocrisDepthMeters = 2500.0f;
+    constexpr float kMediocrisSpacingKm = 3.65f;
+    constexpr float kAltocumulusWater = 0.2f;
+    constexpr float kAltocumulusDroplets = 150.0f;
+
     // The optical depth grids' window around the camera, and their far cascade's (250 m texels) for the lighting
     // of distant clouds.
     constexpr float kGridExtentKm = 12.0f;
@@ -415,20 +425,25 @@ namespace dxvk {
   }
 
   bool RtxClouds::NvdfKey::operator==(const NvdfKey& other) const {
-    return cellSizeKm == other.cellSizeKm
+    return weatherSeed == other.weatherSeed
+        && cellSizeKm == other.cellSizeKm
         && tileKm == other.tileKm
         && columnFeather == other.columnFeather
         && columnTopShape == other.columnTopShape
         && columnTopVariation == other.columnTopVariation
         && columnBaseVariation == other.columnBaseVariation
         && columnTopFlatten == other.columnTopFlatten
-        && std::abs(nominalCoverage - other.nominalCoverage) <= 1e-4f
-        && thicknessQuantised == other.thicknessQuantised
+        && development == other.development
+        && spreading == other.spreading
+        && spreadHeight == other.spreadHeight
+        && nominalCoverage == other.nominalCoverage
+        && thicknessKm == other.thicknessKm
         && bodyErosion == other.bodyErosion;
   }
 
   RtxClouds::NvdfKey RtxClouds::makeNvdfKey(const CloudArgs& args) {
     NvdfKey key;
+    key.weatherSeed = args.weatherSeed;
     key.cellSizeKm = args.cellSizeKm;
     key.tileKm = args.tileKm;
     key.columnFeather = args.columnFeather;
@@ -436,9 +451,13 @@ namespace dxvk {
     key.columnTopVariation = args.columnTopVariation;
     key.columnBaseVariation = args.columnBaseVariation;
     key.columnTopFlatten = args.columnTopFlatten;
+    key.development = args.development;
+    key.spreading = args.spreading;
+    key.spreadHeight = args.spreadHeight;
     key.nominalCoverage = args.nvdfNominalCoverage;
-    // The voxel metric depends on the thickness; small changes only stretch the field.
-    key.thicknessQuantised = std::round(args.thicknessKm / 0.25f) * 0.25f;
+
+    // Both the vertical noise frequency and the distances in km depend on the exact thickness.
+    key.thicknessKm = args.thicknessKm;
     key.bodyErosion = args.nvdfBodyErosion;
     return key;
   }
@@ -461,8 +480,10 @@ namespace dxvk {
     invariant.windOffsetKm = Vector2(0.0f);
     invariant.windStepKm = Vector2(0.0f);
     invariant.riseStepKm = 0.0f;
+    invariant.upperRiseStepKm = 0.0f;
     invariant.shearStepKm = 0.0f;
     invariant.glossyShareCosine = 0.0f;
+    invariant.referenceBouncesPerFrame = 0;
     return hashAtmosphere(atmosphere, hashBytes(&invariant, sizeof(invariant), kHashBasis));
   }
 
@@ -485,24 +506,42 @@ namespace dxvk {
     }
   }
 
+  int RtxClouds::getWeatherSeed() {
+    if (weatherSeed() >= 0) {
+      return weatherSeed();
+    }
+    static const int kSessionSeed = std::random_device {}() % (kMaxWeatherSeed + 1);
+    return kSessionSeed;
+  }
+
+  bool RtxClouds::supportsDevelopment() {
+    return genus() == CloudGenus::CumulusMediocris || genus() == CloudGenus::CumulusCongestus;
+  }
+
+  float RtxClouds::getUpperBaseMeters() {
+    const GenusSettings g = getGenusSettings();
+    const float primaryTop = g.baseAltitudeMeters + g.thicknessMeters;
+    return std::max(upperBaseAltitudeMeters(), primaryTop + 350.0f);
+  }
+
   RtxClouds::GenusSettings RtxClouds::getGenusSettings() {
     switch (genus()) {
     case CloudGenus::CumulusHumilis:
-      return GenusSettings { 1200.0f, 800.0f, 0.35f, 0.6f, 2.0f, 0.6f, 0.4f, 0.08f, 0.35f, 1.0f, 0.35f, 400.0f };
+      return GenusSettings { 1200.0f, 800.0f, 0.37f, 0.53f, 2.4f, 0.57f, 0.52f, 0.08f, 0.35f, 1.0f, 0.35f, 400.0f };
     case CloudGenus::CumulusMediocris:
-      return GenusSettings { 1300.0f, 2500.0f, 0.45f, 0.75f, 3.65f, 0.4f, 0.45f, 0.12f, 0.35f, 1.0f, 0.55f, 350.0f };
+      return GenusSettings { 1300.0f, kMediocrisDepthMeters, 0.4f, 0.72f, kMediocrisSpacingKm, 0.4f, 0.72f, 0.09f, 0.35f, 1.0f, 0.55f, 350.0f };
     case CloudGenus::CumulusCongestus:
-      return GenusSettings { 1300.0f, 4500.0f, 0.4f, 0.9f, 4.5f, 0.35f, 0.55f, 0.12f, 0.3f, 1.0f, 0.9f, 300.0f };
+      return GenusSettings { 1300.0f, 4500.0f, 0.4f, 0.85f, 4.5f, 0.35f, 0.78f, 0.07f, 0.3f, 1.0f, 0.9f, 300.0f };
     case CloudGenus::Stratocumulus:
-      return GenusSettings { 900.0f, 700.0f, 0.8f, 0.45f, 2.5f, 0.8f, 0.15f, 0.05f, 0.5f, 0.85f, 0.3f, 200.0f };
+      return GenusSettings { 1000.0f, 850.0f, 0.6f, 0.58f, 1.75f, 0.65f, 0.55f, 0.1f, 0.42f, 0.9f, 0.41f, 200.0f };
     case CloudGenus::Altocumulus:
-      return GenusSettings { 3500.0f, 600.0f, 0.55f, 0.3f, 1.2f, 0.7f, 0.2f, 0.05f, 0.45f, 0.8f, 0.15f, 150.0f };
+      return GenusSettings { 3500.0f, 660.0f, 0.64f, 0.42f, 0.91f, 0.84f, 0.34f, 0.065f, 0.51f, 0.8f, kAltocumulusWater, kAltocumulusDroplets };
     case CloudGenus::Stratus:
       return GenusSettings { 600.0f, 600.0f, 0.95f, 0.25f, 3.0f, 1.0f, 0.1f, 0.03f, 0.6f, 0.85f, 0.3f, 250.0f };
     default:
     case CloudGenus::Custom:
       return GenusSettings {
-        baseAltitudeMeters(), thicknessMeters(), coverage(), cloudType(), cellSizeKm(), columnTopShape(),
+        std::max(baseAltitudeMeters(), 0.0f), std::max(thicknessMeters(), 50.0f), coverage(), cloudType(), cellSizeKm(), columnTopShape(),
         columnTopVariation(), columnBaseVariation(), columnFeather(), columnTopFlatten(), liquidWaterContent(),
         dropletConcentration() };
     }
@@ -520,7 +559,7 @@ namespace dxvk {
 
     // The column's optical depth through the vertical profile at full density, from the base to the capped top,
     // with the profile's limits as buildArgs passes them on.
-    const float columnKm = std::max(g.thicknessMeters * 0.001f, 0.05f) * std::clamp(g.columnTopFlatten, 0.05f, 1.0f);
+    const float columnKm = g.thicknessMeters * 0.001f * std::clamp(g.columnTopFlatten, 0.05f, 1.0f);
     const float exponent = std::clamp(adiabaticExponent(), 0.0f, 2.0f);
     const float profileFloor = std::clamp(adiabaticFloor(), 0.0f, 1.0f);
     const float profileMax = std::max(adiabaticMax(), profileFloor);
@@ -547,7 +586,13 @@ namespace dxvk {
   }
 
   bool RtxClouds::isActive() {
-    return enable() && RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere;
+    if (!enable() || RtxOptions::skyMode() != SkyMode::PhysicalAtmosphere || densityScale() <= 0.0f) {
+      return false;
+    }
+
+    const bool pinned = nominalCoverage() > 0.0f && coverageSpread() > 0.0f;
+    const bool primary = genus() != CloudGenus::Custom || (liquidWaterContent() > 0.0f && (coverage() > 0.0f || pinned));
+    return primary || (upperCoverage() > 0.0f && getUpperBaseMeters() <= kMaxUpperBaseMeters);
   }
 
   Rc<DxvkSampler> RtxClouds::getVolumeSampler(Rc<DxvkContext> ctx) const {
@@ -634,8 +679,9 @@ namespace dxvk {
     m_skyApInScatter = create3D("Cloud Sky Aerial Perspective In-Scatter", skyApExtent, VK_FORMAT_R16G16B16A16_SFLOAT, 1);
     m_skyApTransmittance = create3D("Cloud Sky Aerial Perspective Transmittance", skyApExtent, VK_FORMAT_R16G16B16A16_SFLOAT, 1);
 
-    m_skySh = create2D("Cloud Sky Harmonics", VkExtent3D { CLOUD_SKY_SH_COEFFICIENTS, 2 * CLOUD_SKY_SH_ALTITUDES, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
-    m_skyShParts = create2D("Cloud Sky Harmonics Parts", VkExtent3D { CLOUD_SKY_SH_COEFFICIENTS, 3 * CLOUD_SKY_SH_ALTITUDES, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
+    static_assert(CLOUD_RETURN_MAP_SIZE >= CLOUD_SKY_SH_COEFFICIENTS);
+    m_skySh = create2D("Cloud Sky Harmonics", VkExtent3D { CLOUD_RETURN_MAP_SIZE, 2 * CLOUD_SKY_SH_ALTITUDES + CLOUD_RETURN_MAP_SIZE, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
+    m_skyShParts = create2D("Cloud Sky Harmonics Parts", VkExtent3D { CLOUD_SKY_SH_COEFFICIENTS, 4 * CLOUD_SKY_SH_ALTITUDES, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
     m_phaseLut = create2D("Cloud Droplet Phase LUT", VkExtent3D { CLOUD_PHASE_LUT_SIZE, CLOUD_PHASE_LUT_RADII, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
     m_phaseCdf = create2D("Cloud Droplet Phase Inverse CDF", VkExtent3D { cloud_tables::kInverseCdfSize, CLOUD_PHASE_LUT_RADII, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
     m_shadowMap = create2D("Cloud Far Shadow Map", VkExtent3D { CLOUD_SHADOW_MAP_SIZE, CLOUD_SHADOW_MAP_SIZE, 1 }, VK_FORMAT_R16_SFLOAT);
@@ -825,17 +871,18 @@ namespace dxvk {
     a.flags |= marchRate() == CloudMarchRate::Half ? CLOUD_FLAG_HALF_RATE_MARCH : 0u;
     a.flags |= marchRate() == CloudMarchRate::Quarter ? CLOUD_FLAG_QUARTER_RATE_MARCH : 0u;
     a.flags |= hexTiling() ? CLOUD_FLAG_HEX_TILING : 0u;
-    a.flags |= m_screenHistoryValid ? CLOUD_FLAG_HISTORY_VALID : 0u;
-    a.flags |= m_glossyHistoryValid ? CLOUD_FLAG_GLOSSY_HISTORY_VALID : 0u;
-    a.flags |= m_shadowMapState.valid ? CLOUD_FLAG_SHADOW_MAP_VALID : 0u;
-    a.baseAltitudeKm = std::max(g.baseAltitudeMeters, 0.0f) * 0.001f;
-    a.thicknessKm = std::max(g.thicknessMeters * 0.001f, 0.05f);
+
+    // The shadow map bakes before its first reader, including the initial sky aerial perspective bake.
+    a.flags |= CLOUD_FLAG_SHADOW_MAP_VALID;
+
+    a.baseAltitudeKm = g.baseAltitudeMeters * 0.001f;
+    a.thicknessKm = g.thicknessMeters * 0.001f;
     a.tileKm = std::max(tileKm(), 1.0f);
     a.worldUnitsPerKm = std::max(atmosphere.worldUnitsPerKilometer, 1e-6f);
 
     // Km in the atmosphere's Y-up frame: Z-up worlds swap their y and z.
     const Vector3 position = camera.getPosition();
-    const bool zUp = atmosphere.isZUp != 0;
+    const bool zUp = atmosphere.isZUp;
     a.cameraPositionKm = Vector3(position.x / a.worldUnitsPerKm, atmosphere.aerialPerspectiveViewAltitude, (zUp ? position.y : position.z) / a.worldUnitsPerKm);
     a.cameraWorldHeightKm = (zUp ? position.z : position.y) / a.worldUnitsPerKm;
 
@@ -846,9 +893,22 @@ namespace dxvk {
     a.gridExtentKm = kGridExtentKm;
     const float gridTexelKm = kGridExtentKm / float(CLOUD_GRID_SIZE_XZ);
     const float shadowTexelKm = kShadowMapExtentKm / float(CLOUD_SHADOW_MAP_SIZE);
+
+    // At sunset the cloud shadowing the camera can lie outside the map.
+    // Keep the ray's base crossing within the inner half of the map.
+    float shadowOffsetKm = 0.0f;
+    if (a.cameraPositionKm.y < a.baseAltitudeKm && atmosphere.sunDirection.y > 1e-3f) {
+      const float r = atmosphere.planetRadius + a.cameraPositionKm.y;
+      const float b = r * atmosphere.sunDirection.y;
+      const float d = (a.baseAltitudeKm - a.cameraPositionKm.y) * (r + atmosphere.planetRadius + a.baseAltitudeKm);
+      const float entryKm = d / (std::sqrt(b * b + d) + b);
+      shadowOffsetKm = std::max(entryKm - 0.25f * kShadowMapExtentKm, 0.0f);
+    }
+    const float shadowX = cameraFieldX + atmosphere.sunDirection.x * shadowOffsetKm;
+    const float shadowZ = cameraFieldZ + atmosphere.sunDirection.z * shadowOffsetKm;
     a.gridOriginKm = Vector4(
       std::round(cameraFieldX / gridTexelKm) * gridTexelKm, std::round(cameraFieldZ / gridTexelKm) * gridTexelKm,
-      std::round(cameraFieldX / shadowTexelKm) * shadowTexelKm, std::round(cameraFieldZ / shadowTexelKm) * shadowTexelKm);
+      std::round(shadowX / shadowTexelKm) * shadowTexelKm, std::round(shadowZ / shadowTexelKm) * shadowTexelKm);
     a.shadowMapExtentKm = kShadowMapExtentKm;
     const float farGridTexelKm = kFarGridExtentKm / float(CLOUD_FAR_GRID_SIZE_XZ);
     a.farGridExtentKm = kFarGridExtentKm;
@@ -861,15 +921,27 @@ namespace dxvk {
     a.windOffsetKm = m_windOffsetKm;
     a.windStepKm = m_windStepKm;
     a.riseStepKm = m_riseStepKm;
-    a.shearStepKm = m_shearStepKm;
+
+    // Reprojection subtracts the full camera motion, even when the atmosphere holds the eye altitude fixed.
+    if (m_args.enabled && m_args.worldUnitsPerKm == a.worldUnitsPerKm) {
+      a.riseStepKm += (m_args.cameraPositionKm.y - a.cameraPositionKm.y) - (m_args.cameraWorldHeightKm - a.cameraWorldHeightKm);
+    }
+
     a.windDirection = Vector2(std::cos(windAngle), std::sin(windAngle));
     a.evolutionRiseKm = m_evolutionRiseKm;
-    a.evolutionShearKm = m_evolutionShearKm;
+
+    // Limit the lean so long sessions do not stretch the detail into horizontal streaks.
+    const float maxLeanKm = 0.75f * a.thicknessKm;
+    a.evolutionShearKm = maxLeanKm * std::tanh(m_evolutionShearKm / maxLeanKm);
+    a.shearStepKm = a.evolutionShearKm - maxLeanKm * std::tanh((m_evolutionShearKm - m_shearStepKm) / maxLeanKm);
     a.detailBaseShearKm = detailBaseShearKm();
     a.cellSizeKm = std::max(g.cellSizeKm, 0.25f);
+    a.weatherSeed = uint32_t(getWeatherSeed()) + uint32_t(genus()) * (kMaxWeatherSeed + 1u);
 
     a.coverage = std::clamp(g.coverage, 0.0f, 1.0f);
-    a.coverageSpread = coverageSpread();
+    // Variation moves existing surfaces. A bake at zero coverage contains no surfaces to move.
+    a.nvdfNominalCoverage = nominalCoverage() > 0.0f ? std::min(nominalCoverage(), 1.0f) : a.coverage;
+    a.coverageSpread = a.nvdfNominalCoverage > 0.0f ? std::clamp(coverageSpread(), 0.0f, 1.0f) : 0.0f;
     a.coverageSpreadFrequency = 1.0f / std::max(coverageSpreadScaleKm(), 0.1f);
     a.cloudType = std::clamp(g.cloudType, 0.0f, 1.0f);
     a.typeSpread = typeSpread();
@@ -879,7 +951,11 @@ namespace dxvk {
     a.columnTopVariation = std::clamp(g.columnTopVariation, 0.0f, 1.0f);
     a.columnBaseVariation = std::clamp(g.columnBaseVariation, 0.0f, 1.0f);
     a.columnTopFlatten = std::clamp(g.columnTopFlatten, 0.05f, 1.0f);
-    a.nvdfNominalCoverage = nominalCoverage() > 0.0f ? std::clamp(nominalCoverage(), 0.0f, 1.0f) : a.coverage;
+    if (supportsDevelopment()) {
+      a.development = development();
+      a.spreading = spreading();
+      a.spreadHeight = a.spreading > 0.0f ? spreadHeight() : 0.0f;
+    }
 
     a.nvdfCoverageOffsetKm = std::max(coverageOffsetKm(), 0.0f);
     a.nvdfProfileDepthKm = std::max(profileDepthKm(), 0.05f);
@@ -896,12 +972,34 @@ namespace dxvk {
     a.edgeDetailStrength = std::clamp(edgeDetail(), 0.0f, 2.0f);
     a.glossyShareCosine = glossyShareAngleDegrees() > 0.0f ? std::cos(glossyShareAngleDegrees() * kCloudPi / 180.0f) : 2.0f;
     a.shapeVarietyWavelengthKm = std::max(shapeVarietyWavelengthKm(), 0.05f);
-    // A level set displaced by more than about wavelength / pi peak to peak folds into detached sheets.
-    a.shapeVarietyKm = std::min(std::clamp(shapeVarietyKm(), 0.0f, 1.5f), 0.65f * a.shapeVarietyWavelengthKm);
+    a.shapeVarietyKm = std::clamp(shapeVarietyKm(), 0.0f, 1.5f);
     a.curlStrengthKm = std::max(curlStrengthMeters(), 0.0f) * 0.001f;
     a.nearDetailStrength = std::clamp(nearDetailStrength(), 0.0f, 2.0f);
     a.nearDetailRangeKm = std::max(nearDetailRangeKm(), 0.01f);
     a.detailLodBias = detailLodBias();
+
+    // Scale erosion and lobe displacement to preserve dense cores in shallow banks.
+    if (genus() != CloudGenus::Custom) {
+      const float depthScale = std::min(g.thicknessMeters * a.columnTopFlatten / kMediocrisDepthMeters, 1.0f);
+      const float spacingScale = std::min(a.cellSizeKm / kMediocrisSpacingKm, 1.0f);
+      a.nvdfProfileDepthKm *= depthScale;
+      a.shapeVarietyWavelengthKm *= spacingScale;
+      a.shapeVarietyKm *= std::min(depthScale, spacingScale);
+      a.curlStrengthKm *= spacingScale;
+      if (genus() == CloudGenus::Stratus) {
+        a.shapeVarietyKm *= 0.4f;
+        a.nvdfBodyErosion *= 0.5f;
+      }
+    }
+
+    // The ramp and surface displacement must fit inside the narrowest dimension of a cloud.
+    const float cappedDepthKm = a.thicknessKm * a.columnTopFlatten;
+    const float coreExtentKm = std::min(cappedDepthKm, std::min(a.cellSizeKm, a.tileKm));
+    a.nvdfProfileDepthKm = std::min(a.nvdfProfileDepthKm, 0.38f * coreExtentKm);
+    a.nvdfCoverageOffsetKm = std::min(a.nvdfCoverageOffsetKm, 0.6f * coreExtentKm);
+    a.shapeVarietyWavelengthKm = std::min(a.shapeVarietyWavelengthKm, a.cellSizeKm);
+    a.shapeVarietyKm = std::min(a.shapeVarietyKm, 0.65f * std::min(a.shapeVarietyWavelengthKm, coreExtentKm));
+    a.wobbleStrength = std::min(a.wobbleStrength, coreExtentKm / 0.6f);
 
     // At full strength the horizon bias's shift reaches past the bodies' cores (half their smaller extent) and
     // what the surface's displacement pushes out.
@@ -939,6 +1037,19 @@ namespace dxvk {
     // The scene's shadows count the forward diffraction peak as transmitted (delta-M): that light still
     // arrives from within a degree of the sun.
     a.shadowExtinctionKm = a.extinctionKm * (1.0f - a.forwardPeakFraction);
+    const float upperBaseMeters = getUpperBaseMeters();
+    if (upperCoverage() > 0.0f && upperBaseMeters <= kMaxUpperBaseMeters) {
+      const float upperRadius = effectiveRadiusUm(kAltocumulusWater, kAltocumulusDroplets);
+      const DropletOptics upper = lookupDropletOptics(upperRadius);
+      a.upperBaseKm = upperBaseMeters / 1000.0f;
+      a.upperCoverage = upperCoverage();
+      a.upperRiseStepKm = a.riseStepKm - m_riseStepKm;
+      a.upperForwardPeak = upper.forwardPeakFraction;
+      a.upperPhaseRow = upper.row;
+      a.upperTruncatedAsymmetry = upper.truncatedAsymmetry;
+      // Approximate the integrated liquid content by a 110 m path at the reference concentration.
+      a.upperOpticalDepth = 0.11f * extinctionPerKm(kAltocumulusWater, upperRadius, upper.extinctionEfficiency) * std::max(densityScale(), 0.0f);
+    }
     a.shadowStrength = std::clamp(shadowStrength(), 0.0f, 1.0f);
     a.msFloorAnisotropy = std::clamp(diffusionAnisotropy(), 0.0f, 2.0f);
     a.msOctaves = multipleScatteringOctaves() > 0 ? std::min(multipleScatteringOctaves(), 4u) : tier.msOctaves;
@@ -963,9 +1074,11 @@ namespace dxvk {
   {
     Rc<DxvkContext> ctx = &rtxCtx;
     m_screenRanThisFrame = false;
+    m_eyeAltitudeKm = atmosphere.aerialPerspectiveViewAltitude;
 
     if (!isActive()) {
-      // Nothing of the clouds stays allocated while they are off; the next frame they are on starts every bake over.
+      // The atmosphere and reconstruction still need to discard the last cloudy frame.
+      m_resetHistory = m_args.enabled;
       if (m_initialized) {
         releaseResources();
       }
@@ -997,58 +1110,65 @@ namespace dxvk {
     m_riseStepKm = m_evolutionRiseKm - riseBefore;
     m_shearStepKm = m_evolutionShearKm - shearBefore;
 
-    if (quality() != m_lastQuality || camera.isCameraCut()) {
+    const TierSettings tier = getTierSettings(quality());
+    ensureDome(ctx, tier.domeWidth);
+    ensureScreenResources(ctx, renderExtent);
+
+    CloudArgs args = buildArgs(atmosphere, camera, renderExtent, debugView);
+
+    // Log both height conventions to help diagnose maps with a displaced ground level.
+    if (std::abs(args.cameraPositionKm.y - m_loggedEyeAltitudeKm) > 0.1f) {
+      m_loggedEyeAltitudeKm = args.cameraPositionKm.y;
+      Logger::info(str::format("[Clouds] Eye altitude ", args.cameraPositionKm.y, " km (camera world height ", args.cameraWorldHeightKm,
+        " km, ", args.worldUnitsPerKm * 0.001f, " units/m), layer ", args.baseAltitudeKm, " to ", args.baseAltitudeKm + args.thicknessKm, " km"));
+    }
+
+    // Finish any pending bake so its temporary volumes can be released even if the lower layer disappears.
+    const bool primary = !cloudPrimaryEmpty(args);
+    const bool hadPrimary = !cloudPrimaryEmpty(m_args);
+    if (m_nvdfBakeActive) {
+      stepNvdfBake(ctx, kNvdfJumpPassesPerFrame);
+    } else if (primary && !m_nvdfValid) {
+      startNvdfBake(ctx, args);
+      stepNvdfBake(ctx, kNvdfJumpPassCount);
+    } else if (primary && !(makeNvdfKey(args) == m_publishedNvdfKey)) {
+      startNvdfBake(ctx, args);
+    }
+
+    if (primary) {
+      // Tile transforms and moisture must switch seeds with the published body field.
+      args.weatherSeed = m_publishedNvdfKey.weatherSeed;
+      args.nvdfNominalCoverage = m_publishedNvdfKey.nominalCoverage;
+
+      // A shrinking layer or tile can make the old field overestimate safe steps.
+      args.nvdfStepScale *= std::min({ 1.0f, args.thicknessKm / m_publishedNvdfKey.thicknessKm,
+        args.tileKm / m_publishedNvdfKey.tileKm });
+    } else if (hadPrimary) {
+      // Upper clouds and the atmosphere still sample these textures when the lower layer disappears.
+      for (const auto* pGrid : { &m_sunGrid, &m_sunGridFar, &m_ambientGrid, &m_ambientGridFar, &m_shadowMap }) {
+        ctx->clearColorImage(pGrid->image, VkClearColorValue {}, pGrid->view->subresources());
+      }
+    }
+
+    // A sudden change of sun angle invalidates both shadows and highlights.
+    const Vector3 sun(atmosphere.sunDirection.x, atmosphere.sunDirection.y, atmosphere.sunDirection.z);
+    if (primary != hadPrimary || dot(sun, m_lastSunDirection) < std::cos(2.0f * kCloudPi / 180.0f)) {
+      m_gridsNeedFullBake = true;
+    }
+    m_lastSunDirection = sun;
+    const bool upperChanged = args.upperBaseKm != m_args.upperBaseKm || args.upperCoverage != m_args.upperCoverage ||
+      args.upperOpticalDepth != m_args.upperOpticalDepth || (args.upperCoverage > 0.0f && args.weatherSeed != m_args.weatherSeed);
+    if (m_gridsNeedFullBake || upperChanged || quality() != m_lastQuality || camera.isCameraCut()) {
       m_screenHistoryValid = false;
       m_glossyHistoryValid = false;
       m_domeHistoryValid = false;
       m_skyApValid = false;
       m_lastQuality = quality();
     }
-
-    const TierSettings tier = getTierSettings(quality());
-    ensureDome(ctx, tier.domeWidth);
-    // This runs before the arguments are built, because a resize clears their history flags.
-    ensureScreenResources(ctx, renderExtent);
-
-    CloudArgs args = buildArgs(atmosphere, camera, renderExtent, debugView);
-
-    // Where the eye sits against the layer decides most of what the clouds look like, and it follows the
-    // atmosphere's altitude datum, so it is worth a line whenever it moves appreciably.
-    if (std::abs(args.cameraPositionKm.y - m_loggedEyeAltitudeKm) > 0.1f) {
-      m_loggedEyeAltitudeKm = args.cameraPositionKm.y;
-      Logger::info(str::format("[Clouds] Eye altitude ", args.cameraPositionKm.y, " km (camera world height ", args.cameraWorldHeightKm,
-        " km), layer ", args.baseAltitudeKm, " to ", args.baseAltitudeKm + args.thicknessKm, " km"));
-    }
-    m_eyeAltitudeKm = args.cameraPositionKm.y;
-
-    // The body field: the first bake runs to completion; later ones spread over frames while the published
-    // field keeps rendering.
-    const NvdfKey key = makeNvdfKey(args);
-    if (!m_nvdfValid) {
-      startNvdfBake(ctx, args);
-      stepNvdfBake(ctx, kNvdfJumpPassCount);
-    } else if (m_nvdfBakeActive) {
-      stepNvdfBake(ctx, kNvdfJumpPassesPerFrame);
-    } else if (!(key == m_publishedNvdfKey)) {
-      startNvdfBake(ctx, args);
-    }
-    // The live coverage offsets the level set against what the published field was baked at.
-    args.nvdfNominalCoverage = m_publishedNominalCoverage;
-
-    if (reference()) {
-      args.flags |= CLOUD_FLAG_REFERENCE;
-      if (referenceInputsChanged(camera, args, atmosphere)) {
-        m_referenceFrames = 0;
-      } else if (m_nvdfBakeActive) {
-        if (m_referenceFrames > 64) {
-          Logger::info(str::format("[Clouds] Reference restarted after ", m_referenceFrames, " frames: the body field is re-baking"));
-        }
-        m_referenceFrames = 0;
-      }
-    } else {
-      m_referenceFrames = 0;
-      releaseReferenceResources();
-    }
+    m_resetHistory = !m_screenHistoryValid;
+    args.flags |= m_screenHistoryValid ? CLOUD_FLAG_HISTORY_VALID : 0u;
+    args.flags |= m_glossyHistoryValid ? CLOUD_FLAG_GLOSSY_HISTORY_VALID : 0u;
+    args.flags |= reference() ? CLOUD_FLAG_REFERENCE : 0u;
 
     CloudConstants constants;
     constants.atmosphere = atmosphere;
@@ -1056,10 +1176,7 @@ namespace dxvk {
     ctx->updateBuffer(m_constantsBuffer, 0, sizeof(CloudConstants), &constants);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_constantsBuffer);
 
-    // Each bake runs only where its inputs changed. The grids and the shadow map are anchored to the field the
-    // wind carries, so the wind alone changes none of them and they only bake the strips their windows slide over;
-    // rise and shear evolve the field, and with either on they rebake on their interleave. The sky's aerial
-    // perspective and the dome see the clouds from the camera, so the wind moves what they hold.
+    // The grids and shadow map travel with the lower wind. The horizon bias follows the camera.
     if (args.horizonBiasShiftKm > 0.0f) {
       // The horizon bias follows the camera while the bakes hold the field the wind carries, so they restart once the
       // camera has moved through the field far enough for the bias to move the clouds' surfaces by 20 m.
@@ -1079,8 +1196,32 @@ namespace dxvk {
       return m_horizonBiasAnchored ? hashBytes(&m_horizonBiasAnchorKm, sizeof(m_horizonBiasAnchorKm), key) : key;
     };
     const uint64_t inputsKey = keyOf(args);
-    const bool inputsChanged = inputsKey != m_lastInputsKey;
-    m_lastInputsKey = inputsKey;
+
+    // The aerosol scale changes the air in front of clouds. The world grids can keep their contents.
+    const float aerosolScale = atmosphere.aerialPerspectiveAerosolScale;
+    const uint64_t skyInputsKey = hashBytes(&aerosolScale, sizeof(aerosolScale), inputsKey);
+    const bool inputsChanged = skyInputsKey != m_lastInputsKey;
+    m_lastInputsKey = skyInputsKey;
+
+    if (reference()) {
+      // A reference path keeps the air it saw at its first collision until it finishes.
+      if (inputsChanged) {
+        m_skyApValid = false;
+      }
+      if (referenceInputsChanged(camera, args, atmosphere)) {
+        m_referenceFrames = 0;
+      } else if (m_nvdfBakeActive || m_gridsNeedFullBake || inputsChanged) {
+        if (m_referenceFrames > 64) {
+          const char* reason = m_nvdfBakeActive ? "the body field is re-baking" : "the sky changed";
+          Logger::info(str::format("[Clouds] Reference restarted after ", m_referenceFrames, " frames: ", reason));
+        }
+        m_referenceFrames = 0;
+      }
+    } else {
+      m_referenceFrames = 0;
+      releaseReferenceResources();
+    }
+
     // The same but for the field's evolution, which changes the bakes only slowly.
     CloudArgs unevolved = args;
     unevolved.evolutionRiseKm = 0.0f;
@@ -1112,7 +1253,7 @@ namespace dxvk {
 
     bool nearWritten = false;
     bool farWritten = false;
-    {
+    if (primary) {
       ScopedGpuProfileZone(ctx, "Clouds Optical Depth Grids");
       {
         ScopedGpuProfileZone(ctx, "Clouds Near Grids");
@@ -1160,7 +1301,7 @@ namespace dxvk {
       }
     }
     bool shadowMapWritten = false;
-    {
+    if (primary) {
       ScopedGpuProfileZone(ctx, "Clouds Shadow Map");
       // Rows (world z) are the interleaved axis.
       shadowMapWritten = updateWorldBake(m_shadowMapState, inputsKey, texels(args.gridOriginKm.w, shadowTexelKm), texels(args.gridOriginKm.z, shadowTexelKm),
@@ -1168,15 +1309,15 @@ namespace dxvk {
     }
     barrier(ctx);
 
-    // The sky light reads the near grid (the ground under the clouds' shadow); the aerial perspective LUT also the
-    // shadow map (the air under them), from the camera.
+    // Both grids contribute to light exchanged between layers. The air also receives shadows from the far map.
     bool skyShWritten = false;
     bool skyApWritten = false;
     {
       ScopedGpuProfileZone(ctx, "Clouds Sky Light");
-      if (inputsChanged || nearWritten) {
+      const bool windowMoved = args.gridOriginKm.x != m_args.gridOriginKm.x || args.gridOriginKm.y != m_args.gridOriginKm.y;
+      if (inputsChanged || nearWritten || (args.upperCoverage > 0.0f && (windMoved || farWritten || windowMoved))) {
         const uint64_t skyLightKey = computeSkyLightKey(args, atmosphere);
-        bakeSkySh(ctx, skyLightKey == m_skyLightKey);
+        bakeSkySh(ctx, skyLightKey == m_skyLightKey, primary && args.upperCoverage > 0.0f);
         m_skyLightKey = skyLightKey;
         skyShWritten = true;
       }
@@ -1199,7 +1340,9 @@ namespace dxvk {
     // The dome's history converges once its inputs hold still; after that, refreshing it changes nothing.
     const bool domeInputsChanged = inputsChanged || cameraMoved || windMoved || nearWritten || farWritten || shadowMapWritten || skyShWritten || skyApWritten;
     m_domeSettledFrames = domeInputsChanged ? 0u : m_domeSettledFrames + 1u;
-    if ((args.flags & CLOUD_FLAG_DOME) && (!m_domeHistoryValid || m_domeSettledFrames < kDomeSettleRefreshes * tier.domeInterleave)) {
+    if (!(args.flags & CLOUD_FLAG_DOME)) {
+      m_domeHistoryValid = false;
+    } else if (!m_domeHistoryValid || m_domeSettledFrames < kDomeSettleRefreshes * tier.domeInterleave) {
       ScopedGpuProfileZone(ctx, "Clouds Dome");
       bakeDome(ctx, tier.domeInterleave);
     }
@@ -1359,7 +1502,6 @@ namespace dxvk {
     }
 
     m_publishedNvdfKey = m_pendingNvdfKey;
-    m_publishedNominalCoverage = m_pendingNvdfKey.nominalCoverage;
     m_nvdfValid = true;
     m_nvdfBakeActive = false;
     m_nvdfJumpIndex = 0;
@@ -1391,7 +1533,8 @@ namespace dxvk {
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_detailNoise.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(sunGrid.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(ambientGrid.image);
-    const VkExtent3D groups = util::computeBlockCount(VkExtent3D { region.interleavedCount, CLOUD_GRID_SIZE_Y, region.otherCount }, VkExtent3D { 8, 8, 4 });
+    // Each lighting group shares the density of eight complete vertical columns.
+    const VkExtent3D groups = util::computeBlockCount(VkExtent3D { region.interleavedCount, CLOUD_GRID_SIZE_Y, region.otherCount }, VkExtent3D { 8, CLOUD_GRID_SIZE_Y, 1 });
     ctx->dispatch(groups.width, groups.height, groups.depth);
   }
 
@@ -1470,7 +1613,6 @@ namespace dxvk {
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CloudDiffusionSetupShader::getShader());
       ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
       ctx->bindResourceBuffer(CLOUD_BINDING_CONSTANTS, DxvkBufferSlice(m_constantsBuffer, 0, m_constantsBuffer->info().size));
-      ctx->bindResourceSampler(CLOUD_BINDING_VOLUME_SAMPLER, getVolumeSampler(ctx));
       ctx->bindResourceView(CLOUD_BINDING_BAKE_INPUT, cascade == 0 ? m_sunGridMipViews[0] : m_sunGridFar.view, nullptr);
       ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, cells.view, nullptr);
       ctx->getCommandList()->trackResource<DxvkAccess::Read>(sunGrid.image);
@@ -1512,7 +1654,7 @@ namespace dxvk {
     }
   }
 
-  void RtxClouds::bakeSkySh(Rc<DxvkContext> ctx, bool groundOnly) {
+  void RtxClouds::bakeSkySh(Rc<DxvkContext> ctx, bool groundOnly, bool layered) {
     RtxContext* rtx = static_cast<RtxContext*>(ctx.ptr());
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
     CloudPassArgs pushArgs = {};
@@ -1522,6 +1664,9 @@ namespace dxvk {
     ctx->bindResourceBuffer(CLOUD_BINDING_CONSTANTS, DxvkBufferSlice(m_constantsBuffer, 0, m_constantsBuffer->info().size));
     ctx->bindResourceSampler(CLOUD_BINDING_VOLUME_SAMPLER, getVolumeSampler(ctx));
     ctx->bindResourceView(CLOUD_BINDING_SUN_GRID, m_sunGrid.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SUN_GRID_FAR, m_sunGridFar.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_AMBIENT_GRID, m_ambientGrid.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_AMBIENT_GRID_FAR, m_ambientGridFar.view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_TRANSMITTANCE_LUT, rtx->getAtmosphereTransmittanceLutView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_MULTISCATTERING_LUT, rtx->getAtmosphereMultiscatteringLutView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_AEROSOL_PHASE_LUT, rtx->getAtmosphereAerosolPhaseLutView(), nullptr);
@@ -1529,7 +1674,9 @@ namespace dxvk {
     ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT2, m_skyShParts.view, nullptr);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_skySh.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_skyShParts.image);
-    ctx->dispatch(CLOUD_SKY_SH_ALTITUDES, 1, 1);
+    static_assert(CLOUD_RETURN_MAP_SIZE % CLOUD_RETURN_TILE_SIZE == 0);
+    constexpr uint32_t kTiles = CLOUD_RETURN_MAP_SIZE / CLOUD_RETURN_TILE_SIZE;
+    ctx->dispatch(CLOUD_SKY_SH_ALTITUDES + (layered ? kTiles * kTiles : 0u), 1, 1);
   }
 
   void RtxClouds::bakeSkyAp(Rc<DxvkContext> ctx, uint32_t period, uint32_t phase) {
@@ -1709,11 +1856,13 @@ namespace dxvk {
     // a tolerance.
     const auto converged = [](CloudArgs a) {
       a.frameIndex = 0;
-      a.flags &= ~(CLOUD_FLAG_HISTORY_VALID | CLOUD_FLAG_SHADOW_MAP_VALID);
+      a.flags &= ~(CLOUD_FLAG_HISTORY_VALID | CLOUD_FLAG_GLOSSY_HISTORY_VALID | CLOUD_FLAG_SHADOW_MAP_VALID);
       a.debugView = 0;
       a.referenceBouncesPerFrame = 0;
       a.cameraPositionKm = Vector3(0.0f);
       a.cameraWorldHeightKm = 0.0f;
+      a.riseStepKm = 0.0f;
+      a.upperRiseStepKm = 0.0f;
       // Read off the game's projection every frame, it differs in its last bits; the reference does not use it.
       a.pixelAngle = 0.0f;
       return a;

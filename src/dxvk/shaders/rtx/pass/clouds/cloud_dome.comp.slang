@@ -66,7 +66,11 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   settings.stepKm = max(cloud.viewStepKm * 2.0f, 0.2f);
   settings.minStepKm = max(cloud.adaptiveStepKm * 4.0f, 0.1f);
   settings.maxDistanceKm = 1e9f;
-  settings.footprintPerKm = 2.0f * kPi / float(width);
+  // The dome's azimuth circles shrink at the poles and its elevation is
+  // quadratic in v. Filter to the wider of the two angular texel spans.
+  const float azimuthStep = 2.0f * kPi * length(direction.xz) / float(width);
+  const float elevationStep = 2.0f * kPi * abs(2.0f * uv.y - 1.0f) / float(height);
+  settings.footprintPerKm = max(azimuthStep, elevationStep);
   settings.fineShadowTaps = min(cloud.shadowTaps, 1u);
   settings.cameraDetail = false;
   settings.fringeStepScale = 1.0f;
