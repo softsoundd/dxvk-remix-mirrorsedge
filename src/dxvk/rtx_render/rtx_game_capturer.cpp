@@ -728,7 +728,9 @@ namespace dxvk {
       }
       // The stage's material has one albedo and no mask layer. The surface's texture coordinates span as many of the
       // bake's repeats as the mask takes to repeat a whole number of times, and the mask is blended in over them.
-      if (composite && materialData.ue3CompositeMaskedAlbedo.getImageView() != nullptr) {
+      if (composite && materialData.ue3CompositeSecondaryUv && materialData.ue3CompositeMaskedAlbedo.isValid()) {
+        Logger::info(logPrefix + "The composite detail uses a second UV set, so the captured albedo keeps its average.");
+      } else if (composite && materialData.ue3CompositeMaskedAlbedo.getImageView() != nullptr) {
         RtxContext* const rtxContext = static_cast<RtxContext*>(ctx.ptr());
         const Rc<DxvkImage> flattenedAlbedo = rtxContext->flattenUe3CompositeForCapture(materialData, false);
         if (flattenedAlbedo != nullptr) {
@@ -929,7 +931,7 @@ namespace dxvk {
     }
 
     // A UE3 flow layer's second UV set is no vertex colour.
-    if (bIsNewMesh && geomData.color0Buffer.defined() && !rasterGeomData.color0IsTexcoord) {
+    if (bIsNewMesh && geomData.color0Buffer.defined() && !rasterGeomData.hasSecondaryTexcoords()) {
       captureMeshColor(ctx, geomData, m_pCap->currentFrameNum, pMesh);
     }
 

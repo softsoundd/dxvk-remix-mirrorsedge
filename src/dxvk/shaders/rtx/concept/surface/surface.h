@@ -566,8 +566,7 @@ struct Surface
     get { return (data13.z >> 28) & 0x3; }
   }
 
-  // Is set when the color0 buffer holds the second UV set a flow layer reads (rtx.d3d9.ue3FlowLayers), as half2 (u, v),
-  // rather than a vertex colour.
+  // Is set when the color0 buffer holds a second UV set as half2 instead of a vertex colour.
   property bool color0IsTexcoord
   {
     get { return packedFlagGet(data13.z, 1 << 30); }
@@ -668,11 +667,13 @@ struct SurfaceInteraction : MinimalSurfaceInteraction
   vec4 textureCoordinateBounds = 0..xxxx;
   vec2 textureGradientX = 0..xx;
   vec2 textureGradientY = 0..xx;
-  // The second UV set a flow layer reads (Surface::color0IsTexcoord), untransformed, with its gradients over the same
-  // footprint as the texture coordinates'.
+  // Composite and flow layers share the untransformed second UV set and the same footprint as the first.
   vec2 secondaryTextureCoordinates = 0..xx;
   vec2 secondaryTextureGradientX = 0..xx;
   vec2 secondaryTextureGradientY = 0..xx;
+  // Retain the triangle's derivatives for normal and height maps even for point samples with zero gradients.
+  vec3 secondaryTextureDpDu = 0.f;
+  vec3 secondaryTextureDpDv = 0.f;
   bool hasSecondaryTextureCoordinates = false;
   vec3 rawTangent = 0.f;
   vec3 rawBitangent = 0.f;

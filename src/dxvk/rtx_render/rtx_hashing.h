@@ -81,6 +81,9 @@ namespace dxvk {
       memset(&fields[0], kEmptyHash, sizeof(fields));
     }
 
+    // The second UV stream affects vertex reuse but must not change asset hashes or exported components.
+    XXH64_hash_t secondaryTexcoords = kEmptyHash;
+
     // Simple getters for hash components
     const XXH64_hash_t& operator[](const HashComponents& field) const { return fields[(uint32_t) field]; }
           XXH64_hash_t& operator[](const HashComponents& field)       { return fields[(uint32_t) field]; }

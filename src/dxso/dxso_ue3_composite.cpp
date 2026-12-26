@@ -27,12 +27,14 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <tuple>
 
 #include "dxso_code.h"
 #include "dxso_color_terms.h"
 #include "dxso_ctab.h"
 #include "dxso_decoder.h"
 #include "dxso_symbolic_eval.h"
+#include "../util/util_small_vector.h"
 #include "../util/util_string.h"
 
 namespace dxvk {
@@ -125,9 +127,8 @@ namespace dxvk {
       return s.rfind(prefix, 0) == 0;
     }
 
-    // Returns the sampler as a mask layer when the colour output reads it only through one channel of one
-    // read, as a polynomial of degree 1 or 2. Nothing the evaluation cannot expand may be computed from it,
-    // and none of it may reach the alpha.
+    // A mask must appear only as a linear or quadratic factor of one channel.
+    // An opaque operation on that channel prevents interpolation between the baked colours.
     std::optional<DxsoUe3CompositeMaskLayer> findMask(const DxsoShaderView& pixelShader, const DxsoProgramInfo& programInfo,
                                                       const uint32_t sampler) {
       using dxso_symbolic::SymbolKind;
@@ -137,6 +138,7 @@ namespace dxvk {
       const DxsoHighlightInputs inputs;
       dxso_symbolic::EvaluatorOptions options;
       options.modulatorSamplerMask = 1u << sampler;
+      options.preserveSaturate = true;
       const auto evaluator = std::make_unique<dxso_symbolic::Evaluator>(inputs, options, programInfo);
       evaluator->run(pixelShader.tokens, pixelShader.tokenCount);
       if (evaluator->failure() != DxsoHighlightFailure::None) {
@@ -188,6 +190,78 @@ namespace dxvk {
       layer.channel = evaluator->symbol(uint16_t(mask)).component;
       layer.degree = uint8_t(maxDegree);
       return layer;
+    }
+
+    // The white pass must leave every other factor of each diffuse channel intact.
+    // Track the lighting source the bake varies so separate emission does not disqualify a product.
+    uint32_t findDiffuseFactors(const DxsoShaderView& shader, const DxsoProgramInfo& programInfo,
+                                const uint32_t candidates, const DxsoUe3CompositeShaderInfo& info) {
+      using dxso_symbolic::SymbolKind;
+      DxsoHighlightInputs inputs;
+      if (info.lighting == DxsoUe3CompositeLighting::AmbientConstant) {
+        inputs.lightingConstRegs.set(info.ambientColorAndSkyFactorRegister);
+      } else if (info.lighting == DxsoUe3CompositeLighting::SimpleLightmap) {
+        inputs.lightingSamplerMask = info.lightmapTextureSamplerMask;
+        if (info.lightMapScaleRegister >= 0) {
+          const uint32_t first = uint32_t(info.lightMapScaleRegister);
+          const uint32_t end = std::min(first + info.lightMapScaleCount, kDxsoHighlightMaxConstRegs);
+          for (uint32_t reg = first; reg < end; reg++) {
+            inputs.lightingConstRegs.set(reg);
+          }
+        }
+      }
+      dxso_symbolic::EvaluatorOptions options;
+      options.modulatorSamplerMask = candidates;
+      options.lightingInputMask = info.vertexLightmapInputMask;
+      options.preserveSaturate = true;
+      const auto evaluator = std::make_unique<dxso_symbolic::Evaluator>(inputs, options, programInfo);
+      evaluator->run(shader.tokens, shader.tokenCount);
+      if (evaluator->failure() != DxsoHighlightFailure::None) {
+        return 0;
+      }
+
+      std::vector<uint16_t> samples;
+      for (size_t i = 0; i < evaluator->symbolCount(); i++) {
+        const auto& symbol = evaluator->symbol(uint16_t(i));
+        if (symbol.kind == SymbolKind::Sample && symbol.reg < kDxsoColorTermMaxSamplers && (candidates & (1u << symbol.reg))) {
+          samples.push_back(uint16_t(i));
+        }
+      }
+
+      uint32_t factors = candidates;
+      for (uint32_t lane = 0; lane < 3; lane++) {
+        bool hasDiffuse = false;
+        for (const auto& term : evaluator->output(lane)) {
+          if (!evaluator->hasLighting(term)) {
+            continue;
+          }
+          hasDiffuse = true;
+          uint32_t seen = 0;
+          uint32_t invalid = 0;
+          for (uint32_t i = 0; i < term.count; i++) {
+            const uint16_t id = term.syms[i];
+            const auto& symbol = evaluator->symbol(id);
+            if (symbol.kind == SymbolKind::Sample && symbol.reg < kDxsoColorTermMaxSamplers) {
+              const uint32_t bit = 1u << symbol.reg;
+              if (symbol.component != lane || (seen & bit)) {
+                invalid |= bit;
+              }
+              seen |= bit;
+            } else if (symbol.kind == SymbolKind::Atom) {
+              for (const uint16_t sample : samples) {
+                if (evaluator->atomDependsOn(id, sample)) {
+                  invalid |= 1u << evaluator->symbol(sample).reg;
+                }
+              }
+            }
+          }
+          factors &= seen & ~invalid;
+        }
+        if (!hasDiffuse || !factors) {
+          return 0;
+        }
+      }
+      return factors;
     }
 
   }
@@ -477,8 +551,8 @@ namespace dxvk {
     info.viewDependent |= std::any_of(info.layers.begin(), info.layers.end(),
                                       [](const DxsoUe3CompositeLayer& layer) { return layer.isCube; });
 
-    // The bake with the mask at 1 only replaces the first pass, so the mask must not change the emission
-    // the second pass takes out of it.
+    // The extra albedo pass reuses the original emission, so the lifted layer must not change it.
+    uint32_t detailCandidates = 0;
     for (const DxsoUe3CompositeLayer& layer : info.layers) {
       const uint32_t s = layer.sampler;
       if (layer.isCube || !layer.contributesColor() || layer.opacity ||
@@ -488,6 +562,14 @@ namespace dxvk {
       }
       if (const std::optional<DxsoUe3CompositeMaskLayer> mask = findMask(pixelShader, programInfo, s)) {
         info.maskLayers.push_back(*mask);
+      } else if (layer.diffuse) {
+        detailCandidates |= 1u << s;
+      }
+    }
+    if (detailCandidates && info.layers.size() > 1) {
+      const uint32_t factors = findDiffuseFactors(pixelShader, programInfo, detailCandidates, info);
+      for (DxsoUe3CompositeLayer& layer : info.layers) {
+        layer.diffuseFactor = (factors & (1u << layer.sampler)) != 0;
       }
     }
 
@@ -522,6 +604,90 @@ namespace dxvk {
     return 0.f;
   }
 
+  Ue3CompositeRepeat solveUe3CompositeRepeat(const std::vector<Ue3CompositeTiling>& tilings,
+                                             const std::vector<Vector2>& lightingScales,
+                                             const uint32_t maxResolution) {
+    struct Candidate {
+      Ue3CompositeRepeat repeat;
+      double layerArea;
+      float layerPeriodU;
+
+      // Lighting can bring two different repeats to the same size. Break that tie on the baked layers alone.
+      auto rank() const {
+        return std::make_tuple(double(repeat.u) * repeat.v, repeat.u, layerArea, layerPeriodU);
+      }
+    };
+
+    auto resolution = [](const float texels) {
+      return solveUe3CompositeResolution(&texels, 1, kUe3CompositeMinResolution, kUe3CompositeResolutionLimit);
+    };
+
+    auto solve = [&](const std::optional<size_t> mask) {
+      small_vector<float, kDxsoColorTermMaxSamplers> scalesU;
+      small_vector<float, kDxsoColorTermMaxSamplers> scalesV;
+      float texelsU = 0.0f;
+      float texelsV = 0.0f;
+      for (size_t i = 0; i < tilings.size(); i++) {
+        if (i == mask) {
+          continue;
+        }
+        const auto& layer = tilings[i];
+        scalesU.push_back(layer.scaleU);
+        scalesV.push_back(layer.scaleV);
+        texelsU = std::max(texelsU, std::abs(layer.scaleU) * layer.width);
+        texelsV = std::max(texelsV, std::abs(layer.scaleV) * layer.height);
+      }
+
+      Candidate candidate {};
+      Ue3CompositeRepeat& repeat = candidate.repeat;
+      repeat.mask = mask;
+      repeat.u = solveUe3CompositePeriod(scalesU.data(), uint32_t(scalesU.size()));
+      repeat.v = solveUe3CompositePeriod(scalesV.data(), uint32_t(scalesV.size()));
+      candidate.layerArea = double(repeat.u) * repeat.v;
+      candidate.layerPeriodU = repeat.u;
+      if (candidate.layerArea == 0.0) {
+        return candidate;
+      }
+
+      // A lighting-only layer can extend the repeat but must never cost a baked layer detail.
+      if (!lightingScales.empty()) {
+        for (const Vector2& scale : lightingScales) {
+          scalesU.push_back(scale.x);
+          scalesV.push_back(scale.y);
+        }
+        const float coveredU = solveUe3CompositePeriod(scalesU.data(), uint32_t(scalesU.size()));
+        const float coveredV = solveUe3CompositePeriod(scalesV.data(), uint32_t(scalesV.size()));
+        if (coveredU > 0.0f && coveredV > 0.0f &&
+            resolution(texelsU * coveredU) <= maxResolution && resolution(texelsV * coveredV) <= maxResolution) {
+          repeat.u = coveredU;
+          repeat.v = coveredV;
+        } else {
+          repeat.lightingLeftOut = true;
+        }
+      }
+      repeat.neededWidth = resolution(texelsU * repeat.u);
+      repeat.neededHeight = resolution(texelsV * repeat.v);
+      return candidate;
+    };
+
+    // A mask must shorten the baked layers' repeat or make a common repeat possible.
+    const Candidate full = solve(std::nullopt);
+    Candidate best = full;
+    for (size_t i = 0; i < tilings.size(); i++) {
+      if (!tilings[i].canLift) {
+        continue;
+      }
+      const Candidate candidate = solve(i);
+      if (candidate.layerArea == 0.0 || (full.layerArea > 0.0 && candidate.layerArea >= full.layerArea)) {
+        continue;
+      }
+      if (!best.repeat.mask || candidate.rank() < best.rank()) {
+        best = candidate;
+      }
+    }
+    return best.repeat;
+  }
+
   uint32_t solveUe3CompositeMaskCaptureRepeat(const float maskScale, const uint32_t maxRepeats, const float tolerance) {
     const double scale = std::abs(double(maskScale));
     if (!std::isfinite(scale) || scale < 1e-6) {
@@ -547,7 +713,7 @@ namespace dxvk {
       }
     }
     uint32_t resolution = 1;
-    while (double(resolution) < needed && resolution < (1u << 15)) {
+    while (double(resolution) < needed && resolution < kUe3CompositeResolutionLimit) {
       resolution <<= 1;
     }
     return std::max(std::min(resolution, maxResolution), 1u);

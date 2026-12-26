@@ -973,7 +973,7 @@ bool resolveUnorderedOpaqueParticleCandidate(
 #endif
   inout float outgoingRadianceAttenuation, inout vec3 emissiveRadiance)
 {
-  const OpaqueSurfaceMaterialParticleSamples samples = opaqueSurfaceMaterialParticleSamplesRead(opaqueSurfaceMaterial, surfaceInteraction);
+  const OpaqueSurfaceMaterialParticleSamples samples = opaqueSurfaceMaterialParticleSamplesRead(opaqueSurfaceMaterial, surface, surfaceInteraction);
 
 #ifdef RAY_TRACING_PRIMARY_RAY
   samplerFeedback.add(opaqueSurfaceMaterial.samplerFeedbackStamp, surfaceInteraction);

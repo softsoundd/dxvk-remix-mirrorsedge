@@ -37,7 +37,7 @@ namespace {
     }
 
     return drawCall.getMaterialData().getHash() == blas.input.getMaterialData().getHash()
-        && drawCall.getGeometryData().getHashForRule<rules::FullGeometryHash>() == blas.input.getGeometryData().getHashForRule<rules::FullGeometryHash>()
+        && drawCall.getGeometryData().computeRenderGeometryHash() == blas.input.getGeometryData().computeRenderGeometryHash()
         && drawCall.getSkinningState().boneHash == blas.input.getSkinningState().boneHash;
   }
 }
@@ -51,9 +51,9 @@ DrawCallCache::CacheState DrawCallCache::get(const DrawCallState& drawCall, Blas
   // A draw that matched an entry exactly before finds it without the bucket walk.
   // The key hashes everything exactMatch compares.
   const XXH64_hash_t fields[] = {
-    drawCall.cameraType == CameraType::Sky ? 1ull : 0ull,
+    drawCall.cameraType == CameraType::Sky,
     drawCall.getMaterialData().getHash(),
-    drawCall.getGeometryData().getHashForRule<rules::FullGeometryHash>(),
+    drawCall.getGeometryData().computeRenderGeometryHash(),
     drawCall.getSkinningState().boneHash
   };
   const XXH64_hash_t exactKey = XXH3_64bits(fields, sizeof(fields));
@@ -114,7 +114,8 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
     const bool boneHashesMatch = entry.input.getSkinningState().boneHash == drawCall.getSkinningState().boneHash;
     const bool materialHashesMatch = entry.input.getMaterialData().getHash() == drawCall.getMaterialData().getHash();
 
-    if (exactMatch(drawCall, entry) || !updatedThisFrame && (vertexDataMatches && boneHashesMatch || materialHashesMatch)) {
+    const bool sameUvSet = entry.input.getGeometryData().secondaryTexcoordSet == drawCall.getGeometryData().secondaryTexcoordSet;
+    if (exactMatch(drawCall, entry) || (sameUvSet && !updatedThisFrame && ((vertexDataMatches && boneHashesMatch) || materialHashesMatch))) {
       // Exact vertex match that is reusable for the current draw call,
       // or something that hasn't been updated this frame and is similar enough.
       // Matching the logic in the multi-element loop below.
@@ -161,6 +162,12 @@ DrawCallCache::CacheState DrawCallCache::findInBucket(const DrawCallState& drawC
 
   for (auto bucketIter = first; isInBucket(bucketIter); bucketIter++) {
     BlasEntry& blas  = bucketIter->second;
+
+    // A previous draw may have used the same colour slot for a different UV set or for vertex colours.
+    if (blas.input.getGeometryData().secondaryTexcoordSet != drawCall.getGeometryData().secondaryTexcoordSet) {
+      continue;
+    }
+
     if (exactMatch(drawCall, blas)) {
       *out = &blas;
       return CacheState::kExisted;

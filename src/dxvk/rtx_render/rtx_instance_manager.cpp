@@ -1183,6 +1183,18 @@ namespace dxvk {
     const size_t previousInstancesToObjectSize = previousInstancesToObject ? previousInstancesToObject->size() : 0;
 
     currentInstance.m_categoryFlags = drawCall.getCategoryFlags();
+
+    // Opacity micromaps sample the captured UVs. Bypass them only when the albedo reads another mapping.
+    const LegacyMaterialData& legacy = drawCall.getMaterialData();
+    if (materialData->getType() == MaterialDataType::Opaque &&
+        (legacy.ue3CompositeSecondaryUv || legacy.getUe3CompositeSurfaceRepeats() != Vector2(1.0f))) {
+      const Ue3CompositeMapping mapping = legacy.computeUe3CompositeMapping(
+        materialData->getOpaqueMaterialData(), drawCall.getGeometryData().hasSecondaryTexcoords());
+      if (mapping.bakeTextures & MASK_LAYER_MATERIAL_BAKE_ALBEDO) {
+        currentInstance.m_categoryFlags.set(InstanceCategories::IgnoreOpacityMicromap);
+      }
+    }
+
     currentInstance.surface.instancesToObject = drawCall.getTransformData().instancesToObject;
 
     // setFrameLastUpdated() must be called first as it resets instance's state on a first call in a frame
@@ -1281,7 +1293,7 @@ namespace dxvk {
         currentInstance.surface.associatedGeometryHash = drawCall.getHash(RtxOptions::geometryAssetHashRule());
         currentInstance.surface.isTextureFactorBlend = drawCall.getMaterialData().isTextureFactorBlend;
         currentInstance.surface.isVertexColorBakedLighting = drawCall.getMaterialData().isVertexColorBakedLighting;
-        currentInstance.surface.color0IsTexcoord = drawCall.getGeometryData().color0IsTexcoord;
+        currentInstance.surface.color0IsTexcoord = drawCall.getGeometryData().hasSecondaryTexcoords();
         bool colorTextureIsSrgb = drawCall.getMaterialData().colorTextureIsSrgb;
         if (materialData->getType() == MaterialDataType::Opaque) {
           const TextureRef& albedoTexture = materialData->getOpaqueMaterialData().getAlbedoOpacityTexture();
@@ -2617,8 +2629,8 @@ namespace dxvk {
       return;
     
     const GeometryBufferData bufferData(geometryData);
-    // A UE3 flow layer's second UV set is no vertex colour.
-    const bool hasVertexColors = bufferData.vertexColorData != nullptr && !geometryData.color0IsTexcoord;
+    // The colour slot can carry a composite or flow layer's second UV set.
+    const bool hasVertexColors = bufferData.vertexColorData != nullptr && !geometryData.hasSecondaryTexcoords();
 
     // Check if the necessary buffers exist
     // Warning: do not generate billboards for instances without indices as other code sections using billboards expect indices to be present
@@ -2826,8 +2838,9 @@ namespace dxvk {
 
       // Load one vertex color - assuming that the entire beam uses the same color
       uint32_t vertexColor = ~0u;
-      if (bufferData.vertexColorData != nullptr && !geometryData.color0IsTexcoord)
+      if (bufferData.vertexColorData != nullptr && !geometryData.hasSecondaryTexcoords()) {
         vertexColor = bufferData.getVertexColor(indices[0]);
+      }
 
       // Extract the beam cylinder axis, length and width from the vertices.
       // Note that the 4 vertices are not necessarily coplanar: the beam is tessellated

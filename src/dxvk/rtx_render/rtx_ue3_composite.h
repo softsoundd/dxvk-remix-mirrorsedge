@@ -33,10 +33,11 @@
 #include "../dxvk_sampler.h"
 #include "../dxvk_shader.h"
 #include "../../util/util_fast_cache.h"
-#include "../../util/util_matrix.h"
 #include "../../util/util_vector.h"
 
 namespace dxvk {
+
+  struct DrawCallState;
 
   // The bake's vertex shader draws two quads of opposite winding, so whichever face the game's
   // cull mode keeps covers the target.
@@ -48,8 +49,7 @@ namespace dxvk {
   struct Ue3CompositeBakeRequest {
     // Hashes every input the bake reads, so a different key is a different bake.
     XXH64_hash_t key = kEmptyHash;
-    // Hashes the material, pixel shader and UV set. A newer bake of the same lineage, such as one with
-    // streamed-in mips, replaces an older one, while the material's other lightmap compiles bake alongside.
+    // Hashes the material, pixel shader and UV set. A new bake supersedes older layouts of the same lineage.
     XXH64_hash_t lineage = kEmptyHash;
     XXH64_hash_t materialHash = kEmptyHash;
     XXH64_hash_t textureSetShaderHash = kEmptyHash;
@@ -58,9 +58,6 @@ namespace dxvk {
     uint32_t height = 0;
     // Spans one repeat of every layer, in the interpolant UV the pixel shader reads.
     Vector2 period = Vector2(1.0f, 1.0f);
-    // Is the surface's texture transform while it renders the bake. It maps mesh UV to bake UV, divided by a lifted mask's
-    // capture repeat (Mask::captureRepeat), so a capture's texture coordinates are the surface's.
-    Matrix4 surfaceTransform;
     // Is set when a pass renders the emission alone, which is taken out of the Emissive + Diffuse the main pass renders.
     bool emissivePass = false;
     // Is set when the emission is also kept as the emissive texture, rather than only taken out of the albedo
@@ -98,14 +95,14 @@ namespace dxvk {
     // (rtx.d3d9.ue3FlowLayers). The surface scrolls them over the bake instead.
     std::vector<uint32_t> flatNormalTextureSlots;
 
-    // Describes a mask the repeat leaves out (DxsoUe3CompositeMaskLayer). Its resource slot is bound black for
-    // the passes and white for a third, which bakes the albedo the surface blends towards by the mask. A
-    // quadratic mask is bound to 1/2 for a fourth, which the surface interpolates through.
+    // Describes a layer sampled separately at the hit. The extra pass binds it white.
+    // The main pass binds a scalar mask black, but keeps the average of a secondary RGB factor for captures.
     struct Mask {
       uint32_t slot = 0;
       // Holds the game's texture as a unorm view. `isSrgb` says whether the game samples it decoded.
       TextureRef texture;
       bool isSrgb = false;
+      bool secondaryUv = false;
       uint8_t channel = 0;
       uint8_t degree = 1;
       // Maps bake UV to the mask's UV as (scale U, scale V, offset U, offset V).
@@ -119,9 +116,10 @@ namespace dxvk {
     // Replaces vertexShader for the emission pass when its interpolants differ, as the simple vertex lightmap
     // compile's black lighting does.
     Rc<DxvkShader> emissiveVertexShader;
-    bool log = false;
     // Lists the layers with their tilings, for the log and the dev menu.
     std::string description;
+
+    void applySurfaceUvs(DrawCallState& draw) const;
   };
 
   class Ue3CompositeBaker {
@@ -129,8 +127,8 @@ namespace dxvk {
     struct Entry {
       RtxMipmap::Resource albedo;
       RtxMipmap::Resource emissive;
-      // These hold, for a mask left out of the repeat, the albedo with the mask at 1 (and at 1/2 for a
-      // quadratic mask) and how the surface reads the mask.
+      // The white pass supplies the base for secondary detail or the endpoint of a scalar mask.
+      // Only quadratic masks need the half pass.
       RtxMipmap::Resource maskedAlbedo;
       RtxMipmap::Resource maskedHalfAlbedo;
       std::optional<Ue3CompositeBakeRequest::Mask> mask;
@@ -185,15 +183,23 @@ namespace dxvk {
 
     // Releases every bake at the end of the frame (dev menu).
     static void requestClear() {
-      s_clearRequested.store(true, std::memory_order_relaxed);
+      s_clearGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    // The application and CS threads each observe a re-bake request at their own frame boundary.
+    static uint32_t getClearGeneration() {
+      return s_clearGeneration.load(std::memory_order_relaxed);
     }
 
     static std::vector<Status> getStatus();
     static VkDeviceSize getTotalBytes();
 
+    // Warns once per material, selection and reason when Game Tiling leaves the mapping unchanged.
+    void logGameTiling(const DrawCallState& draw, uint32_t textures);
+
     const Entry* find(XXH64_hash_t key, uint32_t frame);
-    // Returns the lineage's newest bake over the same repeat, which a draw renders while its own key waits.
-    const Entry* findLatest(XXH64_hash_t lineage, const Vector2& period, uint32_t frame);
+    // Returns the newest bake with the same repeat and mask layout while the requested bake waits.
+    const Entry* findLatest(const Ue3CompositeBakeRequest& request, uint32_t frame);
     const Entry* store(XXH64_hash_t key, Entry&& entry);
     // Returns whether a key not baked yet has been drawn long enough to bake. A material's layers mint a
     // key for every mip they stream in, and baking each one would bake several times in a second.
@@ -244,6 +250,7 @@ namespace dxvk {
 
     fast_unordered_cache<Entry> m_entries;
     fast_unordered_set m_failedKeys;
+    fast_unordered_set m_loggedGameTiling;
     // Holds the frame each key still waiting to bake was first drawn.
     fast_unordered_cache<uint32_t> m_firstDrawnFrames;
     VkDeviceSize m_totalBytes = 0;
@@ -267,7 +274,8 @@ namespace dxvk {
     inline static fast_unordered_set s_settledKeys;
     inline static std::vector<Status> s_status;
     inline static VkDeviceSize s_totalBytes = 0;
-    inline static std::atomic<bool> s_clearRequested { false };
+    inline static std::atomic<uint32_t> s_clearGeneration { 0 };
+    uint32_t m_clearGeneration = 0;
   };
 
 }

@@ -116,7 +116,7 @@ namespace dxvk {
     // {} value-initializes the entire object.
     IdentityHashData data{};
 
-    data.geoHash = drawCallState.getGeometryData().getHashForRule(rules::FullGeometryHash);
+    data.geoHash = drawCallState.getGeometryData().computeRenderGeometryHash();
     data.matHash = drawCallState.getMaterialData().getHash();
     data.cameraDescriptorHash = drawCallState.raytracedRenderTargetDescriptorHash;
     data.cameraResource = reinterpret_cast<uintptr_t>(drawCallState.raytracedRenderTargetImage.ptr());

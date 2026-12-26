@@ -377,40 +377,34 @@ namespace dxvk {
       }
     };
 
-    // Where each read's coordinates come from: the surface's interpolant, or an IA texcoord set the vertex shader passes
-    // through, which the geometry then carries as its second UV set. This is decided from the shaders alone, ahead of
-    // anything that changes from draw to draw, so a geometry carries the same vertex data from its first draw on.
+    // A read can use the surface's interpolant or one other UV set passed through by the vertex shader.
     auto readsSurfaceInterpolant = [&](const PsSamplerUvOrigin& origin) {
       return origin.originValid && origin.sitesAgree && origin.affineExact && origin.semanticIndex == m_ue3UvFacts.semanticIndex &&
              origin.compU == m_ue3UvFacts.compU && origin.compV == m_ue3UvFacts.compV;
     };
-    const D3D9CommonShader* vs = m_parent->UseProgrammableVS() && d3d9State().vertexShader.ptr() != nullptr
-      ? d3d9State().vertexShader->GetCommonShader()
-      : nullptr;
     uint32_t secondarySet = UINT32_MAX;
     std::string uvRefusal;
-    // Returns the trace of a read on the second UV set, or null for one on the surface's.
+    // Returns the trace for a read on the second UV set.
+    // Returns null for a read on the surface's set or one the shader cannot place.
     auto traceUvSet = [&](const PsSamplerUvOrigin& origin, const auto& name) -> const Ue3VsTexcoordTraceEntry* {
       if (readsSurfaceInterpolant(origin)) {
         return nullptr;
       }
-      const Ue3VsTexcoordTraceEntry* trace = vs != nullptr && origin.originValid && origin.affineExact
-        ? getOrTraceUe3VsTexcoord(vs, findVsTexcoordOutputRegister(vs->GetOsgn(), origin.semanticIndex), origin.compU, origin.compV)
-        : nullptr;
-      if (trace == nullptr || (trace->kind != Ue3VsUvTraceKind::PureMove && trace->kind != Ue3VsUvTraceKind::AffineConst)) {
+      const auto* pTrace = traceUe3SecondaryUv(origin);
+      if (pTrace == nullptr) {
         if (uvRefusal.empty()) {
           uvRefusal = str::format(name(), " reads another UV set than the surface, and not one the vertex shader passes through");
         }
         return nullptr;
       }
-      if (secondarySet != UINT32_MAX && secondarySet != trace->iaTexcoordIndex) {
+      if (secondarySet != UINT32_MAX && secondarySet != pTrace->iaTexcoordIndex) {
         if (uvRefusal.empty()) {
           uvRefusal = str::format(name(), " reads a third UV set");
         }
         return nullptr;
       }
-      secondarySet = trace->iaTexcoordIndex;
-      return trace;
+      secondarySet = pTrace->iaTexcoordIndex;
+      return pTrace;
     };
     std::array<const Ue3VsTexcoordTraceEntry*, Ue3FlowLayer::kMaxSamples> readTraces = {};
     for (uint32_t i = 0; i < readCount; i++) {
@@ -422,8 +416,12 @@ namespace dxvk {
       refuse(uvRefusal);
       return;
     }
-    m_ue3FlowSecondaryTexcoordSet = secondarySet;
     status.secondaryUv = secondarySet != UINT32_MAX;
+
+    // Reserve a free stream while measuring the speed. Only an active layer may displace a composite's stream.
+    if (m_ue3SecondaryTexcoordSet == UINT32_MAX) {
+      m_ue3SecondaryTexcoordSet = secondarySet;
+    }
 
     if (state.refused) {
       refuse(state.refusal);
@@ -497,15 +495,11 @@ namespace dxvk {
         out = composeUvAffine(readAffine, surfaceInverse);
         return true;
       }
-      Affine vertexAffine = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-      if (trace->kind == Ue3VsUvTraceKind::AffineConst &&
-          !(resolveUe3VsAffineTerm(trace->affineU.scale, 1.0f, vertexAffine[0]) &&
-            resolveUe3VsAffineTerm(trace->affineU.offset, 0.0f, vertexAffine[4]) &&
-            resolveUe3VsAffineTerm(trace->affineV.scale, 1.0f, vertexAffine[3]) &&
-            resolveUe3VsAffineTerm(trace->affineV.offset, 0.0f, vertexAffine[5]))) {
+      Vector4 vertex;
+      if (!resolveUe3VertexUvTransform(*trace, vertex)) {
         return false;
       }
-      out = composeUvAffine(readAffine, vertexAffine);
+      out = composeUvAffine(readAffine, { vertex.x, 0.0f, 0.0f, vertex.y, vertex.z, vertex.w });
       return std::all_of(out.begin(), out.end(), [](const float v) { return std::isfinite(v); });
     };
 
@@ -750,6 +744,9 @@ namespace dxvk {
       XXH3_64bits_update(hashState, flags.data(), sizeof(flags));
       layer.identity = XXH3_64bits_digest(hashState);
     }
+    if (status.secondaryUv) {
+      m_ue3SecondaryTexcoordSet = secondarySet;
+    }
     material.ue3FlowLayer = std::move(layer);
 
     if (!state.loggedAttach) {
@@ -782,34 +779,6 @@ namespace dxvk {
     static fast_unordered_set s_publishedAttached;
     if (s_publishedAttached.insert(materialHash).second) {
       publishUe3FlowLayerStatus(status);
-    }
-  }
-
-  void D3D9Rtx::attachUe3FlowSecondaryTexcoords(RasterGeometry& geoData) {
-    if (m_ue3FlowSecondaryTexcoordSet == UINT32_MAX) {
-      return;
-    }
-    // UE3 draws leave color0 free, unless the vertex capture fills it with a particle's colour.
-    if (m_ue3FlowSecondaryTexcoords.defined() && !geoData.color0Buffer.defined()) {
-      geoData.color0Buffer = m_ue3FlowSecondaryTexcoords;
-      geoData.color0IsTexcoord = true;
-      return;
-    }
-    Ue3FlowLayer& layer = m_activeDrawCallState.materialData.ue3FlowLayer;
-    if (!layer.isValid() || !layer.readsSecondaryUv()) {
-      return;
-    }
-    layer = Ue3FlowLayer {};
-    const XXH64_hash_t materialHash = m_activeDrawCallState.materialData.getHash();
-    static fast_unordered_set s_loggedMissingSets;
-    if (m_frameOptions.ue3LogFlowLayers && s_loggedMissingSets.insert(materialHash).second) {
-      const uint32_t set = m_ue3FlowSecondaryTexcoordSet;
-      Logger::warn(str::format("[RTX-Compatibility][UE3-Flow] materialHash=0x", std::hex, materialHash, std::dec,
-                               " has a flow layer that is not rendered: ",
-                               geoData.color0Buffer.defined()
-                                 ? str::format("the draw has a vertex colour where its UV set ", set, " would go")
-                                 : str::format("the draw holds no UV set ", set, " the layer can read"),
-                               "."));
     }
   }
 

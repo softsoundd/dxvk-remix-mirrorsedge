@@ -21,6 +21,7 @@ namespace dxvk {
     enum Type : uint32_t {
       Position = 0,
       Texcoord,
+      SecondaryTexcoord,
       Count
     };
   }
@@ -119,6 +120,12 @@ namespace dxvk {
       }
     }
 
+    // This stream participates in vertex reuse even when the asset hash excludes UVs.
+    const HashQuery& secondary = vertexRegions[VertexRegions::SecondaryTexcoord];
+    if (secondary.size) {
+      hashesOut.secondaryTexcoords = hashVertexRegionIndexed(secondary, uniqueIndices);
+    }
+
     // Don't keep an unusually large draw's bin table alive on the worker.
     if (uniqueIndices.capacity() > (size_t(1) << 22)) {
       std::vector<T>().swap(uniqueIndices);
@@ -197,10 +204,15 @@ namespace dxvk {
     vertexRegions[VertexRegions::Position].ref->acquire(DxvkAccess::Read);
     vertexRegions[VertexRegions::Position].ref->incRef();
 
-    if (getVertexRegion(geoData.texcoordBuffer, vertexCount, vertexRegions[VertexRegions::Texcoord])) {
-      vertexRegions[VertexRegions::Texcoord].ref->acquire(DxvkAccess::Read);
-      vertexRegions[VertexRegions::Texcoord].ref->incRef();
-    }
+    auto acquireTexcoords = [&](const RasterBuffer& buffer, VertexRegions::Type region) {
+      if (getVertexRegion(buffer, vertexCount, vertexRegions[region])) {
+        vertexRegions[region].ref->acquire(DxvkAccess::Read);
+        vertexRegions[region].ref->incRef();
+      }
+    };
+    acquireTexcoords(geoData.texcoordBuffer, VertexRegions::Texcoord);
+    // Vertex capture decides later whether the second UV set can occupy the colour slot.
+    acquireTexcoords(m_ue3SecondaryTexcoords, VertexRegions::SecondaryTexcoord);
 
     // Make sure we hold a ref to the index buffer while hashing.
     const Rc<DxvkBuffer> indexBufferRef = geoData.indexBuffer.buffer();
@@ -276,6 +288,10 @@ namespace dxvk {
                                      std::hex, verifyAgainst->componentHashes[i], " -> 0x", hashes[component]);
           }
         }
+        if (verifyAgainst->secondaryTexcoords != hashes.secondaryTexcoords) {
+          differing += str::format(differing.empty() ? "" : ", ", "secondary UVs 0x", std::hex,
+                                   verifyAgainst->secondaryTexcoords, " -> 0x", hashes.secondaryTexcoords);
+        }
         if (!differing.empty() &&
             s_geometryMemoMismatchLogs.fetch_add(1, std::memory_order_relaxed) < kGeometryMemoMismatchLogLimit) {
           Logger::warn(str::format(
@@ -294,6 +310,7 @@ namespace dxvk {
           publishTo->componentHashes[i] = hashes[HashComponents(i)];
         }
         publishTo->componentHashes[uint32_t(HashComponents::VertexShader)] = kEmptyHash;
+        publishTo->secondaryTexcoords = hashes.secondaryTexcoords;
         publishTo->hashesReady.store(true, std::memory_order_release);
       }
 

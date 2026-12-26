@@ -73,6 +73,7 @@ foreach name, entry : {
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',
   'pom_trace' : 'testPomTrace',
+  'ue3_game_tiling' : 'testUe3GameTiling',
 }
   # The POM test implements the texture interface in Slang's generated CPU prelude.
   extension = name == 'pom_trace' ? '.h' : '.cpp'
@@ -85,8 +86,15 @@ foreach name, entry : {
       '-I', submodules_include_path_string, '-I', volumetrics_include_path_string,
       '-target', 'cpp', '-entry', entry, '-zero-initialize', '-Wno-30081',
       '-depfile', '@DEPFILE@', '-o', '@OUTPUT@'])
-  exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
-    win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  # The Game Tiling test passes the runtime's packed USD material data to the shader.
+  if name == 'ue3_game_tiling'
+    exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
+      include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with : [ dxvk_lib ],
+      win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  else
+    exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
+      win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  endif
   test('test_' + name, exe, env : test_env)
   tests += exe
 endforeach

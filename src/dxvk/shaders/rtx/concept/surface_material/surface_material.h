@@ -190,13 +190,10 @@ struct SubsurfaceMaterial
   uint16_t data[19];
 };
 
-// Describes a mask a UE3 composite bake leaves out of its repeat.
-// The textures it blends into blend towards the bake with the mask at 1, by one channel of the mask
-// read at its own tiling, and through the bake at 1/2 for a quadratic mask.
-// A surface the mask does not blend into has no mask textures.
+// Describes a UE3 composite's scalar mask or secondary RGB detail. See "Game tiling" in UE3Compatibility.md.
 struct MaskLayerMaterial
 {
-  // Holds the MASK_LAYER_MATERIAL_BAKE_* bits of the textures read at surfaceRepeats.
+  // Holds the MASK_LAYER_MATERIAL_BAKE_* bits of the textures read at the game's tiling.
   uint16_t bakeTextures;
 
   uint16_t maskedAlbedoTextureIndex;
@@ -204,7 +201,7 @@ struct MaskLayerMaterial
   // Holds the mask channel and the MASK_LAYER_MATERIAL_FLAG_* bits.
   uint16_t maskChannelAndFlags;
 
-  // These map the bake's texture coordinates to the mask's, as coordinates * maskScale + maskOffset.
+  // Maps bake UVs to a scalar mask, or the second UV set to the input of the surface transform.
   vec2 maskScale;
   vec2 maskOffset;
 

@@ -33,9 +33,6 @@ namespace dxvk {
   namespace {
 
     constexpr uint32_t kMaxTemps          = 64;
-    // v# registers use bits 0..15, ps_2_x t# registers bits 16..31
-    constexpr uint32_t kMaxInputs         = 32;
-    constexpr uint32_t kTexcoordInputBase = 16;
     constexpr uint32_t kMaxConstSources   = 32;
     constexpr uint32_t kMaxLiteralSources = 64;
     constexpr uint32_t kConstSourceBase   = kDxsoColorTermMaxSamplers;
@@ -362,10 +359,10 @@ namespace dxvk {
       uint32_t inputBit(const DxsoRegister& r) const {
         switch (r.id.type) {
         case DxsoRegisterType::Input:
-          return r.id.num < kTexcoordInputBase ? (1u << r.id.num) : 0u;
+          return getDxsoColorInputBit(r.id.num, false);
         case DxsoRegisterType::Texture:
         case DxsoRegisterType::PixelTexcoord:
-          return r.id.num < (kMaxInputs - kTexcoordInputBase) ? (1u << (kTexcoordInputBase + r.id.num)) : 0u;
+          return getDxsoColorInputBit(r.id.num, true);
         default:
           return 0u;
         }

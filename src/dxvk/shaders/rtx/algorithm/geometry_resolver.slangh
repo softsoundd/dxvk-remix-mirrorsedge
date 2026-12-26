@@ -1245,12 +1245,29 @@ void geometryResolverVertexOutputDebugView(
         const vec2 roughnessRepeats = (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_ROUGHNESS) != 0
           ? bakeSpace.surfaceRepeats
           : vec2(1.0f);
-        // The resolved surface interaction holds the coordinates parallax occlusion mapping moved, and this one those at the hit.
+        // The resolved interaction holds the height map's displaced UVs. Pane centres use the roughness UVs at the hit.
         const SurfaceInteraction hitSurfaceInteraction =
-          surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+          surfaceInteractionCreateWithoutMotion<SurfaceGenerateTangents>(surface, rayInteraction, ray);
+        const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialBakeInteraction(bakeSpace, surface, hitSurfaceInteraction);
+        const SurfaceInteraction roughnessInteraction = opaqueSurfaceMaterialBakeSpaceTextureInteraction(
+          bakeSpace, MASK_LAYER_MATERIAL_BAKE_ROUGHNESS, hitSurfaceInteraction, bakeInteraction);
+        vec2 roughnessUv = surfaceInteraction.textureCoordinates * roughnessRepeats;
+        if (bakeSpace.secondaryUv)
+        {
+          roughnessUv = roughnessInteraction.textureCoordinates;
+#ifdef OPAQUE_MATERIAL_USE_POM
+          if ((opaqueSurfaceMaterialInteraction.flags & OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_HAS_HEIGHT_TEXTURE) != 0)
+          {
+            const SurfaceInteraction heightInteraction = opaqueSurfaceMaterialBakeSpaceTextureInteraction(
+              bakeSpace, MASK_LAYER_MATERIAL_BAKE_HEIGHT, hitSurfaceInteraction, bakeInteraction);
+            roughnessUv += pomMapOffset(heightInteraction, roughnessInteraction,
+              surfaceInteraction.textureCoordinates - heightInteraction.textureCoordinates);
+          }
+#endif
+        }
         const GlassPanelEvaluation glassPanel = glassPanelEvaluate(
-          opaqueSurfaceMaterial, surface, surfaceInteraction, surfaceInteraction.textureCoordinates * roughnessRepeats,
-          hitSurfaceInteraction.textureCoordinates * roughnessRepeats, roughnessRepeats, rayInteraction,
+          opaqueSurfaceMaterial, surface, roughnessInteraction, roughnessUv,
+          roughnessInteraction.textureCoordinates, roughnessRepeats, rayInteraction,
           sqrt(opaqueSurfaceMaterialInteraction.isotropicRoughness), opaqueSurfaceMaterialInteraction.shadingNormal);
         glassColor = glassPanelDebugViewColor(glassPanel, cb.debugView);
       }
@@ -1777,9 +1794,8 @@ void geometryResolverVertexOutputDebugView(
       if (opaqueSurfaceMaterial.hasValidDisplacement())
       {
         SurfaceInteraction tempSurfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
-        const f16mat3 worldToTangent = f16mat3(tempSurfaceInteraction.geometryTangent, tempSurfaceInteraction.geometryBitangent, tempSurfaceInteraction.geometryNormal);
-        const vec3 viewDirTangentSpace = normalize(mul(worldToTangent, rayInteraction.viewDirection));
-        hitPos = pomCalculateTexcoordAtHeightRepeats(opaqueSurfaceMaterial, tempSurfaceInteraction, viewDirTangentSpace, iterations);
+        hitPos = pomCalculateTexcoordAtHeightRepeats(
+          opaqueSurfaceMaterial, surface, tempSurfaceInteraction, rayInteraction.viewDirection, iterations);
       }
       float iterFrac = ((float)iterations) / cb.pomMaxIterations;
       storeInDebugView(pixelCoordinate, float3(iterFrac, 1.f-iterFrac, 0.f));
@@ -1796,10 +1812,9 @@ void geometryResolverVertexOutputDebugView(
       if (opaqueSurfaceMaterial.hasValidDisplacement())
       {
         SurfaceInteraction tempSurfaceInteraction = surfaceInteractionCreate<SurfaceGenerateTangents>(surface, rayInteraction, ray);
-        const f16mat3 worldToTangent = f16mat3(tempSurfaceInteraction.geometryTangent, tempSurfaceInteraction.geometryBitangent, tempSurfaceInteraction.geometryNormal);
-        const vec3 viewDirTangentSpace = normalize(mul(worldToTangent, rayInteraction.viewDirection));
         uint iterations = 0;
-        hitPos = pomCalculateTexcoordAtHeightRepeats(opaqueSurfaceMaterial, tempSurfaceInteraction, viewDirTangentSpace, iterations);
+        hitPos = pomCalculateTexcoordAtHeightRepeats(
+          opaqueSurfaceMaterial, surface, tempSurfaceInteraction, rayInteraction.viewDirection, iterations);
       }
       storeInDebugView(pixelCoordinate, hitPos);
     }
@@ -1812,10 +1827,13 @@ void geometryResolverVertexOutputDebugView(
     {
       const MemoryPolymorphicSurfaceMaterial memoryPolymorphicSurfaceMaterial = surfaceMaterials[surface.surfaceMaterialIndex];
       OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
-      if (opaqueSurfaceMaterial.hasValidDisplacement()) {
+      if (opaqueSurfaceMaterial.hasValidDisplacement())
+      {
+        // The resolved hit already carries the second UV set when the height map uses it.
+        const OpaqueSurfaceMaterialBakeSpace space = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
+        const vec2 heightUv = surfaceInteraction.textureCoordinates * opaqueSurfaceMaterialHeightRepeats(space);
         heightMapValue = 1.f - pomSampleHeight(opaqueSurfaceMaterial.heightTextureIndex, opaqueSurfaceMaterial.samplerIndex,
-                                               surfaceInteraction.textureCoordinates * opaqueSurfaceMaterialHeightRepeats(opaqueSurfaceMaterial),
-                                               surfaceInteraction.textureCoordinateBounds);
+                                             heightUv, surfaceInteraction.textureCoordinateBounds);
       }
     }
     

@@ -760,7 +760,7 @@ SurfaceInteraction surfaceInteractionCreateImpl<let GenerateTangents : bool, let
 #endif
     }
 
-    // Reads the second UV set a flow layer uses, which the color0 slot carries as half2.
+    // The color0 slot carries the second UV set as half2.
     vec2 secondaryTexcoords[3];
     const bool hasSecondaryTexcoords = surface.color0IsTexcoord && surface.color0BufferIndex != BINDING_INDEX_INVALID;
     if (hasSecondaryTexcoords)
@@ -773,6 +773,11 @@ SurfaceInteraction surfaceInteractionCreateImpl<let GenerateTangents : bool, let
       }
       surfaceInteraction.secondaryTextureCoordinates = interpolateHitAttribute(secondaryTexcoords, bary);
       surfaceInteraction.hasSecondaryTextureCoordinates = true;
+      if (GenerateTangents)
+      {
+        renderTargetTextureBasis(worldPositions, secondaryTexcoords,
+          surfaceInteraction.secondaryTextureDpDu, surfaceInteraction.secondaryTextureDpDv);
+      }
     }
 
     // Compute texture gradients

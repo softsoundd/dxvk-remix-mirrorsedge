@@ -299,6 +299,58 @@ namespace dxvk {
     return &entry;
   }
 
+  const Ue3VsTexcoordTraceEntry* D3D9Rtx::traceUe3SecondaryUv(const PsSamplerUvOrigin& origin) {
+    if (!origin.originValid || !origin.affineExact || !m_parent->UseProgrammableVS() || d3d9State().vertexShader.ptr() == nullptr) {
+      return nullptr;
+    }
+    const D3D9CommonShader* pVs = d3d9State().vertexShader->GetCommonShader();
+    const uint32_t reg = findVsTexcoordOutputRegister(pVs->GetOsgn(), origin.semanticIndex);
+    const auto* pTrace = getOrTraceUe3VsTexcoord(pVs, reg, origin.compU, origin.compV);
+    if (pTrace == nullptr || (pTrace->kind != Ue3VsUvTraceKind::PureMove && pTrace->kind != Ue3VsUvTraceKind::AffineConst)) {
+      return nullptr;
+    }
+    return pTrace;
+  }
+
+  bool D3D9Rtx::resolveUe3VertexUvTransform(const Ue3VsTexcoordTraceEntry& trace, Vector4& transform) const {
+    transform = Vector4(1.0f, 1.0f, 0.0f, 0.0f);
+    return trace.kind == Ue3VsUvTraceKind::PureMove ||
+           (trace.kind == Ue3VsUvTraceKind::AffineConst && !trace.affineU.hasCross && !trace.affineV.hasCross &&
+            resolveUe3VsAffineTerm(trace.affineU.scale, 1.0f, transform.x) &&
+            resolveUe3VsAffineTerm(trace.affineV.scale, 1.0f, transform.y) &&
+            resolveUe3VsAffineTerm(trace.affineU.offset, 0.0f, transform.z) &&
+            resolveUe3VsAffineTerm(trace.affineV.offset, 0.0f, transform.w));
+  }
+
+  void D3D9Rtx::attachUe3SecondaryTexcoords(RasterGeometry& geoData) {
+    if (m_ue3SecondaryTexcoordSet == UINT32_MAX) {
+      return;
+    }
+    if (m_ue3SecondaryTexcoords.defined() && !geoData.color0Buffer.defined()) {
+      geoData.color0Buffer = m_ue3SecondaryTexcoords;
+      geoData.secondaryTexcoordSet = m_ue3SecondaryTexcoordSet;
+      return;
+    }
+
+    // A composite still has its averaged bake. A flow layer has no reads to fall back on.
+    Ue3FlowLayer& layer = m_activeDrawCallState.materialData.ue3FlowLayer;
+    if (!layer.isValid() || !layer.readsSecondaryUv()) {
+      return;
+    }
+    layer = Ue3FlowLayer {};
+    const XXH64_hash_t materialHash = m_activeDrawCallState.materialData.getHash();
+    static fast_unordered_set s_loggedMissingSets;
+    if (m_frameOptions.ue3LogFlowLayers && s_loggedMissingSets.insert(materialHash).second) {
+      const uint32_t set = m_ue3SecondaryTexcoordSet;
+      Logger::warn(str::format("[RTX-Compatibility][UE3-Flow] materialHash=0x", std::hex, materialHash, std::dec,
+                               " has a flow layer that is not rendered: ",
+                               geoData.color0Buffer.defined()
+                                 ? str::format("the draw has a vertex colour where its UV set ", set, " would go")
+                                 : str::format("the draw holds no UV set ", set, " the layer can read"),
+                               "."));
+    }
+  }
+
   // UE3's deterministic UV resolution: the texcoord set and components the surface reads, proven
   // from the pixel and vertex shader bytecode where possible.
   void D3D9Rtx::resolveUe3Texcoords(Ue3TextureState& ue3, const uint32_t firstStage, const uint32_t stageStateIdx,

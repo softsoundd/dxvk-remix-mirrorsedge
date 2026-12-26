@@ -43,14 +43,15 @@ static const float roughnessThreshold = float(0.001f);
 
 // Opaque Surface Material Interaction Helper Functions
 
-// Describes the textures a surface with a UE3 composite's lifted mask (rtx.ue3CompositeMaterialTextures) reads at
-// surfaceRepeats times its texture coordinates, which a capture lays the mask out over: the bake's own, and those a
-// replacement reads at the game's tiling. See "Game tiling" in UE3Compatibility.md.
+// Game Tiling either repeats the captured UVs or reads an independent mesh UV set.
+// See "Game tiling" in UE3Compatibility.md.
 struct OpaqueSurfaceMaterialBakeSpace
 {
-  // Holds the MASK_LAYER_MATERIAL_BAKE_* bits of those textures.
-  uint textures;
-  vec2 surfaceRepeats;
+  uint textures = 0u;
+  vec2 surfaceRepeats = vec2(1.0f);
+  bool secondaryUv = false;
+  vec2 secondaryScale = vec2(1.0f);
+  vec2 secondaryOffset = vec2(0.0f);
 };
 
 // Returns the surface's bake space.
@@ -58,14 +59,15 @@ struct OpaqueSurfaceMaterialBakeSpace
 OpaqueSurfaceMaterialBakeSpace opaqueSurfaceMaterialBakeSpaceCreate(OpaqueSurfaceMaterial opaqueSurfaceMaterial)
 {
   OpaqueSurfaceMaterialBakeSpace bakeSpace;
-  bakeSpace.textures = 0u;
-  bakeSpace.surfaceRepeats = vec2(1.0f);
 
   if ((opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_HAS_MASK_LAYER) != 0)
   {
     const MaskLayerMaterial maskLayer = maskLayerMaterialCreate(surfaceMaterialExtensions[opaqueSurfaceMaterial.maskLayerIndex]);
     bakeSpace.textures = maskLayer.bakeTextures;
     bakeSpace.surfaceRepeats = maskLayer.surfaceRepeats;
+    bakeSpace.secondaryUv = (maskLayer.maskChannelAndFlags & MASK_LAYER_MATERIAL_FLAG_SECONDARY_UV) != 0;
+    bakeSpace.secondaryScale = maskLayer.maskScale;
+    bakeSpace.secondaryOffset = maskLayer.maskOffset;
   }
 
   return bakeSpace;
@@ -81,6 +83,41 @@ SurfaceInteraction opaqueSurfaceMaterialRepeatInteraction(SurfaceInteraction sur
   return repeatInteraction;
 }
 
+// The secondary mapping cancels the captured transform. Both sets inherit the material's transform and scroll.
+// Flow layers still read the untransformed second set.
+SurfaceInteraction opaqueSurfaceMaterialBakeInteraction(
+  OpaqueSurfaceMaterialBakeSpace bakeSpace, Surface surface, SurfaceInteraction interaction)
+{
+  if (!bakeSpace.secondaryUv || !interaction.hasSecondaryTextureCoordinates)
+  {
+    return opaqueSurfaceMaterialRepeatInteraction(interaction, bakeSpace.surfaceRepeats);
+  }
+
+  const mat4x2 transform = surface.textureTransform;
+  const vec2 uv = interaction.secondaryTextureCoordinates * bakeSpace.secondaryScale + bakeSpace.secondaryOffset;
+  interaction.textureCoordinates = mul(transform, vec4(uv, 1.0f, 1.0f));
+  interaction.textureGradientX = mul(transform, vec4(interaction.secondaryTextureGradientX * bakeSpace.secondaryScale, 0.0f, 0.0f));
+  interaction.textureGradientY = mul(transform, vec4(interaction.secondaryTextureGradientY * bakeSpace.secondaryScale, 0.0f, 0.0f));
+  interaction.textureCoordinateBounds = vec4(0.0f);
+  if (!surface.skipSurfaceInteractionSpritesheetAdjustment)
+  {
+    calcSpriteSheetAdjustment(interaction.textureCoordinates, interaction.textureGradientX, interaction.textureGradientY,
+      cb.timeSinceStartSeconds, surface.spriteSheetRows, surface.spriteSheetCols, surface.spriteSheetFPS);
+  }
+
+  // Transform one step along each mesh UV axis so the new tangent frame follows rotation and mirroring.
+  if (any(interaction.secondaryTextureDpDu != vec3(0.0f)))
+  {
+    const vec2 du = mul(transform, vec4(bakeSpace.secondaryScale.x, 0.0f, 0.0f, 0.0f));
+    const vec2 dv = mul(transform, vec4(0.0f, bakeSpace.secondaryScale.y, 0.0f, 0.0f));
+    const vec2 coords[3] = { du, dv, vec2(0.0f) };
+    const vec3 positions[3] = { interaction.secondaryTextureDpDu, interaction.secondaryTextureDpDv, vec3(0.0f) };
+    genTangSpace(coords, positions, interaction.geometryNormal, interaction.geometryTangent, interaction.geometryBitangent,
+      interaction.rawTangent, interaction.rawBitangent, interaction.rawTangentScale);
+  }
+  return interaction;
+}
+
 // Returns the interaction the texture with the MASK_LAYER_MATERIAL_BAKE_* bit `texture` reads with.
 // Returns bakeInteraction when the bake space holds the texture.
 // Returns surfaceInteraction otherwise.
@@ -94,6 +131,20 @@ SurfaceInteraction opaqueSurfaceMaterialBakeSpaceTextureInteraction(
 }
 
 #ifdef OPAQUE_MATERIAL_USE_POM
+
+// Carries a parallax displacement between two independent UV sets through the triangle's world-space derivatives.
+vec2 pomMapOffset(SurfaceInteraction from, SurfaceInteraction to, vec2 offset)
+{
+  const vec3 delta = (offset.x * from.rawTangent + offset.y * from.rawBitangent) * from.rawTangentScale;
+  const vec3 dualU = cross(to.rawBitangent, to.geometryNormal);
+  const vec3 dualV = cross(to.geometryNormal, to.rawTangent);
+  const float determinant = dot(to.rawTangent, dualU) * to.rawTangentScale;
+  if (determinant == 0.0f || !isfinite(determinant))
+  {
+    return vec2(0.0f);
+  }
+  return sanitize(vec2(dot(delta, dualU), dot(delta, dualV)) / determinant, vec2(0.0f));
+}
 
 // Each mip texel is a box from zero to its maximum height. Orient both axes along the ray
 // so floor selects the box ahead of it even on an edge crossed in the negative direction.
@@ -417,13 +468,9 @@ float pomSampleVisibility(
   return saturate(visibility);
 }
 
-// Returns how many times per unit of the surface's texture coordinates its height map repeats. Displacement is measured
-// in widths of the height map's own texture coordinates, so it marches over them.
-// Returns the bake space's surfaceRepeats when the height map is at the game's tiling.
-// Returns 1 otherwise.
-vec2 opaqueSurfaceMaterialHeightRepeats(OpaqueSurfaceMaterial opaqueSurfaceMaterial)
+// A lifted mask can span several height repeats. An independent UV set already includes the height map's scale.
+vec2 opaqueSurfaceMaterialHeightRepeats(OpaqueSurfaceMaterialBakeSpace bakeSpace)
 {
-  const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
   return (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_HEIGHT) != 0 ? bakeSpace.surfaceRepeats : vec2(1.0f);
 }
 
@@ -441,21 +488,53 @@ vec3 pomRepeatsDirection(vec3 direction, vec2 repeats, float tangentScale)
   return normalize(vec3(direction.xy * repeats * tangentScale, direction.z));
 }
 
-// Returns pomCalculateTexcoord's hit, in the height map's own texture coordinates, for a view direction in the surface's
-// normalized tangent frame, which counts the surface's texture coordinates as equally long on both axes.
+struct PomViewRay
+{
+  vec3 direction = vec3(0.0f, 0.0f, 1.0f);
+  float heightRate = 0.0f;
+  float tangentScale = 1.0f;
+};
+
+// The march and its debug views need the same inverse basis, including UV skew and unequal axis lengths.
+PomViewRay pomViewRayCreate(SurfaceInteraction height, vec3 viewDirection, vec2 repeats)
+{
+  PomViewRay ray;
+  const vec3 dualU = cross(height.rawBitangent, height.geometryNormal);
+  const vec3 dualV = cross(height.geometryNormal, height.rawTangent);
+  const vec3 dualN = cross(height.rawTangent, height.rawBitangent);
+  const float determinant = dot(height.rawTangent, dualU);
+  if (determinant == 0.0f || !isfinite(determinant))
+  {
+    return ray;
+  }
+
+  // The determinant's sign matters on mirrored UVs. Keep the unnormalised height rate for the hit distance.
+  const vec3 direction = vec3(dot(dualU, viewDirection), dot(dualV, viewDirection), dot(dualN, viewDirection)) / determinant;
+  ray.heightRate = direction.z;
+  if (any(repeats != vec2(1.0f)))
+  {
+    ray.tangentScale = pomRepeatsTangentScale(repeats, length(height.rawTangent), length(height.rawBitangent));
+  }
+  ray.direction = pomRepeatsDirection(direction, repeats, ray.tangentScale);
+  return ray;
+}
+
+// Returns the debug march's hit in the height map's own texture coordinates.
 float3 pomCalculateTexcoordAtHeightRepeats(
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  Surface surface,
   SurfaceInteraction surfaceInteraction,
-  vec3 viewDirTangentSpace,
+  vec3 viewDirection,
   inout uint iterations)
 {
-  const vec2 heightRepeats = opaqueSurfaceMaterialHeightRepeats(opaqueSurfaceMaterial);
-  if (any(heightRepeats != vec2(1.0f)))
+  const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
+  const bool tiled = (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_HEIGHT) != 0;
+  if (tiled)
   {
-    surfaceInteraction = opaqueSurfaceMaterialRepeatInteraction(surfaceInteraction, heightRepeats);
-    viewDirTangentSpace = pomRepeatsDirection(viewDirTangentSpace, heightRepeats, pomRepeatsTangentScale(heightRepeats, 1.0f, 1.0f));
+    surfaceInteraction = opaqueSurfaceMaterialBakeInteraction(bakeSpace, surface, surfaceInteraction);
   }
-  return pomCalculateTexcoord(opaqueSurfaceMaterial, surfaceInteraction, viewDirTangentSpace, iterations);
+  const PomViewRay ray = pomViewRayCreate(surfaceInteraction, viewDirection, opaqueSurfaceMaterialHeightRepeats(bakeSpace));
+  return pomCalculateTexcoord(opaqueSurfaceMaterial, surfaceInteraction, ray.direction, iterations);
 }
 
 float opaqueSurfaceMaterialInteractionCalcHeightThroughput(
@@ -473,7 +552,7 @@ float opaqueSurfaceMaterialInteractionCalcHeightThroughput(
   vec3 lightDirTangentSpace = normalize(mul(worldToTangent, rayDirection));
 
   // The tangent frame is normalized, so the surface's texture coordinates count as equally long on both axes.
-  const vec2 heightRepeats = opaqueSurfaceMaterialHeightRepeats(opaqueSurfaceMaterial);
+  const vec2 heightRepeats = opaqueSurfaceMaterialHeightRepeats(opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial));
   if (any(heightRepeats != vec2(1.0f)))
   {
     texcoord *= heightRepeats;
@@ -850,14 +929,23 @@ vec3 opaqueSurfaceMaterialHighlightGlow(Surface surface, vec3 albedo, vec4 emiss
   return surface.highlightGlow * albedo;
 }
 
-// Blends a colour towards the bake with a lifted mask at 1 (rtx.ue3CompositeMaterialTextures),
-// or interpolates it through the bakes at 0, 1/2 and 1 when the colour is quadratic in the mask.
-// texture is the colour's MASK_LAYER_MATERIAL_BAKE_* bit. A colour the mask does not blend into is left as it is.
-// bakeInteraction reads at the bake space's surfaceRepeats.
+// The white pass is gamma encoded. Multiply in the colour space the caller expects.
+vec3 opaqueSurfaceMaterialDetailColor(vec3 base, vec3 detail, bool detailIsGamma, bool outputLinear)
+{
+  if (outputLinear)
+  {
+    return gammaToLinear(base) * (detailIsGamma ? gammaToLinear(detail) : detail);
+  }
+  return base * (detailIsGamma ? detail : linearToGamma(detail));
+}
+
+// A scalar mask interpolates between bakes. Secondary detail multiplies the white pass on its own UVs.
 void opaqueSurfaceMaterialApplyMaskLayer(
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
   uint texture,
+  SurfaceInteraction surfaceInteraction,
   SurfaceInteraction bakeInteraction,
+  bool colorIsLinear,
   float lodBias,
   inout vec3 color)
 {
@@ -872,9 +960,37 @@ void opaqueSurfaceMaterialApplyMaskLayer(
     return;
   }
 
-  vec4 maskedAlbedoSample;
-  if (!surfaceMaterialInteractionTextureReadHelper(maskLayer.maskedAlbedoTextureIndex, opaqueSurfaceMaterial.samplerIndex, bakeInteraction, maskedAlbedoSample, lodBias))
+  const bool secondary = (maskLayer.maskChannelAndFlags & MASK_LAYER_MATERIAL_FLAG_SECONDARY_UV) != 0;
+  if (secondary && !surfaceInteraction.hasSecondaryTextureCoordinates)
   {
+    return;
+  }
+
+  const SurfaceInteraction baseInteraction = secondary ? surfaceInteraction : bakeInteraction;
+  vec4 maskedAlbedoSample;
+  if (!surfaceMaterialInteractionTextureReadHelper(
+        maskLayer.maskedAlbedoTextureIndex, opaqueSurfaceMaterial.samplerIndex, baseInteraction, maskedAlbedoSample, lodBias))
+  {
+    return;
+  }
+
+  if (secondary)
+  {
+    // A switched replacement supplies the detail itself. The inherited colour instead needs the game's RGB read.
+    if ((uint(maskLayer.bakeTextures) & texture) != 0u)
+    {
+      color = opaqueSurfaceMaterialDetailColor(maskedAlbedoSample.rgb, color, !colorIsLinear, colorIsLinear);
+    }
+    else
+    {
+      vec4 detail;
+      if (surfaceMaterialInteractionTextureReadHelper(
+            maskLayer.maskTextureIndex, opaqueSurfaceMaterial.samplerIndex, bakeInteraction, detail, lodBias))
+      {
+        const bool srgb = (maskLayer.maskChannelAndFlags & MASK_LAYER_MATERIAL_FLAG_SRGB) != 0;
+        color = opaqueSurfaceMaterialDetailColor(maskedAlbedoSample.rgb, detail.rgb, srgb, colorIsLinear);
+      }
+    }
     return;
   }
 
@@ -895,7 +1011,7 @@ void opaqueSurfaceMaterialApplyMaskLayer(
   const bool quadratic =
     (maskLayer.maskChannelAndFlags & MASK_LAYER_MATERIAL_FLAG_QUADRATIC) != 0 &&
     surfaceMaterialInteractionTextureReadHelper(maskLayer.maskedHalfAlbedoTextureIndex, opaqueSurfaceMaterial.samplerIndex, bakeInteraction, maskedHalfAlbedoSample, lodBias);
-  color = maskLayerBlendAlbedo(color, maskedAlbedoSample.rgb, maskedHalfAlbedoSample.rgb, quadratic, mask);
+  color = maskLayerBlendAlbedo(color, maskedAlbedoSample.rgb, maskedHalfAlbedoSample.rgb, quadratic, mask, colorIsLinear);
 }
 
 // Scrolls one of a flow layer's reads to (dot(r0, uv), dot(r1, uv)) + offset + velocity * time, from the surface's texture
@@ -1172,13 +1288,14 @@ struct OpaqueSurfaceMaterialParticleSamples
 
 OpaqueSurfaceMaterialParticleSamples opaqueSurfaceMaterialParticleSamplesRead(
   OpaqueSurfaceMaterial opaqueSurfaceMaterial,
+  Surface surface,
   SurfaceInteraction surfaceInteraction)
 {
   const bool isHairCardMaterial = opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
   const float materialLodBias = isHairCardMaterial ? cb.hairCardMipBias : 0.0f;
 
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
-  const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialRepeatInteraction(surfaceInteraction, bakeSpace.surfaceRepeats);
+  const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialBakeInteraction(bakeSpace, surface, surfaceInteraction);
   const SurfaceInteraction albedoInteraction =
     opaqueSurfaceMaterialBakeSpaceTextureInteraction(bakeSpace, MASK_LAYER_MATERIAL_BAKE_ALBEDO, surfaceInteraction, bakeInteraction);
   const SurfaceInteraction emissiveInteraction =
@@ -1207,14 +1324,15 @@ void opaqueSurfaceMaterialParticleResolve(
   const bool isHairCardMaterial = opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
   const float materialLodBias = isHairCardMaterial ? cb.hairCardMipBias : 0.0f;
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
-  const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialRepeatInteraction(surfaceInteraction, bakeSpace.surfaceRepeats);
+  const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialBakeInteraction(bakeSpace, surface, surfaceInteraction);
 
   vec3 emissiveColor = opaqueSurfaceMaterial.emissiveColorConstant;
 
   if (samples.emissiveColorLoaded)
   {
     emissiveColor = samples.emissiveColor.xyz;
-    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_EMISSIVE, bakeInteraction, materialLodBias, emissiveColor);
+    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_EMISSIVE,
+      surfaceInteraction, bakeInteraction, false, materialLodBias, emissiveColor);
   }
 
   albedo = opaqueSurfaceMaterial.albedoOpacityConstant.rgb;
@@ -1224,7 +1342,8 @@ void opaqueSurfaceMaterialParticleResolve(
   if (samples.albedoOpacityLoaded)
   {
     albedo = samples.albedoOpacity.rgb;
-    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_ALBEDO, bakeInteraction, materialLodBias, albedo);
+    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_ALBEDO,
+      surfaceInteraction, bakeInteraction, surface.colorTextureIsSrgb, materialLodBias, albedo);
     opacity = (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_ALPHA_IS_THIN_FILM_THICKNESS) ? float(1.0f) : samples.albedoOpacity.a;
   }
 
@@ -1236,7 +1355,9 @@ void opaqueSurfaceMaterialParticleResolve(
 
   if (cb.debugView == DEBUG_VIEW_OPAQUE_RAW_ALBEDO_RESOLUTION_CHECKERS)
   {
-    storeColorOverlayedWithTextureResolutionCheckersInDebugView(albedo.xyz, opaqueSurfaceMaterial.albedoOpacityTextureIndex, surfaceInteraction);
+    const SurfaceInteraction albedoInteraction =
+      opaqueSurfaceMaterialBakeSpaceTextureInteraction(bakeSpace, MASK_LAYER_MATERIAL_BAKE_ALBEDO, surfaceInteraction, bakeInteraction);
+    storeColorOverlayedWithTextureResolutionCheckersInDebugView(albedo.xyz, opaqueSurfaceMaterial.albedoOpacityTextureIndex, albedoInteraction);
   }
 #endif
 
@@ -1288,10 +1409,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   // Note: need initialize the flags explicitely to get rid of garbage data.
   opaqueSurfaceMaterialInteraction.flags = 0;
 
-  // Create a tangent to world space matrix for future calculations
-
-  const f16mat3 worldToTangent = f16mat3(surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent, surfaceInteraction.geometryNormal);
-
   // Note: Does not represent if the thin film is enabled in all cases, such as if the thin film enable override is specified, merely concerned with if
   // it has been directly enabled by the material itself.
   const bool thinFilmEnabled = opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_USE_THIN_FILM_LAYER;
@@ -1304,64 +1421,56 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     : 0;
 
   const OpaqueSurfaceMaterialBakeSpace bakeSpace = opaqueSurfaceMaterialBakeSpaceCreate(opaqueSurfaceMaterial);
-  // Glass panels find each pane's center from the coordinates at the hit's position, which parallax occlusion mapping replaces.
-  const vec2 hitTextureCoordinates = surfaceInteraction.textureCoordinates;
+  SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialBakeInteraction(bakeSpace, surface, surfaceInteraction);
+
+  // Glass panels locate the pane centre before parallax displaces the roughness UVs.
+  const vec2 hitTextureCoordinates = opaqueSurfaceMaterialBakeSpaceTextureInteraction(
+    bakeSpace, MASK_LAYER_MATERIAL_BAKE_ROUGHNESS, surfaceInteraction, bakeInteraction).textureCoordinates;
 
 #ifdef OPAQUE_MATERIAL_USE_POM
-  if (enablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement())
+  const bool usePom = enablePom && cb.pomMode != DisplacementMode::Off && opaqueSurfaceMaterial.hasValidDisplacement();
+  const bool secondaryHeight = bakeSpace.secondaryUv && surfaceInteraction.hasSecondaryTextureCoordinates &&
+    (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_HEIGHT) != 0;
+  if (usePom)
   {
-    // Note: The rows of the inverse of the matrix with columns T, B and N are these cross products divided by its determinant.
-    // The division is needed because normalize does not remove the sign of a negative determinant.
-    const vec3 bitangentCrossNormal = cross(surfaceInteraction.rawBitangent, surfaceInteraction.geometryNormal);
-    const vec3 normalCrossTangent = cross(surfaceInteraction.geometryNormal, surfaceInteraction.rawTangent);
-    const vec3 tangentCrossBitangent = cross(surfaceInteraction.rawTangent, surfaceInteraction.rawBitangent);
-    const float basisDeterminant = dot(surfaceInteraction.rawTangent, bitangentCrossNormal);
-    // TextureGradient x might be along the same direction as the view ray?  make a debug view that shows the dot product between textureGradient.x and viewDirTangentSpace?
+    const SurfaceInteraction heightInteraction = opaqueSurfaceMaterialBakeSpaceTextureInteraction(
+      bakeSpace, MASK_LAYER_MATERIAL_BAKE_HEIGHT, surfaceInteraction, bakeInteraction);
 
-    const vec3 viewDirection = minimalRayInteraction.viewDirection;
-    vec3 viewDirTextureSpace = normalize(
-      vec3(dot(bitangentCrossNormal, viewDirection), dot(normalCrossTangent, viewDirection), dot(tangentCrossBitangent, viewDirection)) /
-      basisDeterminant);
-    // Note: -1.f * TextureGradientX has the same x,y direction as viewDirTextureSpace, but calculating the correct z value is non-obvious.
-    // Could potentially remove the need for the world to texture space transform if a faster way to calculate that z value is found.
+    const vec2 heightRepeats = opaqueSurfaceMaterialHeightRepeats(bakeSpace);
+    const PomViewRay pomRay = pomViewRayCreate(heightInteraction, minimalRayInteraction.viewDirection, heightRepeats);
+    uint iterations = 0;
+    const float3 pomHit = pomCalculateTexcoord(opaqueSurfaceMaterial, heightInteraction, pomRay.direction, iterations);
 
-    // A height map at the game's tiling marches over its own repeats, in whose widths its displacement is measured.
-    SurfaceInteraction heightInteraction = surfaceInteraction;
-    vec2 heightRepeats = vec2(1.0f);
-    float heightTangentScale = 1.0f;
-    if ((bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_HEIGHT) != 0)
-    {
-      heightRepeats = bakeSpace.surfaceRepeats;
-      heightTangentScale = pomRepeatsTangentScale(heightRepeats, length(surfaceInteraction.rawTangent), length(surfaceInteraction.rawBitangent));
-      heightInteraction = opaqueSurfaceMaterialRepeatInteraction(surfaceInteraction, heightRepeats);
-      viewDirTextureSpace = pomRepeatsDirection(viewDirTextureSpace, heightRepeats, heightTangentScale);
-    }
-
-    uint iterations = 0; // unused
-    const float3 pomHit = pomCalculateTexcoord(
-        opaqueSurfaceMaterial,
-        heightInteraction,
-        viewDirTextureSpace,
-        iterations);
-    const vec2 pomTextureCoordinates = pomHit.xy / heightRepeats;
-
-    // Distance along the view ray from the low poly hit to the POM hit, for POM silhouettes behind translucency.
-    // The march passes the low poly hit at the height displaceIn / (displaceIn + displaceOut), in rawTangentScale world units
-    // for the height map's texture coordinates.
-    // The quadtree returns the ray's height at its hit, the raymarch the depth below the top.
+    // Silhouettes behind translucency need the distance from the mesh to the displaced hit.
+    // The quadtree returns height above the bottom. The raymarch returns depth below the top.
     const float pomTotalHeight = opaqueSurfaceMaterial.displaceIn + opaqueSurfaceMaterial.displaceOut;
     const float pomRayHeight = cb.pomMode == DisplacementMode::RaymarchPOM ? 1.0f - pomHit.z : pomHit.z;
-    // The height of the march changes at the inverse of the basis z rate and that differs from the cosine of geometryNormal when that normal is interpolated
-    const float pomHeightRate = dot(tangentCrossBitangent, viewDirection) / basisDeterminant;
-    // Texture coordinate bounds scale the height of the march, see pomCalculateTexcoord.
-    const float pomHeightScale =
-      surfaceInteraction.rawTangentScale * pomGetTextureCoordinateDepthScale(surfaceInteraction.textureCoordinateBounds);
-    surfaceInteraction.pomRayDistance = pomHeightRate > 0.01f ?
-      sanitize((opaqueSurfaceMaterial.displaceIn - pomRayHeight * pomTotalHeight) * pomHeightScale * heightTangentScale / pomHeightRate, 0.0f) :
-      0.0f;
+    const float pomHeightScale = heightInteraction.rawTangentScale *
+      pomGetTextureCoordinateDepthScale(heightInteraction.textureCoordinateBounds) * pomRay.tangentScale;
+    surfaceInteraction.pomRayDistance = pomRay.heightRate > 0.01f
+      ? sanitize((opaqueSurfaceMaterial.displaceIn - pomRayHeight * pomTotalHeight) * pomHeightScale / pomRay.heightRate, 0.0f)
+      : 0.0f;
 
     // WAR for REMIX-3709 - POM sometimes produces NaNs.
-    surfaceInteraction.textureCoordinates = sanitize(pomTextureCoordinates, surfaceInteraction.textureCoordinates);
+    const vec2 hitUv = sanitize(pomHit.xy, heightInteraction.textureCoordinates);
+    if (secondaryHeight)
+    {
+      surfaceInteraction.textureCoordinates += pomMapOffset(bakeInteraction, surfaceInteraction, hitUv - bakeInteraction.textureCoordinates);
+      bakeInteraction.textureCoordinates = hitUv;
+    }
+    else
+    {
+      const vec2 displaced = hitUv / heightRepeats;
+      if (bakeSpace.secondaryUv)
+      {
+        bakeInteraction.textureCoordinates += pomMapOffset(surfaceInteraction, bakeInteraction, displaced - surfaceInteraction.textureCoordinates);
+      }
+      else
+      {
+        bakeInteraction.textureCoordinates = displaced * bakeSpace.surfaceRepeats;
+      }
+      surfaceInteraction.textureCoordinates = displaced;
+    }
 
     opaqueSurfaceMaterialInteraction.flags |= OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_HAS_HEIGHT_TEXTURE;
   }
@@ -1376,7 +1485,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   vec4 roughnessSample;
   vec4 metallicSample;
 
-  const SurfaceInteraction bakeInteraction = opaqueSurfaceMaterialRepeatInteraction(surfaceInteraction, bakeSpace.surfaceRepeats);
   const SurfaceInteraction albedoInteraction =
     opaqueSurfaceMaterialBakeSpaceTextureInteraction(bakeSpace, MASK_LAYER_MATERIAL_BAKE_ALBEDO, surfaceInteraction, bakeInteraction);
   const SurfaceInteraction normalInteraction =
@@ -1454,7 +1562,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   if (albedoOpacityLoaded)
   {
     albedo = albedoOpacitySample.rgb;
-    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_ALBEDO, bakeInteraction, materialLodBias, albedo);
+    opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_ALBEDO,
+      surfaceInteraction, bakeInteraction, surface.colorTextureIsSrgb, materialLodBias, albedo);
 
     // Note: Thin film thickness and opacity deriving their values from the alpha channel are mutually exclusive, set the appropriate
     // one based on the specified flags, and set the opposing variable to a default value (the "default" value must match how the material is decoded from the
@@ -1495,7 +1604,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 #endif
 
 #if defined(RAY_TRACING_PRIMARY_RAY)
-  storeSamplerFeedback(opaqueSurfaceMaterial.samplerFeedbackStamp, surfaceInteraction);
+  if (bakeSpace.secondaryUv && bakeSpace.textures && opaqueSurfaceMaterial.samplerFeedbackStamp != SAMPLER_FEEDBACK_INVALID)
+  {
+    // Both UV sets contribute to the material's single streaming request.
+    storeSamplerFeedbackMip(opaqueSurfaceMaterial.samplerFeedbackStamp, uint32_t(min(
+      calcMipLevelAccessedForSamplerFeedback(surfaceInteraction), calcMipLevelAccessedForSamplerFeedback(bakeInteraction))));
+  }
+  else
+  {
+    storeSamplerFeedback(opaqueSurfaceMaterial.samplerFeedbackStamp, surfaceInteraction);
+  }
 #endif
 
   vec4 tFactor = unorm4x8ToFloat4x32(surface.tFactor).bgra;
@@ -1677,7 +1795,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       tangentNormal = unsignedOctahedralToHemisphereDirection(vec2(normalSample.xy), cb.opaqueMaterialArgs.normalIntensity);
     }
     
-    const f16mat3 tangentToWorld = transpose(worldToTangent);
+    const f16mat3 tangentToWorld = transpose(f16mat3(
+      normalInteraction.geometryTangent, normalInteraction.geometryBitangent, normalInteraction.geometryNormal));
 
     normal = normalize(mul(tangentToWorld, tangentNormal));
     surfaceTangentNormal = tangentNormal;
@@ -1706,6 +1825,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   if (flow.mask > 0.0f)
   {
+    const f16mat3 worldToTangent = f16mat3(surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent, surfaceInteraction.geometryNormal);
+    if (normalLoaded && bakeSpace.secondaryUv && (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_NORMAL) != 0)
+    {
+      surfaceTangentNormal = mul(worldToTangent, normal);
+    }
     // A blend lerps from the surface's own normal as UE3 lerps from its first normal map, which a Toolkit-authored normal
     // map stands in for.
     vec3 flowedTangentNormal;
@@ -1773,8 +1897,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       ? bakeSpace.surfaceRepeats
       : vec2(1.0f);
     normal = glassPanelDistortNormal(
-      opaqueSurfaceMaterial, surface, surfaceInteraction, roughnessInteraction.textureCoordinates,
-      hitTextureCoordinates * roughnessRepeats, roughnessRepeats, minimalRayInteraction, roughness, normal);
+      opaqueSurfaceMaterial, surface, roughnessInteraction, roughnessInteraction.textureCoordinates,
+      hitTextureCoordinates, roughnessRepeats, minimalRayInteraction, roughness, normal);
   }
 
   // Transform to desired Opaque Material Interaction values
@@ -1816,7 +1940,8 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     if (emissiveColorLoaded)
     {
       emissiveColor = emissiveColorSample.xyz;
-      opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_EMISSIVE, bakeInteraction, materialLodBias, emissiveColor);
+      opaqueSurfaceMaterialApplyMaskLayer(opaqueSurfaceMaterial, MASK_LAYER_MATERIAL_BAKE_EMISSIVE,
+        surfaceInteraction, bakeInteraction, false, materialLodBias, emissiveColor);
     }
 
     // Fixed function texture stage setting (emissive)
@@ -1876,6 +2001,22 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   {
     opaqueSurfaceMaterialInteraction.opacity = float(0.0f);
   }
+
+#ifdef OPAQUE_MATERIAL_USE_POM
+  // Later visibility passes receive only one UV and tangent frame. They trace the height map.
+  if (usePom && secondaryHeight)
+  {
+    surfaceInteraction.textureCoordinates = bakeInteraction.textureCoordinates;
+    surfaceInteraction.textureCoordinateBounds = bakeInteraction.textureCoordinateBounds;
+    surfaceInteraction.textureGradientX = bakeInteraction.textureGradientX;
+    surfaceInteraction.textureGradientY = bakeInteraction.textureGradientY;
+    surfaceInteraction.geometryTangent = bakeInteraction.geometryTangent;
+    surfaceInteraction.geometryBitangent = bakeInteraction.geometryBitangent;
+    surfaceInteraction.rawTangent = bakeInteraction.rawTangent;
+    surfaceInteraction.rawBitangent = bakeInteraction.rawBitangent;
+    surfaceInteraction.rawTangentScale = bakeInteraction.rawTangentScale;
+  }
+#endif
 
   return opaqueSurfaceMaterialInteraction;
 }

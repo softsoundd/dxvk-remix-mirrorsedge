@@ -38,9 +38,8 @@ void LegacyMaterialDefaults::onDefaultChanged(DxvkDevice*) {
 }
 
 XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
-  // Only fields consumed by determineMaterialData(), mergeLegacyMaterial(), and
-  // InstanceManager surface alpha/blend setup. D3DMATERIAL9 constants, color-source
-  // intermediates, texture slots, and alphaTestEnabled are excluded.
+  // The preserve path must notice changes to the surface binding even when the replacement anchor stays the same.
+  // D3DMATERIAL9 constants, color-source intermediates, texture slots and alphaTestEnabled are excluded.
   struct LegacyMaterialIdentityHashData {
     XXH64_hash_t colorTextureHash0;
     XXH64_hash_t colorTextureHash1;
@@ -111,7 +110,7 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
   data.colorTextureDescriptorHash1 = textureVariantHash(colorTextures[1]);
   data.highlightGlowTextureHash = ue3HighlightGlowTexture.getImageHash();
   data.highlightGlowTextureDescriptorHash = textureVariantHash(ue3HighlightGlowTexture);
-  data.compositeIdentity = ue3CompositeIdentity;
+  data.compositeIdentity = computeUe3CompositeIdentity();
   data.flowLayerIdentity = ue3FlowLayer.identity;
   data.samplerHash0 = samplers[0].ptr() != nullptr ? samplers[0]->info().calculateHash() : kEmptyHash;
   data.samplerHash1 = samplers[1].ptr() != nullptr ? samplers[1]->info().calculateHash() : kEmptyHash;
@@ -172,6 +171,62 @@ XXH64_hash_t LegacyMaterialData::computeIdentityHash() const {
       &LegacyMaterialIdentityHashData::highlightGlowTextureIsSrgb,
       &LegacyMaterialIdentityHashData::highlightGlowTextureChannel,
       &LegacyMaterialIdentityHashData::padding>(data);
+}
+
+Ue3CompositeMapping LegacyMaterialData::computeUe3CompositeMapping(
+    const OpaqueMaterialData& material, bool hasSecondaryTexcoords) const {
+  Ue3CompositeMapping mapping;
+  auto select = [&](uint32_t bit, bool enabled, const TextureRef& texture) {
+    if (enabled && texture.isValid()) {
+      mapping.requestedTextures |= bit;
+    }
+  };
+  select(MASK_LAYER_MATERIAL_BAKE_ALBEDO, material.getAlbedoOpacityGameTiling(), material.getAlbedoOpacityTexture());
+  select(MASK_LAYER_MATERIAL_BAKE_NORMAL, material.getNormalGameTiling(), material.getNormalTexture());
+  select(MASK_LAYER_MATERIAL_BAKE_HEIGHT, material.getHeightGameTiling(), material.getHeightTexture());
+  select(MASK_LAYER_MATERIAL_BAKE_ROUGHNESS, material.getRoughnessGameTiling(), material.getRoughnessTexture());
+  select(MASK_LAYER_MATERIAL_BAKE_METALLIC, material.getMetallicGameTiling(), material.getMetallicTexture());
+  select(MASK_LAYER_MATERIAL_BAKE_EMISSIVE, material.getEmissiveColorGameTiling(), material.getEmissiveColorTexture());
+
+  if (!mapping.requestedTextures && !ue3CompositeMask.isValid()) {
+    return mapping;
+  }
+
+  auto isBake = [](const TextureRef& texture, const TextureRef& bake) {
+    return bake.isValid() && texture.isValid() && texture.getUniqueKey() == bake.getUniqueKey();
+  };
+  const bool emitsAlbedo = isBake(material.getEmissiveColorTexture(), ue3CompositeAlbedo);
+  uint32_t inherited = 0;
+  if (isBake(material.getAlbedoOpacityTexture(), ue3CompositeAlbedo)) {
+    inherited |= MASK_LAYER_MATERIAL_BAKE_ALBEDO;
+  }
+  if (emitsAlbedo || isBake(material.getEmissiveColorTexture(), ue3CompositeEmissive)) {
+    inherited |= MASK_LAYER_MATERIAL_BAKE_EMISSIVE;
+  }
+
+  // The switches apply to replacement textures, not the bakes inherited through empty slots.
+  mapping.requestedTextures &= ~inherited;
+
+  // A replacement mesh without the second set keeps the averaged bake.
+  if (ue3CompositeSecondaryUv && !hasSecondaryTexcoords) {
+    return mapping;
+  }
+  mapping.secondaryUv = ue3CompositeSecondaryUv;
+  const uint32_t tiled = mapping.requestedTextures | inherited;
+  if (ue3CompositeMaskedAlbedo.isValid() && ue3CompositeMask.isValid()) {
+    mapping.maskedTextures = tiled & MASK_LAYER_MATERIAL_BAKE_ALBEDO;
+    if (emitsAlbedo) {
+      mapping.maskedTextures |= MASK_LAYER_MATERIAL_BAKE_EMISSIVE;
+    }
+  }
+
+  // Baked textures repeat under a scalar mask but never move to the detail UVs.
+  if (mapping.secondaryUv) {
+    mapping.bakeTextures = mapping.requestedTextures;
+  } else if (getUe3CompositeSurfaceRepeats() != Vector2(1.0f)) {
+    mapping.bakeTextures = tiled;
+  }
+  return mapping;
 }
 
 bool getEnableDiffuseLayerOverrideHack() {

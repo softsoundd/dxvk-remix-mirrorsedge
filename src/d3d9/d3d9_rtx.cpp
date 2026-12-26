@@ -26,6 +26,7 @@
 #include "../dxso/dxso_tables.h"
 #include "../dxvk/rtx_render/rtx_bridge_message_channel.h"
 #include "../dxvk/rtx_render/rtx_terrain_baker.h"
+#include "../dxvk/rtx_render/rtx_ue3_composite.h"
 #include "../dxvk/rtx_render/rtx_ue3_tone_mapping.h"
 // NV-DXVK start: draw disposition statistics
 #include "../dxvk/rtx_render/rtx_gpu_pass_timer.h"
@@ -189,7 +190,20 @@ namespace dxvk {
     o.ue3CompositeMaxResolution = ue3CompositeMaxResolutionObject().get();
     o.ue3CompositeLiveBakeMaxResolution = ue3CompositeLiveBakeMaxResolutionObject().get();
     o.ue3CompositeEmission = ue3CompositeEmissionObject().get();
+
+    // Refresh layer descriptions on the next draw without losing the bake or the material's tiling history.
+    const bool wasLogging = o.ue3LogCompositeMaterials;
+    const uint32_t clearGeneration = Ue3CompositeBaker::getClearGeneration();
     o.ue3LogCompositeMaterials = ue3LogCompositeMaterialsObject().get();
+    if (o.ue3LogCompositeMaterials && (!wasLogging || m_ue3CompositeLogGeneration != clearGeneration)) {
+      m_ue3CompositeLogGeneration = clearGeneration;
+      m_ue3CompositeRequests.clear();
+      for (auto& [hash, state] : m_ue3CompositeMaterials) {
+        state.candidateChecked = false;
+        state.loggedRefusal = kEmptyHash;
+      }
+    }
+
     o.ue3FlowLayers = ue3FlowLayersObject().get() && o.ue3EngineMode;
     o.ue3FlowLayerStrength = ue3FlowLayerStrengthObject().get();
     o.ue3FlowLayerRoughness = ue3FlowLayerRoughnessObject().get();
@@ -638,7 +652,7 @@ namespace dxvk {
     ScopedCpuProfileZoneN("Process Vertices");
     DxvkBufferSlice streamCopies[caps::MaxStreams] {};
 
-    m_ue3FlowSecondaryTexcoords = RasterBuffer();
+    m_ue3SecondaryTexcoords = RasterBuffer();
 
     // Process vertex buffers from CPU
     for (const auto& element : d3d9State().vertexDecl->GetElements()) {
@@ -699,19 +713,21 @@ namespace dxvk {
         return streamCopies[element.Stream];
       };
 
-      // Keeps a flow layer's second UV set as half2 in a 32 bit element, which is how the geometry's color0 slot carries it.
-      // validateVertexRange skips this element, since getTargetBuffer does not select it, so its range is checked here.
-      if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == m_ue3FlowSecondaryTexcoordSet &&
-          element.Type != D3DDECLTYPE_D3DCOLOR && !m_ue3FlowSecondaryTexcoords.defined() &&
+      // validateVertexRange only checks elements selected by getTargetBuffer.
+      // The second UV set also needs a readable range for the geometry hash.
+      if (element.Usage == D3DDECLUSAGE_TEXCOORD && element.UsageIndex == m_ue3SecondaryTexcoordSet &&
+          element.Type != D3DDECLTYPE_D3DCOLOR && !m_ue3SecondaryTexcoords.defined() && ctx.mappedSlice.mapPtr != nullptr &&
           streamStart >= 0 && uint64_t(streamStart) + numVertexBytes <= ctx.mappedSlice.length) {
         const VkFormat format = DecodeDecltype(D3DDECLTYPE(element.Type));
-        const bool halves = format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT;
-        const bool floats = format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32G32B32_SFLOAT ||
-                            format == VK_FORMAT_R32G32B32A32_SFLOAT;
-        // The color0 slot is read a 32 bit word at a time.
-        if (halves && (vertexOffset + element.Offset) % 4 == 0 && ctx.stride % 4 == 0) {
-          m_ue3FlowSecondaryTexcoords = RasterBuffer(ensureStreamCopy(), element.Offset, ctx.stride, VK_FORMAT_B8G8R8A8_UNORM);
-        } else if ((halves || floats) && ctx.mappedSlice.mapPtr != nullptr) {
+        const bool halves = (format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R16G16B16A16_SFLOAT) &&
+                            element.Offset + sizeof(uint32_t) <= ctx.stride;
+        const bool floats = (format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32G32B32_SFLOAT ||
+                             format == VK_FORMAT_R32G32B32A32_SFLOAT) && element.Offset + 2 * sizeof(float) <= ctx.stride;
+
+        // The interleaver addresses both the slice and the color0 element in whole words.
+        if (halves && (ctx.mappedSlice.offset + vertexOffset) % 4 == 0 && element.Offset % 4 == 0 && ctx.stride % 4 == 0) {
+          m_ue3SecondaryTexcoords = RasterBuffer(ensureStreamCopy(), element.Offset, ctx.stride, VK_FORMAT_B8G8R8A8_UNORM);
+        } else if (halves || floats) {
           DxvkBufferSlice packed = m_rtStagingData.alloc(CACHE_LINE_SIZE, geoData.vertexCount * sizeof(uint32_t));
           packed.buffer()->acquire(DxvkAccess::Read);
           const uint8_t* source = static_cast<const uint8_t*>(ctx.mappedSlice.mapPtr) + vertexOffset + element.Offset;
@@ -725,7 +741,7 @@ namespace dxvk {
               destination[i] = uint32_t(glm::packHalf1x16(uv[0])) | (uint32_t(glm::packHalf1x16(uv[1])) << 16);
             }
           }
-          m_ue3FlowSecondaryTexcoords = RasterBuffer(packed, 0, sizeof(uint32_t), VK_FORMAT_B8G8R8A8_UNORM);
+          m_ue3SecondaryTexcoords = RasterBuffer(packed, 0, sizeof(uint32_t), VK_FORMAT_B8G8R8A8_UNORM);
         }
       }
 
@@ -759,10 +775,11 @@ namespace dxvk {
     m_activeDrawCallState.allowMainCameraUpdate = true;
     m_activeDrawCallState.programmableVertexShaderBytecodeHash = 0;
     m_activeDrawCallState.ue3CompositeRequest = nullptr;
+    m_activeDrawCallState.ue3CompositeSecondaryTexcoordSet = UINT32_MAX;
     m_activeDrawCallState.ue3CompositeDrawStateApplied = false;
     m_activeDrawCallState.ue3PassDescription = describeUe3PassType(m_currentUe3PassType);
     m_activeDrawCallState.isUe3ForegroundDpg = m_ue3ForegroundDpgActive;
-    m_ue3FlowSecondaryTexcoordSet = UINT32_MAX;
+    m_ue3SecondaryTexcoordSet = UINT32_MAX;
 
     const bool isUe3Mode = m_frameOptions.ue3EngineMode;
     const bool effectiveUseWorldMatricesForShaders = m_frameOptions.useWorldMatricesForShaders && !isUe3Mode;
@@ -1544,7 +1561,7 @@ namespace dxvk {
     if (needVertexCapture) {
       recordUe3StaticVertexCapture(staticCapture, reusedCachedVertexCapture, geoData);
     }
-    attachUe3FlowSecondaryTexcoords(geoData);
+    attachUe3SecondaryTexcoords(geoData);
     phaseTimer.lap(RtxGpuPassTimer::CpuCounter::AppPrepCapture);
 
     m_activeDrawCallState.usesVertexShader = m_parent->UseProgrammableVS();

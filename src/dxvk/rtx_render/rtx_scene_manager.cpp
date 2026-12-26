@@ -593,11 +593,10 @@ namespace dxvk {
       // This is a geometry we've seen before, that requires updating
       //  'inOutGeometry' has valid historical data
       if (input.hashes[HashComponents::Indices] == inOutGeometry.hashes[HashComponents::Indices]) {
-        // Check if the vertex positions have changed, requiring a BVH refit. Texture coordinates live in the
-        // same vertex buffer, and the draw call cache can reuse an entry for a draw whose texture coordinates
-        // alone changed, so new ones take this path too.
+        // Both UV sets share the cached vertex buffer with positions. A change to either needs a fresh copy.
         if (input.hashes[HashComponents::VertexPosition] == inOutGeometry.hashes[HashComponents::VertexPosition]
          && input.hashes[HashComponents::VertexTexcoord] == inOutGeometry.hashes[HashComponents::VertexTexcoord]
+         && (!input.hasSecondaryTexcoords() || input.hashes.secondaryTexcoords == inOutGeometry.hashes.secondaryTexcoords)
          && input.hashes[HashComponents::VertexShader] == inOutGeometry.hashes[HashComponents::VertexShader]
          && drawCallState.getSkinningState().boneHash == inOutGeometry.lastBoneHash) {
           result = ObjectCacheState::kUpdateInstance;
@@ -2720,6 +2719,9 @@ namespace dxvk {
     preCreationHash = XXH64(&isGlassPanel, sizeof(isGlassPanel), preCreationHash);
     preCreationHash = XXH64(&glassPaneMapHash, sizeof(glassPaneMapHash), preCreationHash);
 
+    const LegacyMaterialData& legacyMaterial = drawCallState.getMaterialData();
+    Ue3CompositeMapping mapping;
+
     // For Opaque materials, fold in a bitmask of which texture slots are populated. MaterialData::getHash()
     // sums TextureRef::getImageHash() across slots, but render-target-backed TextureRefs (notably
     // TerrainBaker cascades) have a zero image hash, so two materials that differ only in cascade
@@ -2743,13 +2745,27 @@ namespace dxvk {
       texturePresenceMask |= opaqueMaterialData.getSubsurfaceRadiusTexture().isImageEmpty()          ? 0u : (1u << 11);
       preCreationHash = XXH64(&texturePresenceMask, sizeof(texturePresenceMask), preCreationHash);
 
+      mapping = legacyMaterial.computeUe3CompositeMapping(opaqueMaterialData, drawCallState.getGeometryData().hasSecondaryTexcoords());
+      if (mapping.requestedTextures) {
+        m_ue3CompositeBaker->logGameTiling(drawCallState, mapping.requestedTextures);
+      }
+
+      // The same replacement may draw with different bakes, repeats or mesh UV sets.
+      const XXH64_hash_t compositeIdentity = legacyMaterial.computeUe3CompositeIdentity();
+      if (compositeIdentity != kEmptyHash) {
+        preCreationHash = XXH64(&compositeIdentity, sizeof(compositeIdentity), preCreationHash);
+        if (legacyMaterial.ue3CompositeSecondaryUv) {
+          preCreationHash = XXH64(&mapping.secondaryUv, sizeof(mapping.secondaryUv), preCreationHash);
+        }
+      }
+
       // The game's flow layer is kept out of the material hash, and a replacement keeps its own roughness under it.
       // A replacement mesh lacks the second UV set the game's draw carries.
-      const Ue3FlowLayer& gameFlowLayer = drawCallState.getMaterialData().ue3FlowLayer;
+      const Ue3FlowLayer& gameFlowLayer = legacyMaterial.ue3FlowLayer;
       if (gameFlowLayer.isValid()) {
         preCreationHash = XXH64(&gameFlowLayer.identity, sizeof(gameFlowLayer.identity), preCreationHash);
         preCreationHash = XXH64(&renderMaterialData.m_isReplacement, sizeof(renderMaterialData.m_isReplacement), preCreationHash);
-        const bool carriesSecondaryUv = drawCallState.getGeometryData().color0IsTexcoord;
+        const bool carriesSecondaryUv = drawCallState.getGeometryData().hasSecondaryTexcoords();
         preCreationHash = XXH64(&carriesSecondaryUv, sizeof(carriesSecondaryUv), preCreationHash);
       }
     }
@@ -2902,48 +2918,15 @@ namespace dxvk {
         }
       }
 
-      // A UE3 composite's lifted mask spreads over several of its bake's repeats on the surface's texture coordinates.
-      // The bake's own textures lie over those repeats, and so does any texture a replacement reads at the game's tiling.
-      // The mask blends into an albedo that does, not into one a replacement authored over the captured coordinates.
-      // It also blends into an emissive texture that is the bake's albedo, which a replacement can emit.
       uint32_t maskLayerIndex = SURFACE_INDEX_INVALID;
-      const LegacyMaterialData& legacyMaterial = drawCallState.getMaterialData();
-      auto isBake = [](const TextureRef& texture, const TextureRef& bake) {
-        return bake.isValid() && texture.getImageHash() == bake.getImageHash();
-      };
-      uint32_t bakeTextures = 0;
-      if (isBake(opaqueMaterialData.getAlbedoOpacityTexture(), legacyMaterial.ue3CompositeAlbedo) ||
-          opaqueMaterialData.getAlbedoOpacityGameTiling()) {
-        bakeTextures |= MASK_LAYER_MATERIAL_BAKE_ALBEDO;
+      if (mapping.maskedTextures && RtxOptions::useWhiteMaterialMode()) {
+        mapping.maskedTextures &= ~MASK_LAYER_MATERIAL_BAKE_ALBEDO;
       }
-      const bool emitsAlbedoBake = isBake(opaqueMaterialData.getEmissiveColorTexture(), legacyMaterial.ue3CompositeAlbedo);
-      if (emitsAlbedoBake || isBake(opaqueMaterialData.getEmissiveColorTexture(), legacyMaterial.ue3CompositeEmissive) ||
-          opaqueMaterialData.getEmissiveColorGameTiling()) {
-        bakeTextures |= MASK_LAYER_MATERIAL_BAKE_EMISSIVE;
-      }
-      bakeTextures |= opaqueMaterialData.getNormalGameTiling() ? MASK_LAYER_MATERIAL_BAKE_NORMAL : 0;
-      bakeTextures |= opaqueMaterialData.getHeightGameTiling() ? MASK_LAYER_MATERIAL_BAKE_HEIGHT : 0;
-      bakeTextures |= opaqueMaterialData.getRoughnessGameTiling() ? MASK_LAYER_MATERIAL_BAKE_ROUGHNESS : 0;
-      bakeTextures |= opaqueMaterialData.getMetallicGameTiling() ? MASK_LAYER_MATERIAL_BAKE_METALLIC : 0;
-
-      const Vector2 surfaceRepeats = legacyMaterial.getUe3CompositeSurfaceRepeats();
-      uint32_t maskedTextures = 0;
-      if (legacyMaterial.ue3CompositeMaskedAlbedo.isValid() && legacyMaterial.ue3CompositeMask.isValid()) {
-        if (!RtxOptions::useWhiteMaterialMode()) {
-          maskedTextures |= bakeTextures & MASK_LAYER_MATERIAL_BAKE_ALBEDO;
-        }
-        if (emitsAlbedoBake) {
-          maskedTextures |= MASK_LAYER_MATERIAL_BAKE_EMISSIVE;
-        }
-      }
-      if (surfaceRepeats == Vector2(1.0f)) {
-        bakeTextures = 0;
-      }
-      if (maskedTextures || bakeTextures) {
+      if (mapping.maskedTextures || mapping.bakeTextures) {
         uint32_t maskedAlbedoTextureIndex = kSurfaceMaterialInvalidTextureIndex;
         uint32_t maskedHalfAlbedoTextureIndex = kSurfaceMaterialInvalidTextureIndex;
         uint32_t maskTextureIndex = kSurfaceMaterialInvalidTextureIndex;
-        if (maskedTextures) {
+        if (mapping.maskedTextures) {
           trackTexture(legacyMaterial.ue3CompositeMaskedAlbedo, maskedAlbedoTextureIndex, hasTexcoords, true);
           if (legacyMaterial.ue3CompositeMaskedHalfAlbedo.isValid()) {
             trackTexture(legacyMaterial.ue3CompositeMaskedHalfAlbedo, maskedHalfAlbedoTextureIndex, hasTexcoords, true);
@@ -2957,9 +2940,10 @@ namespace dxvk {
           legacyMaterial.ue3CompositeMaskTransform,
           legacyMaterial.ue3CompositeMaskChannel,
           legacyMaterial.ue3CompositeMaskIsSrgb,
-          surfaceRepeats,
-          bakeTextures,
-          maskedTextures,
+          legacyMaterial.getUe3CompositeSurfaceRepeats(),
+          mapping.bakeTextures,
+          mapping.maskedTextures,
+          mapping.secondaryUv,
         };
         if (maskLayerMaterial.validate()) {
           maskLayerIndex = m_surfaceMaterialExtensionCache.track(maskLayerMaterial);
@@ -3080,7 +3064,7 @@ namespace dxvk {
       sampleCount = 1;
       filter = lss::Mdl::Filter::mdlToVk(material.getFilterMode());
     } else {
-      if (gameLayer.readsSecondaryUv() && !drawCallState.getGeometryData().color0IsTexcoord) {
+      if (gameLayer.readsSecondaryUv() && !drawCallState.getGeometryData().hasSecondaryTexcoords()) {
         return std::nullopt;
       }
       // The game layer's transforms are relative to the draw's texture coordinates, which a replacement's own texture

@@ -500,7 +500,7 @@ struct RtSurface {
   bool isMotionBlurMaskOut = false;
   bool skipSurfaceInteractionSpritesheetAdjustment = false;
   bool cullBackfacesInShadows = false;
-  // Is set when the color0 buffer holds a second UV set rather than a vertex colour (RasterGeometry::color0IsTexcoord).
+  // Is set when the color0 buffer holds a second UV set rather than a vertex colour.
   bool color0IsTexcoord = false;
   AlphaBlendDissolve alphaBlendDissolve = AlphaBlendDissolve::None;
   // Set on view-model instances, which the view-model perspective correction shrinks around the camera.
@@ -1770,16 +1770,9 @@ private:
   XXH64_hash_t m_cachedHash;
 };
 
-// Describes a mask a UE3 composite bake (rtx.ue3CompositeMaterialTextures) leaves out of its repeat.
-// The surface's texture coordinates span surfaceRepeats of the bake's repeats per unit, as a capture lays them out,
-// so the textures bakeTextures names (MASK_LAYER_MATERIAL_BAKE_*) are read at that multiple of them: the bake's own,
-// and those a replacement reads at the game's tiling.
-// The textures maskedTextures names blend towards the bake rendered with the mask at 1,
-// by one channel of the mask read at its own tiling.
-// For a quadratic mask they interpolate through the bake with the mask at 1/2 as well.
-// They are the albedo where it is the bake's or one read at the game's tiling,
-// and the emissive texture where it is the bake's albedo.
-// A surface the mask blends into neither has invalid mask texture indices.
+// Describes the layer read separately from a UE3 composite bake. See "Game tiling" in UE3Compatibility.md.
+// bakeTextures selects maps at the game's tiling. maskedTextures selects where the layer contributes colour.
+// A replacement can use the UV mapping without either of the layer's textures.
 struct RtMaskLayerMaterial {
   RtMaskLayerMaterial(
     const uint32_t maskedAlbedoTextureIndex,
@@ -1790,13 +1783,15 @@ struct RtMaskLayerMaterial {
     const bool maskIsSrgb,
     const Vector2& surfaceRepeats,
     const uint32_t bakeTextures,
-    const uint32_t maskedTextures)
+    const uint32_t maskedTextures,
+    const bool secondaryUv = false)
     : m_maskedAlbedoTextureIndex { maskedAlbedoTextureIndex },
       m_maskedHalfAlbedoTextureIndex { maskedHalfAlbedoTextureIndex },
       m_maskTextureIndex { maskTextureIndex },
       m_maskTransform { maskTransform },
       m_maskChannel { maskChannel & MASK_LAYER_MATERIAL_CHANNEL_MASK },
-      m_maskIsSrgb { maskIsSrgb ? 1u : 0u },
+      m_maskFlags { (maskIsSrgb ? MASK_LAYER_MATERIAL_FLAG_SRGB : 0u) |
+                    (secondaryUv ? MASK_LAYER_MATERIAL_FLAG_SECONDARY_UV : 0u) },
       m_surfaceRepeats { surfaceRepeats },
       m_bakeTextures { bakeTextures },
       m_maskedTextures { maskedTextures } {
@@ -1818,8 +1813,7 @@ struct RtMaskLayerMaterial {
 
     // data[3]
     const bool quadratic = m_maskedHalfAlbedoTextureIndex != kSurfaceMaterialInvalidTextureIndex;
-    const uint16_t maskChannelAndFlags = uint16_t(m_maskChannel |
-                                                  (m_maskIsSrgb ? MASK_LAYER_MATERIAL_FLAG_SRGB : 0) |
+    const uint16_t maskChannelAndFlags = uint16_t(m_maskChannel | m_maskFlags |
                                                   (quadratic ? MASK_LAYER_MATERIAL_FLAG_QUADRATIC : 0));
     writeGPUHelper(data, offset, maskChannelAndFlags);
 
@@ -1880,7 +1874,7 @@ private:
       uint32_t maskTextureIndex;
       Vector4 maskTransform;
       uint32_t maskChannel;
-      uint32_t maskIsSrgb;
+      uint32_t maskFlags;
       Vector2 surfaceRepeats;
       uint32_t bakeTextures;
       uint32_t maskedTextures;
@@ -1893,7 +1887,7 @@ private:
       m_maskTextureIndex,
       m_maskTransform,
       m_maskChannel,
-      m_maskIsSrgb,
+      m_maskFlags,
       m_surfaceRepeats,
       m_bakeTextures,
       m_maskedTextures,
@@ -1907,7 +1901,7 @@ private:
   uint32_t m_maskTextureIndex;
   Vector4 m_maskTransform;
   uint32_t m_maskChannel;
-  uint32_t m_maskIsSrgb;
+  uint32_t m_maskFlags;
   Vector2 m_surfaceRepeats;
   uint32_t m_bakeTextures;
   uint32_t m_maskedTextures;
@@ -2484,8 +2478,7 @@ struct Ue3FlowLayer {
     float weight = 1.f;
     // Holds the texel channels the normal's x, y and z read.
     std::array<uint8_t, 3> components = { 0, 1, 2 };
-    // Is set when the transform maps the draw's second UV set (RasterGeometry::color0IsTexcoord) rather than the surface's
-    // texture coordinates.
+    // Is set when the transform maps the draw's second UV set.
     bool secondaryUv = false;
   };
 
@@ -2535,6 +2528,14 @@ enum class TextureFactorFade : uint8_t {
   // The first stage selects the texture alpha and the second multiplies it by the texture factor alpha:
   // opacity = texture alpha * tFactor alpha.
   ModulateTexture = 2
+};
+
+// The hit shader and opacity micromaps must agree on which textures leave the captured UVs.
+struct Ue3CompositeMapping {
+  uint32_t requestedTextures = 0;
+  uint32_t bakeTextures = 0;
+  uint32_t maskedTextures = 0;
+  bool secondaryUv = false;
 };
 
 // Note: For use with "Legacy" D3D9 material information
@@ -2687,22 +2688,22 @@ struct LegacyMaterialData {
   bool ue3CompositeCoverage = false;
   // Is set when the albedo is the material's whole emission, as an unlit material's is. The bake's identity covers it.
   bool ue3CompositeAlbedoIsEmission = false;
-  // These describe a mask the bake leaves out of its repeat. The surface blends towards the albedo baked with
-  // the mask at 1, or interpolates through the one baked at 1/2 as well for a quadratic mask. It reads one
-  // channel of the mask, a unorm view decoded when the game samples it as sRGB, through the bake UV to mask UV
-  // transform (scale U, scale V, offset U, offset V). The bake's identity covers them.
+  // The extra albedo has the lifted layer bound white. Only a quadratic mask needs the half pass.
   TextureRef ue3CompositeMaskedAlbedo;
   TextureRef ue3CompositeMaskedHalfAlbedo;
   TextureRef ue3CompositeMask;
   Vector4 ue3CompositeMaskTransform = Vector4(1.0f, 1.0f, 0.0f, 0.0f);
   uint8_t ue3CompositeMaskChannel = 0;
   bool ue3CompositeMaskIsSrgb = false;
+  // When set, ue3CompositeMaskTransform maps the second UV set into the input space of the surface transform.
+  bool ue3CompositeSecondaryUv = false;
   // Holds how many of the bake's repeats a capture bakes the mask in over along each axis.
   // Holds 0 on an axis without such a number of repeats, and on both without a lifted mask.
   Vector2i ue3CompositeMaskCaptureRepeat = Vector2i(0, 0);
 
-  // Returns how many of the bake's repeats the surface's texture coordinates span per unit, the repeats a capture bakes
-  // the mask in over.
+  Ue3CompositeMapping computeUe3CompositeMapping(const OpaqueMaterialData& material, bool hasSecondaryTexcoords) const;
+
+  // Returns the number of bake repeats spanned by one unit of captured UVs.
   // Returns 1 on both axes when a capture cannot bake the mask in.
   Vector2 getUe3CompositeSurfaceRepeats() const {
     const Vector2i& repeat = ue3CompositeMaskCaptureRepeat;
@@ -2710,6 +2711,20 @@ struct LegacyMaterialData {
       ? Vector2(float(repeat.x), float(repeat.y))
       : Vector2(1.0f, 1.0f);
   }
+
+  // A replacement with its own albedo can still use the bake's mask.
+  // Even when the bake is skipped, its repeats can differ between draws of the same replacement.
+  XXH64_hash_t computeUe3CompositeIdentity() const {
+    if (ue3CompositeSecondaryUv) {
+      return XXH3_64bits_withSeed(&ue3CompositeMaskTransform, sizeof(ue3CompositeMaskTransform), ue3CompositeIdentity);
+    }
+    const Vector2 repeats = getUe3CompositeSurfaceRepeats();
+    if (repeats == Vector2(1.0f)) {
+      return ue3CompositeIdentity;
+    }
+    return XXH3_64bits_withSeed(&repeats, sizeof(repeats), ue3CompositeIdentity);
+  }
+
   // Returns the bake's texture that holds the material's emission, which a replacement can emit in place of its own.
   // Returns an invalid texture when the bake holds none.
   const TextureRef& getUe3CompositeEmission() const {

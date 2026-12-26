@@ -27,7 +27,7 @@
 //
 // Run as test_dxso_ue3_composite <shader.dxso> [...], it prints the composite analysis of pixel shaders
 // dumped through DXVK_SHADER_DUMP_PATH, with each layer's UV origin and tilings, the mask layers,
-// and the repeat the immediate tilings solve to, with and without the masks.
+// and the repeat the immediate tilings solve to, with and without a lifted mask.
 
 #include <algorithm>
 #include <array>
@@ -270,7 +270,7 @@ namespace {
     check(info.refusal == DxsoUe3CompositeRefusal::MaskedWithoutCoverage, "masked material without a passthrough alpha is refused");
   }
 
-  enum class MaskUse { Tint, AlsoAlpha, Squared, Cubed, Folded };
+  enum class MaskUse { Tint, AlsoAlpha, Squared, Cubed, Folded, Clamped };
 
   // Builds a ship's deck without its reflection, which is Texture2D_1 at 6x times Texture2D_0, tinted by
   // lerp(1, UniformVector_1, Texture2D_2.x) at 0.85x, plus an untinted 0.4 * UniformVector_0, all lit
@@ -303,6 +303,8 @@ namespace {
         .op2(DxsoOpcode::Mul, rd(3, MaskX), r(4, kXXXX), r(3, kXXXX));
     } else if (use == MaskUse::Folded) {
       ps.op1(DxsoOpcode::Rsq, rd(3, MaskX), r(3, kXXXX));
+    } else if (use == MaskUse::Clamped) {
+      ps.op2(DxsoOpcode::Mul, rdSat(3, MaskX), r(3, kXXXX), c(1, kXXXX));
     }
     ps.op2(DxsoOpcode::Mul, rd(1, MaskXYZ), r(1), r(2))
       .op3(DxsoOpcode::Mad, rd(2, MaskXYZ), c(2), r(1), r(1, kXYZW, kModNeg))
@@ -329,6 +331,8 @@ namespace {
           "a cubed mask is not lifted");
     check(analyzeDxsoUe3CompositeShader(buildDeck(MaskUse::Folded).view()).maskLayers.empty(),
           "a mask through rsq is not a polynomial");
+    check(analyzeDxsoUe3CompositeShader(buildDeck(MaskUse::Clamped).view()).maskLayers.empty(),
+          "a clamped mask cannot be interpolated from its endpoints");
 
     // A corridor carpet computes lerp(UniformVector_1 * Texture2D_2, UniformVector_2 * m * Texture2D_2, m)
     // with m = Texture2D_1.x at uv * UniformScalar_1 - UniformScalar_2. The mask weights the lerp and scales
@@ -385,6 +389,101 @@ namespace {
     const DxsoUe3CompositeShaderInfo emitting = analyzeDxsoUe3CompositeShader(emits.view());
     check(emitting.refusal == DxsoUe3CompositeRefusal::None && emitting.hasEmissive, "the emitting mask material bakes");
     check(emitting.maskLayers.empty(), "an emitting mask is not lifted out of a lit compile");
+  }
+
+  enum class DetailUse { Multiply, Add, Swizzle, Square, Saturate, Opacity, Emission };
+
+  // The base reads TEXCOORD1.wz. A second texture multiplies the tinted base at twice TEXCOORD1.xy.
+  DxsoTestShader buildDetail(const DetailUse use) {
+    DxsoTestShader ps(kPs30Header);
+    ps.ctab({
+        { "UniformVector_0", kFloat4, 0 },
+        { "UniformVector_1", kFloat4, 5 },
+        { "AmbientColorAndSkyFactor", kFloat4, 6 },
+        { "Texture2D_1", kSampler, 4 },
+        { "Texture2D_2", kSampler, 5 },
+      })
+      .def(1, 2.0f, 1.0f, 0.0f, 0.0f)
+      .dclInput(DxsoUsage::Texcoord, 1, 1)
+      .dclSampler(4)
+      .dclSampler(5)
+      .texld(rd(0), v(1, swz(3, 2, 2, 3)), 4)
+      .op2(DxsoOpcode::Mul, rd(1, MaskXY), v(1), c(1, kXXXX))
+      .texld(rd(2), r(1), 5);
+    if (use == DetailUse::Square) {
+      ps.op2(DxsoOpcode::Mul, rd(2, MaskXYZ), r(2), r(2));
+    }
+    ps.op2(use == DetailUse::Add ? DxsoOpcode::Add : DxsoOpcode::Mul, rd(3, MaskXYZ), r(0),
+           use == DetailUse::Swizzle ? r(2, swz(2, 1, 0, 3)) : r(2))
+      .op2(DxsoOpcode::Mul, use == DetailUse::Saturate ? rdSat(3, MaskXYZ) : rd(3, MaskXYZ), r(3), c(5))
+      .op3(DxsoOpcode::Mad, oC0(MaskXYZ), r(3), c(6), use == DetailUse::Emission ? r(2) : c(0))
+      .op1(DxsoOpcode::Mov, oC0(MaskW), use == DetailUse::Opacity ? r(2, kWWWW) : c(1, kYYYY));
+    return ps;
+  }
+
+  // Emission is independent of the RGB product on both simple lightmap paths.
+  DxsoTestShader buildLitDetail(const bool vertexLightmap, const bool add) {
+    DxsoTestShader ps(kPs30Header);
+    if (vertexLightmap) {
+      ps.ctab({ { "UniformVector_0", kFloat4, 0 }, { "Texture2D_0", kSampler, 0 }, { "Texture2D_1", kSampler, 1 } });
+    } else {
+      ps.ctab({ { "UniformVector_0", kFloat4, 0 }, { "Texture2D_0", kSampler, 0 }, { "Texture2D_1", kSampler, 1 },
+                { "LightMapTextures", kSampler, 2 }, { "LightMapScale", kFloat4, 2 } });
+    }
+    ps.def(1, 0.0001f, 1.0f, 2.0f, 0.0f)
+      .dclInput(DxsoUsage::Texcoord, 1, 0)
+      .dclInput(DxsoUsage::Texcoord, 2, 1, MaskXYZ)
+      .dclSampler(0)
+      .dclSampler(1);
+    if (!vertexLightmap) {
+      ps.dclSampler(2);
+    }
+    ps.texld(rd(0), v(0, swz(3, 2, 2, 3)), 0)
+      .op2(DxsoOpcode::Mul, rd(1, MaskXY), v(0), c(1, kZZZZ))
+      .texld(rd(2), r(1), 1)
+      .op2(add ? DxsoOpcode::Add : DxsoOpcode::Mul, rd(3, MaskXYZ), r(0), r(2));
+    if (vertexLightmap) {
+      ps.op2(DxsoOpcode::Max, rd(4, MaskXYZ), v(1, kXYZW, kModAbs), c(1, kXXXX));
+    } else {
+      ps.texld(rd(4), v(1), 2).op2(DxsoOpcode::Mul, rd(4, MaskXYZ), r(4), c(2));
+    }
+    ps.op3(DxsoOpcode::Mad, oC0(MaskXYZ), r(3), r(4), c(0))
+      .op1(DxsoOpcode::Mov, oC0(MaskW), c(1, kYYYY));
+    return ps;
+  }
+
+  void testDetail() {
+    auto ps = buildDetail(DetailUse::Multiply);
+    const auto info = analyzeDxsoUe3CompositeShader(ps.view());
+    check(info.refusal == DxsoUe3CompositeRefusal::None && info.hasEmissive, "the tinted detail bakes with separate emission");
+    check(findLayer(info, 5) && findLayer(info, 5)->diffuseFactor && info.maskLayers.empty(),
+          "the detail is an RGB factor, not a scalar mask");
+    std::array<PsSamplerUvOrigin, kDxsoMaxPsSamplers> origins;
+    analyzePsSamplerUvOrigins(ps.view(), origins);
+    check(origins[4].compU == 3 && origins[4].compV == 2 && origins[5].compU == 0 && origins[5].compV == 1 &&
+          origins[5].affineExact && origins[5].affineU.scale.imm == 2.0f && origins[5].affineV.scale.imm == 2.0f,
+          "the base and detail use disjoint lanes of one interpolant");
+
+    for (const DetailUse use : { DetailUse::Add, DetailUse::Swizzle, DetailUse::Square, DetailUse::Saturate,
+                                 DetailUse::Opacity, DetailUse::Emission }) {
+      const auto other = analyzeDxsoUe3CompositeShader(buildDetail(use).view());
+      check(findLayer(other, 5) && !findLayer(other, 5)->diffuseFactor,
+            str::format("a detail read that is not a pure RGB factor stays in the bake: ", uint32_t(use)));
+    }
+    const auto deck = analyzeDxsoUe3CompositeShader(buildDeck(MaskUse::Tint).view());
+    check(findLayer(deck, 1) && !findLayer(deck, 1)->diffuseFactor, "a separate lit colour prevents lifting the RGB product");
+
+    for (const bool vertexLightmap : { false, true }) {
+      const auto expected = vertexLightmap ? DxsoUe3CompositeLighting::SimpleVertexLightmap : DxsoUe3CompositeLighting::SimpleLightmap;
+      for (const bool add : { false, true }) {
+        const auto lit = analyzeDxsoUe3CompositeShader(buildLitDetail(vertexLightmap, add).view());
+        check(lit.refusal == DxsoUe3CompositeRefusal::None && lit.lighting == expected && lit.hasEmissive,
+              "the simple lightmap bake subtracts the constant emission");
+        const auto* pDetail = findLayer(lit, 1);
+        check(pDetail && pDetail->diffuseFactor == !add,
+              str::format("only a product can supply detail under ", describeDxsoUe3CompositeLighting(lit.lighting)));
+      }
+    }
   }
 
   void testLightingLayers() {
@@ -684,6 +783,68 @@ namespace {
     check(solveUe3CompositePeriod(nullptr, 0) == 0.0f, "no layers, no repeat");
   }
 
+  void testMaskSelection() {
+    const Ue3CompositeTiling pattern { 1.0f, 1.0f };
+    const Ue3CompositeTiling tint { 1.0f, 1.0f, true };
+    const Ue3CompositeTiling border { 0.1f, 0.1f, true };
+
+    // The colour is linear in each mask, but only the border lengthens the repeat.
+    for (const bool borderFirst : { false, true }) {
+      const auto repeat = borderFirst
+        ? solveUe3CompositeRepeat({ border, tint, pattern })
+        : solveUe3CompositeRepeat({ tint, border, pattern });
+      check(repeat.mask == (borderFirst ? 0u : 1u) && repeat.u == 1.0f && repeat.v == 1.0f,
+            "the border must lift regardless of sampler order");
+    }
+
+    // Leaving out either mask shortens the repeat. The other mask must still tile over the chosen repeat.
+    const Ue3CompositeTiling stripes { 0.25f, 1.0f, true };
+    const auto best = solveUe3CompositeRepeat({ pattern, stripes, border });
+    check(best.mask == 2u && best.u == 4.0f && best.v == 1.0f, "the smallest area wins and keeps the stripes");
+
+    const Ue3CompositeTiling vertical { 1.0f, 0.25f, true };
+    const auto tied = solveUe3CompositeRepeat({ pattern, stripes, vertical });
+    const auto reversed = solveUe3CompositeRepeat({ pattern, vertical, stripes });
+    check(tied.u == 1.0f && tied.v == 4.0f && tied.u == reversed.u && tied.v == reversed.v,
+          "equal areas must not swap the tiling axes when the samplers change order");
+
+    const auto rescued = solveUe3CompositeRepeat({ pattern, tint, { 1.37f, 1.0f, true } });
+    check(rescued.mask == 2u && rescued.u == 1.0f && rescued.v == 1.0f, "a later mask can make a bake possible");
+    check(!solveUe3CompositeRepeat({ tint, pattern }).mask, "a mask that saves no space stays in the bake");
+    check(!solveUe3CompositeRepeat({ border }).mask, "a mask cannot leave the bake empty");
+    check(!solveUe3CompositeRepeat({ pattern, { 0.25f, 0.25f } }).mask, "an ineligible layer stays in the bake");
+  }
+
+  void testMaskLighting() {
+    // A lighting-only normal map spans the same four UV units in U as the first mask.
+    // Lifting that mask would leave the final repeat unchanged at 4 by 2.
+    const Ue3CompositeTiling pattern { 1.0f, 1.0f, false, 256, 256 };
+    const Ue3CompositeTiling horizontal { 0.25f, 1.0f, true, 512, 128 };
+    const Ue3CompositeTiling vertical { 1.0f, -0.5f, true, 128, 512 };
+    const std::vector<Vector2> lighting { Vector2(0.25f, 1.0f) };
+    const auto covered = solveUe3CompositeRepeat({ pattern, horizontal, vertical }, lighting, 1024);
+    const auto reversed = solveUe3CompositeRepeat({ pattern, vertical, horizontal }, lighting, 1024);
+    check(covered.mask == 2u && reversed.mask == 1u && covered.u == 4.0f && covered.v == 1.0f &&
+          covered.neededWidth == 1024 && covered.neededHeight == 256 && !covered.lightingLeftOut,
+          "the vertical mask gives the shortest repeat after covering the normal map");
+    check(solveUe3CompositeMaskCaptureRepeat(vertical.scaleV * covered.v) == 2,
+          "the selected mask must let a replacement repeat twice in V");
+
+    // When the normal spans both masks, the baked layers alone decide which mask to lift.
+    const auto tied = solveUe3CompositeRepeat({ pattern, vertical, horizontal }, { Vector2(0.25f, 0.5f) }, 1024);
+    check(tied.mask == 2u && tied.u == 4.0f && tied.v == 2.0f, "a lighting tie must not favour the first sampler");
+
+    // At a lower cap, covering the normal map would lose detail in the pattern.
+    const auto capped = solveUe3CompositeRepeat({ pattern, horizontal, vertical }, lighting, 512);
+    check(capped.mask == 1u && capped.u == 1.0f && capped.v == 2.0f && capped.lightingLeftOut &&
+          capped.neededWidth == 256 && capped.neededHeight == 512,
+          "compare the repeats that fit without sacrificing detail to the lighting layer");
+
+    const auto single = solveUe3CompositeRepeat({ pattern, horizontal }, lighting, 1024);
+    check(single.mask == 1u && single.u == 4.0f && single.v == 1.0f,
+          "a lifted mask that fits in one final repeat still blends into a replacement albedo");
+  }
+
   void testMaskCaptureRepeat() {
     // The corridor carpet's border mask tiles 0.1 times per repeat of its 1 UV pattern.
     check(solveUe3CompositeMaskCaptureRepeat(0.1f) == 10, "a 0.1 mask repeats over 10 of the bake's repeats");
@@ -749,8 +910,8 @@ namespace {
     // Layers whose tilings are immediates solve to a repeat here. Constant tilings need the draw.
     std::vector<float> scalesU;
     std::vector<float> scalesV;
-    std::vector<float> unmaskedScalesU;
-    std::vector<float> unmaskedScalesV;
+    std::vector<Ue3CompositeTiling> tilings;
+    std::vector<uint32_t> samplers;
     bool allImmediate = true;
     for (const DxsoUe3CompositeLayer& layer : info.layers) {
       const PsSamplerUvOrigin& origin = origins[layer.sampler];
@@ -767,6 +928,7 @@ namespace {
       }
       std::cout << "   s" << uint32_t(layer.sampler) << " " << layer.name << (layer.isCube ? " cube" : "")
                 << " emissive=" << layer.emissive << " diffuse=" << layer.diffuse << " opacity=" << layer.opacity
+                << " diffuseFactor=" << layer.diffuseFactor
                 << " steersOnlyCubes=" << layer.steersOnlyCubes
                 << " origin=" << origin.originValid << " sem=" << uint32_t(origin.semanticIndex)
                 << " comps=(" << uint32_t(origin.compU) << "," << uint32_t(origin.compV) << ")"
@@ -789,14 +951,11 @@ namespace {
         allImmediate &= immediate;
         scalesU.push_back(u.immValid ? u.imm : 1.0f);
         scalesV.push_back(v.immValid ? v.imm : 1.0f);
-        if (!isMask) {
-          unmaskedScalesU.push_back(scalesU.back());
-          unmaskedScalesV.push_back(scalesV.back());
-        }
+        tilings.push_back({ scalesU.back(), scalesV.back(), isMask && reads.size() == 1 });
+        samplers.push_back(layer.sampler);
       }
     }
-    std::vector<float> coveringScalesU = scalesU;
-    std::vector<float> coveringScalesV = scalesV;
+    std::vector<Vector2> lightingScales;
     for (const DxsoUe3CompositeLightingLayer& layer : info.lightingLayers) {
       const PsSamplerUvOrigin& origin = origins[layer.sampler];
       std::cout << "   lighting s" << uint32_t(layer.sampler) << " " << layer.name
@@ -806,20 +965,22 @@ namespace {
                 << " U=[" << formatUvComponentAffine(origin.affineU) << "] V=[" << formatUvComponentAffine(origin.affineV) << "]\n";
       if (origin.affineExact && !origin.affineU.hasCross && !origin.affineV.hasCross &&
           origin.affineU.scale.constReg < 0 && origin.affineV.scale.constReg < 0) {
-        coveringScalesU.push_back(origin.affineU.scale.immValid ? origin.affineU.scale.imm : 1.0f);
-        coveringScalesV.push_back(origin.affineV.scale.immValid ? origin.affineV.scale.imm : 1.0f);
+        lightingScales.emplace_back(origin.affineU.scale.immValid ? origin.affineU.scale.imm : 1.0f,
+                                    origin.affineV.scale.immValid ? origin.affineV.scale.imm : 1.0f);
       }
     }
     if (allImmediate && !scalesU.empty()) {
       std::cout << "   repeat=(" << solveUe3CompositePeriod(scalesU.data(), uint32_t(scalesU.size())) << ","
                 << solveUe3CompositePeriod(scalesV.data(), uint32_t(scalesV.size())) << ")";
-      if (!unmaskedScalesU.empty() && unmaskedScalesU.size() < scalesU.size()) {
-        std::cout << " without masks=(" << solveUe3CompositePeriod(unmaskedScalesU.data(), uint32_t(unmaskedScalesU.size())) << ","
-                  << solveUe3CompositePeriod(unmaskedScalesV.data(), uint32_t(unmaskedScalesV.size())) << ")";
-      }
-      if (coveringScalesU.size() > scalesU.size()) {
-        std::cout << " covering lighting layers=(" << solveUe3CompositePeriod(coveringScalesU.data(), uint32_t(coveringScalesU.size())) << ","
-                  << solveUe3CompositePeriod(coveringScalesV.data(), uint32_t(coveringScalesV.size())) << ")";
+      const Ue3CompositeRepeat repeat = solveUe3CompositeRepeat(tilings, lightingScales);
+      if (repeat.mask || !lightingScales.empty()) {
+        if (repeat.mask) {
+          std::cout << " without mask s" << samplers[*repeat.mask];
+        }
+        if (!lightingScales.empty()) {
+          std::cout << (repeat.lightingLeftOut ? " excluding lighting layers" : " covering lighting layers");
+        }
+        std::cout << "=(" << repeat.u << "," << repeat.v << ")";
       }
       std::cout << "\n";
     } else if (!scalesU.empty()) {
@@ -846,6 +1007,7 @@ int main(int argc, char** argv) {
     testUnlit();
     testMasked();
     testMaskLayers();
+    testDetail();
     testLightingLayers();
     testTexcoordInColor();
     testCubeOnlyCoordinateLayers();
@@ -855,6 +1017,8 @@ int main(int argc, char** argv) {
     testLayerReadAtSeveralTilings();
     testRefusals();
     testPeriod();
+    testMaskSelection();
+    testMaskLighting();
     testMaskCaptureRepeat();
     testResolution();
   }

@@ -38,18 +38,24 @@ float maskLayerDecode(vec4 maskSample, uint channel, bool srgb)
   return saturate(mask);
 }
 
-// Returns the albedo at a mask value from the albedos baked with the mask at 0 and 1, and at 1/2 for a quadratic mask.
-// The bakes are gamma encoded as legacy albedo is, and the game computes in linear.
-vec3 maskLayerBlendAlbedo(vec3 albedo, vec3 maskedAlbedo, vec3 maskedHalfAlbedo, bool quadratic, float mask)
+// The bakes are gamma encoded. A replacement sampled through an sRGB view is already linear.
+// Blend in linear space and return the result in the input albedo's colour space.
+vec3 maskLayerBlendAlbedo(
+  vec3 albedo, vec3 maskedAlbedo, vec3 maskedHalfAlbedo, bool quadratic, float mask, bool albedoIsLinear = false)
 {
+  const vec3 base = albedoIsLinear ? albedo : gammaToLinear(albedo);
+  const vec3 full = gammaToLinear(maskedAlbedo);
+  vec3 blended;
   if (quadratic)
   {
-    // Lagrange interpolation through the bakes at 0, 1/2 and 1 is exact for a colour quadratic in the mask.
-    const vec3 interpolated = gammaToLinear(albedo) * ((1.0f - mask) * (1.0f - 2.0f * mask)) +
-                              gammaToLinear(maskedHalfAlbedo) * (4.0f * mask * (1.0f - mask)) +
-                              gammaToLinear(maskedAlbedo) * (mask * (2.0f * mask - 1.0f));
-    return linearToGamma(saturate(interpolated));
+    // Lagrange interpolation through 0, 1/2 and 1 is exact for a quadratic.
+    blended = saturate(base * ((1.0f - mask) * (1.0f - 2.0f * mask)) +
+                       gammaToLinear(maskedHalfAlbedo) * (4.0f * mask * (1.0f - mask)) +
+                       full * (mask * (2.0f * mask - 1.0f)));
   }
-
-  return linearToGamma(mix(gammaToLinear(albedo), gammaToLinear(maskedAlbedo), mask));
+  else
+  {
+    blended = mix(base, full, mask);
+  }
+  return albedoIsLinear ? blended : linearToGamma(blended);
 }

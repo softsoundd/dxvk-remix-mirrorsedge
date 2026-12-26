@@ -71,6 +71,13 @@ namespace dxvk {
   constexpr uint32_t kDxsoColorTermMaxSamplers  = 16;
   constexpr uint32_t kDxsoColorTermMaxConstRegs = 256;
 
+  // The two shader analyses and the bake vertex shader share this numbering.
+  // A ps_2_x t# register uses the upper half of the mask. A v# register uses the lower half.
+  constexpr uint32_t getDxsoColorInputBit(uint32_t reg, bool textureRegister) {
+    constexpr uint32_t kRegisterCount = 16;
+    return reg < kRegisterCount ? 1u << (reg + (textureRegister ? kRegisterCount : 0u)) : 0u;
+  }
+
   struct DxsoColorTermInputs {
     // samplers whose samples are a lightmap factor
     uint32_t                                 lightmapSamplerMask = 0;

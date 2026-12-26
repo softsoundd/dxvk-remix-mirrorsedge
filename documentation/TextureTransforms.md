@@ -39,7 +39,10 @@ See [Flow layers](UE3Compatibility.md#flow-layers) for how the layers combine an
 
 ### Game tiling
 
-On a UE3 composite whose capture spreads the game's mask over several repeats of its material, `AperturePBR_Opacity`'s `*_game_tiling` switches read a map once per repeat of the game's material, instead of once over the captured UVs, on top of the material's own transform.
+On a UE3 composite, each `*_game_tiling` switch in `AperturePBR_Opacity` affects only its own map.
+Under a lifted mask, it multiplies the transformed UVs by the number of bake repeats in the capture.
+For independently mapped detail, it uses the game's second UV set, scale and offset, then applies the material's transform.
+The other maps stay on the captured UVs.
 See [Game tiling](UE3Compatibility.md#game-tiling).
 
 ### How the controls combine
@@ -97,7 +100,8 @@ They do not work on:
 4. `concept/surface/surface_interaction.slangh` multiplies each vertex's `(u, v, 1, 1)` by that matrix before generating the tangent basis and texture gradients.
    Sprite sheet frame selection runs afterwards.
 
-All texture transform math runs on the CPU. The ray tracing shaders only see the resulting texture matrix, which they already support for game-driven texture transforms.
+The CPU composes the texture matrix. A composite with two UV sets also supplies the second mapping relative to the first.
+Applying that mapping before the same matrix gives both sets the authored transform and scroll exactly once.
 
 ### Transform math
 

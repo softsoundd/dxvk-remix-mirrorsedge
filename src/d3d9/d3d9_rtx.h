@@ -1482,12 +1482,20 @@ namespace dxvk {
     bool resolveUe3VsAffineTerm(const UvAffineTerm& term, float identity, float& outValue) const;
     // Which IA texcoord set feeds components compU and compV of a vertex shader's output register, traced once per shader.
     const Ue3VsTexcoordTraceEntry* getOrTraceUe3VsTexcoord(const D3D9CommonShader* vs, uint32_t outputReg, uint8_t compU, uint8_t compV);
+    const Ue3VsTexcoordTraceEntry* traceUe3SecondaryUv(const PsSamplerUvOrigin& origin);
+    bool resolveUe3VertexUvTransform(const Ue3VsTexcoordTraceEntry& trace, Vector4& transform) const;
     void resolveUe3Texcoords(Ue3TextureState& ue3, uint32_t firstStage, uint32_t stageStateIdx, uint32_t& texcoordIdx, uint32_t& iaTexcoordIdx);
     // Is set by resolveUe3Texcoords for the draw being prepared.
     Ue3UvFacts m_ue3UvFacts;
 
+    // Composite and flow layers share one additional IA texcoord set. UINT32_MAX means neither requested it.
+    uint32_t m_ue3SecondaryTexcoordSet = UINT32_MAX;
+    RasterBuffer m_ue3SecondaryTexcoords;
+    // Carries the set as half2 in the geometry's color0 slot once vertex capture has finished with it.
+    void attachUe3SecondaryTexcoords(RasterGeometry& geoData);
+
     // The members below implement rtx.ue3CompositeMaterialTextures. See "Composite materials" in UE3Compatibility.md.
-    // Returns the stage whose UV set the surface reads, which is a tagged composite's diffuse layers' or the pick's.
+    // Returns the diffuse stage that supplies the bake's UVs, or the albedo pick for an untagged draw.
     uint32_t selectUe3CompositeUvStage(const Ue3TextureState& ue3, uint32_t pickStage);
     bool isUe3CompositeTagged(const fast_unordered_set& tags, const Ue3TextureState& ue3);
     // Returns true when the draw renders from a bake.
@@ -1496,12 +1504,11 @@ namespace dxvk {
     bool m_ue3CompositeTagged = false;
     const DxsoUe3CompositeShaderInfo& getOrAnalyzeUe3CompositeShader(XXH64_hash_t psHash, const D3D9CommonShader* pixelShader);
     // Returns nullptr when the draw can be baked.
-    // Returns the kind of reason it cannot otherwise, which `refusal` spells out when `describe` is set.
-    // `describe` also fills the domain's description. Only the log and a new request read either.
-    // `materialLightingScales` are the material's recorded lighting-only layer tilings (Ue3CompositeMaterialState).
+    // Returns a short refusal reason otherwise.
+    // Set `describe` to format the layers or the full refusal reason for the log.
     const char* solveUe3CompositeDomain(const Ue3TextureState& ue3, const DxsoUe3CompositeShaderInfo& info, uint32_t texcoordIdx,
-                                        const std::vector<Vector2>& materialLightingScales, bool describe,
-                                        Ue3CompositeDomain& domain, std::string& refusal) const;
+                                        Ue3CompositeMaterialState& state, bool describe,
+                                        Ue3CompositeDomain& domain, std::string& refusal);
     std::shared_ptr<const Ue3CompositeBakeRequest> buildUe3CompositeRequest(const Ue3TextureState& ue3,
                                                                             const DxsoUe3CompositeShaderInfo& info,
                                                                             const Ue3CompositeDomain& domain,
@@ -1514,20 +1521,13 @@ namespace dxvk {
     fast_unordered_cache<std::shared_ptr<const Ue3CompositeBakeRequest>> m_ue3CompositeRequests;
     fast_unordered_cache<Rc<DxvkShader>> m_ue3CompositeVertexShaders;
     fast_unordered_cache<Ue3CompositeMaterialState> m_ue3CompositeMaterials;
+    uint32_t m_ue3CompositeLogGeneration = 0;
 
     // The members below implement rtx.d3d9.ue3FlowLayers. See "Flow layers" in UE3Compatibility.md.
     const DxsoUe3FlowShaderInfo& getOrAnalyzeUe3FlowShader(XXH64_hash_t psHash, const D3D9CommonShader* pixelShader);
-    // Attaches the draw's flow layer to its material data. `compositePeriod` is the span of the interpolant that one unit
-    // of the surface's texture coordinates covers while it renders a bake (Ue3CompositeDomain::surfacePeriod), or null
-    // when it renders no bake.
+    // Places the flow layer over Ue3CompositeDomain::surfacePeriod when the draw renders a bake.
+    // A null period places it over the original surface UVs.
     void resolveUe3FlowLayers(const Ue3TextureState& ue3, const Vector2* compositePeriod);
-    // Is the IA texcoord set the draw's flow layer reads besides the surface's own, or UINT32_MAX.
-    // resolveUe3FlowLayers decides it from the shaders alone, so a geometry carries the set from its first draw.
-    uint32_t m_ue3FlowSecondaryTexcoordSet = UINT32_MAX;
-    // Holds that set as half2 in a 32 bit element, which processVertices finds in the draw's streams.
-    RasterBuffer m_ue3FlowSecondaryTexcoords;
-    // Carries the set in the geometry's color0 slot, after the vertex capture has settled what color0 holds.
-    void attachUe3FlowSecondaryTexcoords(RasterGeometry& geoData);
     bool isUe3FlowLayerExcluded(const LegacyMaterialData& material) const;
     // Returns the draw's flow layer analysis when a composite bake binds the layer's samples flat, since they scroll over the
     // bake instead, or null when the bake renders them as the game does.

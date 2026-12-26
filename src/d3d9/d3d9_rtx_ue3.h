@@ -552,8 +552,9 @@ namespace dxvk {
   struct Ue3GeometryMemoEntry {
     std::atomic<bool> hashesReady { false };
     std::atomic<bool> aabbReady { false };
-    // per-component hashes; the VertexShader slot is intentionally left empty
+    // The VertexShader slot stays empty because it is recomputed per draw.
     std::array<XXH64_hash_t, size_t(HashComponents::Count)> componentHashes = {};
+    XXH64_hash_t secondaryTexcoords = kEmptyHash;
     AxisAlignedBoundingBox boundingBox;
     uint32_t lastFrameTouched = 0;
   };
@@ -662,8 +663,8 @@ namespace dxvk {
     // Is the resolution the finest layer needs, before rtx.d3d9.ue3CompositeMaxResolution caps it.
     uint32_t neededWidth = 0;
     uint32_t neededHeight = 0;
-    // Maps mesh UV to bake UV.
-    Matrix4 transform;
+    // Maps mesh UV to bake UV as (scale U, scale V, offset U, offset V).
+    Vector4 transform = Vector4(1.0f, 1.0f, 0.0f, 0.0f);
     // Is set for two or more colour layers at different tilings, which no single picked texture can stand in for.
     bool layered = false;
     // Is set when the bake keeps its emission as the surface's emissive texture, which needs rtx.d3d9.ue3CompositeEmission.
@@ -683,8 +684,7 @@ namespace dxvk {
     std::vector<AveragedLanes> averagedLanes;
     // Holds a bit for each sampler the bake averages.
     uint32_t averagedSamplerMask = 0;
-    // Describes a mask layer the repeat leaves out because its tiling would lengthen it. See "Masks" in
-    // UE3Compatibility.md.
+    // Describes the layer read separately at the hit. See "Masks" and "Game tiling" in UE3Compatibility.md.
     struct LiftedMask {
       uint8_t stage = 0;
       uint8_t channel = 0;
@@ -699,6 +699,10 @@ namespace dxvk {
     };
     std::optional<LiftedMask> mask;
 
+    // An independent mapping uses the second mesh UV set. Its lifted layer, if any, is an RGB factor.
+    uint32_t secondaryTexcoordSet = UINT32_MAX;
+    Vector4 secondaryTransform = Vector4(0.0f);
+
     // Returns how many of the bake's repeats the surface's texture coordinates span per unit while it renders the bake.
     // These are the repeats a capture lays a lifted mask out over, so the capture and anything authored over it share the
     // surface's texture coordinates. See "Masks" in UE3Compatibility.md.
@@ -712,15 +716,10 @@ namespace dxvk {
     Vector2 surfacePeriod() const {
       return period * surfaceRepeats();
     }
-    // Maps mesh UV to the surface's texture coordinates while it renders the bake.
-    Matrix4 surfaceTransform() const {
+    // The capture repeats divide both the vertex shader's scale and its offset.
+    Vector4 surfaceTransform() const {
       const Vector2 repeats = surfaceRepeats();
-      Matrix4 result = transform;
-      for (Vector4& column : result.data) {
-        column.x /= repeats.x;
-        column.y /= repeats.y;
-      }
-      return result;
+      return transform / Vector4(repeats.x, repeats.y, repeats.x, repeats.y);
     }
     // Lists the absolute tilings of the draw's lighting-only layers, such as normal maps, on the surface's UV set.
     std::vector<Vector2> lightingScales;
@@ -738,6 +737,8 @@ namespace dxvk {
     // Holds the lighting-only layer tilings any compile of the material has drawn with. Every compile extends its
     // repeat by them, because the simple lightmap compiles strip the normal map that the directional ones sample.
     std::vector<Vector2> lightingScales;
+    // Bound the number of surface extensions a panner on a separate UV set can create.
+    std::vector<XXH64_hash_t> secondaryMappings;
     // Is set once an animating input has changed the constants too often to bake each set of values.
     // The material bakes live from then on, re-rendering its bake every frame.
     bool live = false;
@@ -754,12 +755,10 @@ namespace dxvk {
     // cannot show either. The material renders its albedo pick from then on.
     bool refused = false;
 
-    // These hold the texture coordinates of the material's first bake (Ue3CompositeDomain::surfacePeriod and
-    // surfaceTransform), which its flow layer and any replacement are placed in. A material drawn with others too is
-    // warned about once.
+    // The flow layer reads the current draw's period. A change in mapping under one material hash warns once.
     bool hasDomain = false;
     Vector2 surfacePeriod = Vector2(1.0f, 1.0f);
-    Matrix4 surfaceTransform;
+    Vector4 surfaceTransform = Vector4(1.0f, 1.0f, 0.0f, 0.0f);
     bool domainConflictWarned = false;
 
     // Untagged materials are checked for the candidate log once.

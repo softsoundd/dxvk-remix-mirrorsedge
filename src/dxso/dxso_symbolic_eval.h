@@ -111,9 +111,12 @@ namespace dxvk {
       // A ps_3_0 input register (v#) whose components become VertexColor symbols rather than
       // interpolants, or -1.
       int32_t vertexColorInputRegister = -1;
-      // Treat min and max against a literal bound outside [0, 1] as the identity, as _sat already is:
-      // such a clamp leaves an opacity or a colour within that range unchanged.
+      // Ignore min and max against literal bounds that leave values in [0, 1] unchanged.
       bool rangeClampsAreIdentity = false;
+      // A composite proof must see clamps that can change when a sample is bound black or white.
+      bool preserveSaturate = false;
+      // Marks vertex lightmap inputs using DxsoColorTermResult::interpolantFactorInputs.
+      uint32_t lightingInputMask = 0;
       // Lists the samplers whose samples count as modulators, as material parameters do. They are never folded
       // into an atom and are recorded in every atom computed from them, so a proof sees everywhere they reach.
       uint32_t modulatorSamplerMask = 0;

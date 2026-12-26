@@ -86,9 +86,10 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 #define MASK_LAYER_MATERIAL_FLAG_SRGB (1 << 2)
 // Is set when the colour is quadratic in the mask, so the surface interpolates through the bake at 1/2.
 #define MASK_LAYER_MATERIAL_FLAG_QUADRATIC (1 << 3)
+// The layer multiplies RGB on the mesh's second UV set instead of blending by one channel on the first.
+#define MASK_LAYER_MATERIAL_FLAG_SECONDARY_UV (1 << 4)
 
-// MaskLayerMaterial::bakeTextures holds a bit for each of the surface's textures read at MaskLayerMaterial::surfaceRepeats:
-// the bake's own, and those a replacement reads at the game's tiling.
+// MaskLayerMaterial::bakeTextures selects reads at the game's tiling, either a repeat or an independent UV mapping.
 // MaskLayerMaterial::maskedTextures holds the albedo's and emissive texture's bits when the mask blends into them.
 #define MASK_LAYER_MATERIAL_BAKE_ALBEDO (1 << 0)
 #define MASK_LAYER_MATERIAL_BAKE_NORMAL (1 << 1)

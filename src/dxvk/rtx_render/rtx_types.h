@@ -455,9 +455,8 @@ struct RasterGeometry {
   RasterBuffer particlePickingBuffer;
   uint16_t particlePickingPrimitivesPerParticle = 0;
 
-  // Is set when color0Buffer holds a second UV set as half2 (u, v) rather than a vertex colour, for a UE3 flow layer that
-  // reads it (rtx.d3d9.ue3FlowLayers).
-  bool color0IsTexcoord = false;
+  // Names the IA texcoord set carried as half2 in color0Buffer.
+  uint32_t secondaryTexcoordSet = UINT32_MAX;
 
   RasterBuffer positionBuffer;
   RasterBuffer normalBuffer;
@@ -488,6 +487,20 @@ struct RasterGeometry {
 
   const XXH64_hash_t getHashForRule(const HashRule& rule) const {
     return hashes.getHashForRule(rule);
+  }
+
+  bool hasSecondaryTexcoords() const {
+    return secondaryTexcoordSet != UINT32_MAX;
+  }
+
+  // Two draws of the same asset can differ only in the coordinates of a detail or flow layer.
+  XXH64_hash_t computeRenderGeometryHash() const {
+    const XXH64_hash_t geometry = getHashForRule<rules::FullGeometryHash>();
+    if (!hasSecondaryTexcoords()) {
+      return geometry;
+    }
+    const uint64_t secondary[] = { secondaryTexcoordSet, hashes.secondaryTexcoords };
+    return XXH3_64bits_withSeed(secondary, sizeof(secondary), geometry);
   }
 
   const XXH64_hash_t getHashForRuleLegacy(const HashRule& rule) const {
@@ -1026,6 +1039,12 @@ struct DrawCallState {
   // null unless the material is tagged and can be baked. Baking needs the draw's own state bound, which only
   // draws that request it (PrepareDrawFlag::ApplyDrawState) have.
   std::shared_ptr<const Ue3CompositeBakeRequest> ue3CompositeRequest;
+  // Draws sharing a pixel shader bake can have different vertex shader UV scales and offsets.
+  // The pick keeps its own mapping until the bake is ready.
+  Vector4 ue3CompositeSurfaceTransform = Vector4(1.0f, 1.0f, 0.0f, 0.0f);
+  // The requested set can differ from the one carried by the mesh if a flow layer needs another stream.
+  uint32_t ue3CompositeSecondaryTexcoordSet = UINT32_MAX;
+  Vector4 ue3CompositeSecondaryTransform = Vector4(0.0f);
   bool ue3CompositeDrawStateApplied = false;
 
   void setupCategoriesForTexture();

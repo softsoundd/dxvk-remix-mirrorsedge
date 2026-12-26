@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -37,6 +38,7 @@
 #include "d3d9_sampler.h"
 #include "d3d9_texture.h"
 #include "d3d9_util.h"
+#include "../dxso/dxso_color_terms.h"
 #include "../dxso/dxso_ue3_composite.h"
 #include "../dxso/dxso_util.h"
 #include "../dxvk/dxvk_scoped_annotation.h"
@@ -50,8 +52,6 @@ namespace dxvk {
 
     // A material drawn with more distinct values of its constants than this is taken to be animating one of them.
     constexpr uint32_t kUe3CompositeMaxConstantSetsPerMaterial = 8;
-
-    constexpr uint32_t kUe3CompositeMinResolution = 64;
 
     // The request map is rebuilt on demand, so it is simply dropped when it grows past this.
     constexpr size_t kUe3CompositeMaxRequests = 4096;
@@ -239,14 +239,13 @@ namespace dxvk {
       return reads;
     }
 
-    // `inputMask` has the bit layout of DxsoColorTermResult::interpolantFactorInputs, where a ps_2_x t#
-    // register's number is its TEXCOORD index.
+    // A ps_2_x t# register's number is its TEXCOORD index.
     bool readsVertexLightmap(const uint32_t inputMask, const DxsoIsgnEntry& element) {
-      if (element.regNumber < 16 && ((inputMask >> element.regNumber) & 1u) != 0) {
-        return true;
+      uint32_t bits = getDxsoColorInputBit(element.regNumber, false);
+      if (element.semantic.usage == DxsoUsage::Texcoord) {
+        bits |= getDxsoColorInputBit(element.semantic.usageIndex, true);
       }
-      return element.semantic.usage == DxsoUsage::Texcoord && element.semantic.usageIndex < 16 &&
-             ((inputMask >> (16 + element.semantic.usageIndex)) & 1u) != 0;
+      return (inputMask & bits) != 0;
     }
 
     const char* describeBlendFactor(const DWORD factor) {
@@ -324,8 +323,8 @@ namespace dxvk {
   }
 
   const char* D3D9Rtx::solveUe3CompositeDomain(const Ue3TextureState& ue3, const DxsoUe3CompositeShaderInfo& info,
-                                               const uint32_t texcoordIdx, const std::vector<Vector2>& materialLightingScales,
-                                               const bool describe, Ue3CompositeDomain& domain, std::string& refusal) const {
+                                               const uint32_t texcoordIdx, Ue3CompositeMaterialState& state,
+                                               const bool describe, Ue3CompositeDomain& domain, std::string& refusal) {
     auto refuse = [&](const char* reason, const auto&... details) -> const char* {
       if (describe) {
         if constexpr (sizeof...(details) == 0) {
@@ -386,10 +385,7 @@ namespace dxvk {
     std::vector<TextureRecord> textureRecords;
 
     const PsSamplerTexcoordEntry& entry = *ue3.inferredPsEntry;
-    std::vector<float> scalesU;
-    std::vector<float> scalesV;
-    std::vector<float> texelsU;
-    std::vector<float> texelsV;
+    std::vector<Ue3CompositeTiling> layerTilings;
     std::vector<Vector2> colorScales;
     bool emissionLeftOut = false;
     std::string description;
@@ -399,20 +395,64 @@ namespace dxvk {
       }
     };
 
-    // Holds back the first mask layer on the surface's UV set until it is known whether leaving it out shortens the repeat.
+    // The surface also needs the sign and offset that do not affect the repeat.
     struct MaskCandidate {
-      uint8_t stage;
-      uint8_t channel;
-      uint8_t degree;
-      float scaleU;
-      float scaleV;
-      float offsetU;
-      float offsetV;
-      float texelsU;
-      float texelsV;
+      Vector4 tiling;
+      DxsoUe3CompositeMaskLayer layer;
+      size_t index;
       size_t descriptionEnd;
     };
-    std::optional<MaskCandidate> maskCandidate;
+    std::vector<MaskCandidate> maskCandidates;
+
+    auto wraps = [&](const uint32_t stage) {
+      return d3d9State().samplerStates[stage][D3DSAMP_ADDRESSU] == D3DTADDRESS_WRAP &&
+             d3d9State().samplerStates[stage][D3DSAMP_ADDRESSV] == D3DTADDRESS_WRAP;
+    };
+    auto sharesSurfaceLanes = [&](const PsSamplerUvOrigin& origin) {
+      return origin.semanticIndex == texcoordIdx &&
+             (origin.compU == m_texcoordCompU || origin.compU == m_texcoordCompV ||
+              origin.compV == m_texcoordCompU || origin.compV == m_texcoordCompV);
+    };
+    auto resolveTiling = [&](const PsSamplerUvOrigin& read, Vector4& tiling) {
+      return resolveUe3PsAffineTerm(read.affineU.scale, 1.0f, tiling.x) &&
+             resolveUe3PsAffineTerm(read.affineV.scale, 1.0f, tiling.y) &&
+             resolveUe3PsAffineTerm(read.affineU.offset, 0.0f, tiling.z) &&
+             resolveUe3PsAffineTerm(read.affineV.offset, 0.0f, tiling.w);
+    };
+
+    // A secondary layer has no period in the surface's UVs. Trace the vertex input instead.
+    // Only one such mapping can drive Game Tiling, even when several samplers use it.
+    uint32_t secondarySet = UINT32_MAX;
+    Vector4 secondaryTransform(0.0f);
+    bool conflictingMappings = false;
+    bool secondaryLighting = false;
+    std::optional<uint8_t> detailStage;
+    size_t detailDescriptionEnd = 0;
+    auto resolveSecondary = [&](const PsSamplerUvOrigin& origin, const uint32_t stage) {
+      if (blended || info.hasTexkill || !wraps(stage) || sharesSurfaceLanes(origin) ||
+          !origin.sitesAgree || origin.invalidSiteCount || origin.preferredHighestFrequencySite ||
+          origin.compU == origin.compV || origin.affineU.hasCross || origin.affineV.hasCross) {
+        return false;
+      }
+      const auto* pTrace = traceUe3SecondaryUv(origin);
+      Vector4 vertex;
+      Vector4 pixel;
+      if (pTrace == nullptr || !resolveUe3VertexUvTransform(*pTrace, vertex) || !resolveTiling(origin, pixel)) {
+        return false;
+      }
+      const Vector4 transform(vertex.x * pixel.x, vertex.y * pixel.y,
+                              vertex.z * pixel.x + pixel.z, vertex.w * pixel.y + pixel.w);
+      if (!std::isfinite(transform.x) || !std::isfinite(transform.y) || !std::isfinite(transform.z) || !std::isfinite(transform.w) ||
+          transform.x == 0.0f || transform.y == 0.0f) {
+        return false;
+      }
+      if (secondarySet != UINT32_MAX && (secondarySet != pTrace->iaTexcoordIndex || secondaryTransform != transform)) {
+        return false;
+      }
+      secondarySet = pTrace->iaTexcoordIndex;
+      secondaryTransform = transform;
+      return true;
+    };
 
     for (const DxsoUe3CompositeLayer& layer : info.layers) {
       const uint32_t stage = layer.sampler;
@@ -452,19 +492,11 @@ namespace dxvk {
       const bool readsSurfaceUvSet =
         !reads.empty() && origin.semanticIndex == texcoordIdx &&
         origin.compU == m_texcoordCompU && origin.compV == m_texcoordCompV;
-      const bool sharesSurfaceLanes =
-        origin.semanticIndex == texcoordIdx &&
-        (origin.compU == m_texcoordCompU || origin.compU == m_texcoordCompV ||
-         origin.compV == m_texcoordCompU || origin.compV == m_texcoordCompV);
       const bool emits = layer.emissive && info.lighting != DxsoUe3CompositeLighting::Unlit;
-      if (!readsSurfaceUvSet && !reads.empty() && !sharesSurfaceLanes &&
+      if (!readsSurfaceUvSet && !reads.empty() && !sharesSurfaceLanes(origin) &&
           (layer.contributesColor() || layer.steersOnlyCubes) && !layer.opacity) {
-        // A layer on the mesh's other UV channel has no one place in a repeat of this one, so the bake
-        // samples it at its average, through a ramp too steep for its mips. Its emission is left out
-        // rather than glowing evenly. It is the same in both passes, so it cancels out of the albedo.
-        // A layer that only bends a cube map lookup, such as a detail normal map, is averaged as well,
-        // since the bake looks the cube map up face-on anyway.
-        // The ramp only averages a texture, so colour math on the channel's coordinate itself is refused.
+        // The fallback bake averages texture reads on other UVs. Its steep ramp cannot stand in for a
+        // coordinate used directly in colour arithmetic. See "Independent UV sets" in UE3Compatibility.md.
         const uint8_t averagedLanes = uint8_t((1u << (origin.compU & 3u)) | (1u << (origin.compV & 3u)));
         if (origin.semanticIndex < info.colorTexcoordLanes.size() &&
             (info.colorTexcoordLanes[origin.semanticIndex] & averagedLanes)) {
@@ -475,11 +507,22 @@ namespace dxvk {
         domain.averagedLanes.push_back({ origin.semanticIndex, origin.compU, origin.compV });
         domain.averagedSamplerMask |= 1u << stage;
         emissionLeftOut |= emits;
-        const char* treatment = layer.emissive && !layer.diffuse
+        const char* pTreatment = emits && !layer.diffuse
           ? "emission left out"
           : emits ? "averaged, emission left out" : "averaged";
         describeLayer("s", stage, " ", layer.name, " ", desc->Width, "x", desc->Height, " ", roles, " on another UV set (",
-                      treatment, ")");
+                      pTreatment, ")");
+
+        // A second diffuse read can disagree with the factor's mapping even when it is not itself a factor.
+        if (layer.diffuse) {
+          if (!resolveSecondary(origin, stage)) {
+            conflictingMappings = true;
+          } else if (layer.diffuseFactor && getRemixSampleView(texture, false) != nullptr) {
+            conflictingMappings |= detailStage.has_value();
+            detailStage = layer.sampler;
+            detailDescriptionEnd = description.size();
+          }
+        }
         continue;
       }
       if (!readsSurfaceUvSet && !origin.originValid && emits && !layer.diffuse && !layer.opacity) {
@@ -508,11 +551,8 @@ namespace dxvk {
           return refuse("layer tiling", "layer s", stage, " (", layer.name,
                         ") is not an exact axis-aligned tiling of the surface's UV set");
         }
-        Vector4 tiling(1.0f, 1.0f, 0.0f, 0.0f);
-        if (!resolveUe3PsAffineTerm(read->affineU.scale, 1.0f, tiling.x) ||
-            !resolveUe3PsAffineTerm(read->affineV.scale, 1.0f, tiling.y) ||
-            !resolveUe3PsAffineTerm(read->affineU.offset, 0.0f, tiling.z) ||
-            !resolveUe3PsAffineTerm(read->affineV.offset, 0.0f, tiling.w)) {
+        Vector4 tiling;
+        if (!resolveTiling(*read, tiling)) {
           return refuse("layer tiling constants", "layer s", stage, " (", layer.name,
                         ")'s tiling does not resolve against the draw's constants");
         }
@@ -524,36 +564,23 @@ namespace dxvk {
       // micromaps read only the baked one.
       const auto mask = std::find_if(info.maskLayers.begin(), info.maskLayers.end(),
                                      [&](const DxsoUe3CompositeMaskLayer& m) { return m.sampler == stage; });
-      const bool maskWraps = d3d9State().samplerStates[stage][D3DSAMP_ADDRESSU] == D3DTADDRESS_WRAP &&
-                             d3d9State().samplerStates[stage][D3DSAMP_ADDRESSV] == D3DTADDRESS_WRAP;
-      if (mask != info.maskLayers.end() && maskWraps && !blended && !maskCandidate.has_value() &&
-          tilings.size() == 1 && getRemixSampleView(texture, false) != nullptr) {
-        const Vector4& tiling = tilings.front();
-        colorScales.push_back(Vector2(tiling.x, tiling.y));
-        describeLayer("s", stage, " ", layer.name, " ", desc->Width, "x", desc->Height, " ", TilingsText { tilings }, " ", roles);
-        maskCandidate = MaskCandidate { uint8_t(stage), mask->channel, mask->degree,
-                                        tiling.x, tiling.y, tiling.z, tiling.w,
-                                        std::abs(tiling.x) * float(desc->Width),
-                                        std::abs(tiling.y) * float(desc->Height),
-                                        description.size() };
-        continue;
+      const bool canLift = mask != info.maskLayers.end() && wraps(stage) && !blended &&
+                           tilings.size() == 1 && getRemixSampleView(texture, false) != nullptr;
+      describeLayer("s", stage, " ", layer.name, " ", desc->Width, "x", desc->Height, " ", TilingsText { tilings }, " ", roles);
+      if (canLift) {
+        maskCandidates.push_back({ tilings.front(), *mask, layerTilings.size(), description.size() });
       }
 
-      // Every layer's detail shows in the bake. A coordinate layer's shows through what it steers, as a normal
-      // map's tiles show through the reflection it bends.
+      // A layer that steers another texture's lookup also contributes to the bake's resolution.
       for (const Vector4& tiling : tilings) {
-        scalesU.push_back(std::abs(tiling.x));
-        scalesV.push_back(std::abs(tiling.y));
-        texelsU.push_back(std::abs(tiling.x) * float(desc->Width));
-        texelsV.push_back(std::abs(tiling.y) * float(desc->Height));
+        layerTilings.push_back({ tiling.x, tiling.y, canLift, desc->Width, desc->Height });
         if (layer.contributesColor()) {
           colorScales.push_back(Vector2(tiling.x, tiling.y));
         }
       }
-      describeLayer("s", stage, " ", layer.name, " ", desc->Width, "x", desc->Height, " ", TilingsText { tilings }, " ", roles);
     }
 
-    // A lighting-only layer never refuses a bake. One that is not a plain tiling of the surface's UV set is left out.
+    // A lighting-only read can establish the second mapping without contributing to the bake's repeat.
     for (const DxsoUe3CompositeLightingLayer& layer : info.lightingLayers) {
       const uint32_t stage = layer.sampler;
       D3D9CommonTexture* texture = stage < SamplerCount && d3d9State().textures[stage] != nullptr
@@ -571,7 +598,14 @@ namespace dxvk {
         origin.affineExact && !origin.affineU.hasCross && !origin.affineV.hasCross &&
         resolveUe3PsAffineTerm(origin.affineU.scale, 1.0f, scaleU) && resolveUe3PsAffineTerm(origin.affineV.scale, 1.0f, scaleV);
       if (!tilesSurfaceUvSet) {
-        describeLayer("s", stage, " ", layer.name, " lighting (not a tiling of the surface's UV set)");
+        if (resolveSecondary(origin, stage)) {
+          secondaryLighting = true;
+          describeLayer("s", stage, " ", layer.name, " ", TilingText { secondaryTransform.x, secondaryTransform.y },
+                        " lighting on IA TEXCOORD", secondarySet);
+        } else {
+          conflictingMappings |= origin.originValid && !sharesSurfaceLanes(origin);
+          describeLayer("s", stage, " ", layer.name, " lighting (not a tiling of the surface's UV set)");
+        }
         continue;
       }
       domain.lightingScales.push_back(Vector2(std::abs(scaleU), std::abs(scaleV)));
@@ -579,116 +613,101 @@ namespace dxvk {
                     TilingText { scaleU, scaleV }, " lighting");
     }
 
-    float periodU = scalesU.empty() ? 0.0f : solveUe3CompositePeriod(scalesU.data(), uint32_t(scalesU.size()));
-    float periodV = scalesV.empty() ? 0.0f : solveUe3CompositePeriod(scalesV.data(), uint32_t(scalesV.size()));
-    bool liftMask = false;
-    if (maskCandidate.has_value()) {
-      std::vector<float> withMaskU = scalesU;
-      std::vector<float> withMaskV = scalesV;
-      withMaskU.push_back(std::abs(maskCandidate->scaleU));
-      withMaskV.push_back(std::abs(maskCandidate->scaleV));
-      const float fullU = solveUe3CompositePeriod(withMaskU.data(), uint32_t(withMaskU.size()));
-      const float fullV = solveUe3CompositePeriod(withMaskV.data(), uint32_t(withMaskV.size()));
-      liftMask = periodU > 0.0f && periodV > 0.0f && (fullU <= 0.0f || fullV <= 0.0f || periodU < fullU || periodV < fullV);
-      if (liftMask) {
-        if (describe) {
-          description.insert(maskCandidate->descriptionEnd,
-                             str::format(maskCandidate->degree == 2 ? " (quadratic mask ." : " (mask .",
-                                         "xyzw"[maskCandidate->channel & 3u], ", blended at render time)"));
-        }
-      } else {
-        scalesU = std::move(withMaskU);
-        scalesV = std::move(withMaskV);
-        texelsU.push_back(maskCandidate->texelsU);
-        texelsV.push_back(maskCandidate->texelsV);
-        periodU = fullU;
-        periodV = fullV;
-      }
-    }
-
-    if (scalesU.empty()) {
+    if (layerTilings.empty()) {
       return refuse("no layer reads the surface's UV set");
     }
-    if (periodU <= 0.0f || periodV <= 0.0f) {
-      return refuse("no common repeat", "the layer tilings do not repeat together within ", kUe3CompositeMaxPeriodMultiple,
-                    " repeats of the coarsest [", description, "]");
-    }
 
-    const uint32_t maxResolution = std::max(m_frameOptions.ue3CompositeMaxResolution, kUe3CompositeMinResolution);
-    // Returns the resolution the layers need along one axis to cover `period`, before the cap.
-    auto neededResolution = [](std::vector<float> texelsPerUv, const float period) {
-      constexpr uint32_t kUncapped = 1u << 15;
-      for (float& texels : texelsPerUv) {
-        texels *= period;
-      }
-      return solveUe3CompositeResolution(texelsPerUv.data(), uint32_t(texelsPerUv.size()), kUe3CompositeMinResolution, kUncapped);
-    };
-
-    // The repeat also covers the material's lighting-only layers where they share one with the others and the bake
-    // still fits under the resolution cap, so a normal map authored over the bake lines up with the game's.
-    // Covering them never costs the baked layers any detail.
-    std::vector<Vector2> lightingScales = materialLightingScales;
+    // Simple lightmap compiles can omit a normal map that another compile of the same material samples.
+    std::vector<Vector2> lightingScales = state.lightingScales;
     for (const Vector2& scale : domain.lightingScales) {
       if (std::find(lightingScales.begin(), lightingScales.end(), scale) == lightingScales.end()) {
         lightingScales.push_back(scale);
       }
     }
-    if (!lightingScales.empty()) {
-      std::vector<float> coveringU = scalesU;
-      std::vector<float> coveringV = scalesV;
-      for (const Vector2& scale : lightingScales) {
-        coveringU.push_back(scale.x);
-        coveringV.push_back(scale.y);
-      }
-      const float coveredU = solveUe3CompositePeriod(coveringU.data(), uint32_t(coveringU.size()));
-      const float coveredV = solveUe3CompositePeriod(coveringV.data(), uint32_t(coveringV.size()));
-      const bool fits = coveredU > 0.0f && coveredV > 0.0f &&
-                        neededResolution(texelsU, coveredU) <= maxResolution &&
-                        neededResolution(texelsV, coveredV) <= maxResolution;
-      if (fits) {
-        periodU = coveredU;
-        periodV = coveredV;
-      } else if (describe) {
-        description += ", lighting layers left out of the repeat";
-      }
+
+    const uint32_t maxResolution = std::max(m_frameOptions.ue3CompositeMaxResolution, kUe3CompositeMinResolution);
+    const Ue3CompositeRepeat repeat = solveUe3CompositeRepeat(layerTilings, lightingScales, maxResolution);
+    if (repeat.u <= 0.0f || repeat.v <= 0.0f) {
+      return refuse("no common repeat", "the layer tilings do not repeat together within ", kUe3CompositeMaxPeriodMultiple,
+                    " repeats of the coarsest [", description, "]");
+    }
+    if (describe && repeat.lightingLeftOut) {
+      description += ", lighting layers left out of the repeat";
     }
 
-    if (liftMask) {
-      const float maskScaleU = maskCandidate->scaleU * periodU;
-      const float maskScaleV = maskCandidate->scaleV * periodV;
+    if (repeat.mask) {
+      const auto mask = std::find_if(maskCandidates.begin(), maskCandidates.end(),
+                                     [&](const MaskCandidate& candidate) { return candidate.index == *repeat.mask; });
+      assert(mask != maskCandidates.end());
+      const float maskScaleU = mask->tiling.x * repeat.u;
+      const float maskScaleV = mask->tiling.y * repeat.v;
       domain.mask = Ue3CompositeDomain::LiftedMask {
-        maskCandidate->stage, maskCandidate->channel, maskCandidate->degree,
-        Vector4(maskScaleU, maskScaleV, maskCandidate->offsetU, maskCandidate->offsetV),
+        mask->layer.sampler, mask->layer.channel, mask->layer.degree,
+        Vector4(maskScaleU, maskScaleV, mask->tiling.z, mask->tiling.w),
         Vector2i(int(solveUe3CompositeMaskCaptureRepeat(maskScaleU)), int(solveUe3CompositeMaskCaptureRepeat(maskScaleV))) };
+      if (describe) {
+        description.insert(mask->descriptionEnd,
+                           str::format(mask->layer.degree == 2 ? " (quadratic mask ." : " (mask .",
+                                       "xyzw"[mask->layer.channel & 3u], ", blended at render time)"));
+      }
     }
 
-    domain.neededWidth = neededResolution(std::move(texelsU), periodU);
-    domain.neededHeight = neededResolution(std::move(texelsV), periodV);
+    domain.neededWidth = repeat.neededWidth;
+    domain.neededHeight = repeat.neededHeight;
     domain.width = std::min(domain.neededWidth, maxResolution);
     domain.height = std::min(domain.neededHeight, maxResolution);
-    domain.period = Vector2(periodU, periodV);
+    domain.period = Vector2(repeat.u, repeat.v);
 
-    // The surface's texcoords are the IA set, through the vertex shader's affine when it has one. The bake
-    // covers [0, period] of the interpolant the pixel shader reads.
-    float scaleTu = 1.0f / periodU;
-    float scaleTv = 1.0f / periodV;
-    float offsetTu = 0.0f;
-    float offsetTv = 0.0f;
+    // The bake spans one period of the interpolant. Apply the vertex shader's affine only for mesh UVs.
+    Vector4 transform(1.0f, 1.0f, 0.0f, 0.0f);
     if (m_uvResolutionMode == UvResolutionMode::ProvenIa && m_ue3UvFacts.vsAffineFold) {
-      scaleTu = m_ue3UvFacts.vsScaleU / periodU;
-      scaleTv = m_ue3UvFacts.vsScaleV / periodV;
-      offsetTu = m_ue3UvFacts.vsOffsetU / periodU;
-      offsetTv = m_ue3UvFacts.vsOffsetV / periodV;
+      transform = Vector4(m_ue3UvFacts.vsScaleU, m_ue3UvFacts.vsScaleV, m_ue3UvFacts.vsOffsetU, m_ue3UvFacts.vsOffsetV);
     }
-    domain.transform = Matrix4();
-    domain.transform[0].x = scaleTu;
-    domain.transform[1].y = scaleTv;
-    domain.transform[3].x = offsetTu;
-    domain.transform[3].y = offsetTv;
+    domain.transform = transform / Vector4(repeat.u, repeat.v, repeat.u, repeat.v);
 
+    // A diffuse factor can establish the second mapping when the compile omits its lighting reads.
+    const bool hasSecondary = !domain.mask && !conflictingMappings &&
+      (secondaryLighting || (detailStage && lightingScales.empty()));
+
+    // A panner must not allocate a new surface extension every frame. Its offsets do not enter the bake key.
+    auto& mappings = state.secondaryMappings;
+    if (hasSecondary && !describe && mappings.size() <= kUe3CompositeMaxConstantSetsPerMaterial) {
+      const Vector4 transforms[] = { domain.transform, secondaryTransform };
+      const XXH64_hash_t mapping = XXH3_64bits(transforms, sizeof(transforms));
+      if (std::find(mappings.begin(), mappings.end(), mapping) == mappings.end()) {
+        mappings.push_back(mapping);
+        if (mappings.size() > kUe3CompositeMaxConstantSetsPerMaterial) {
+          Logger::warn(str::format("[RTX-Compatibility][UE3-Composite] materialHash=0x", std::hex,
+            m_activeDrawCallState.materialData.getHash(), std::dec, " has more than ", kUe3CompositeMaxConstantSetsPerMaterial,
+            " secondary UV mappings. It keeps the averaged bake."));
+        }
+      }
+    }
+
+    // A lifted mask takes the material's one extra layer. Otherwise a separate RGB factor can use it.
+    if (hasSecondary && mappings.size() <= kUe3CompositeMaxConstantSetsPerMaterial) {
+      domain.secondaryTexcoordSet = secondarySet;
+      domain.secondaryTransform = secondaryTransform;
+      if (detailStage) {
+        domain.mask.emplace();
+        domain.mask->stage = *detailStage;
+        if (describe) {
+          description.insert(detailDescriptionEnd - 1, " in the fallback bake, RGB multiplied at render time");
+        }
+      }
+      describeLayer("Game Tiling on IA TEXCOORD", secondarySet, " ", TilingText { secondaryTransform.x, secondaryTransform.y },
+                    " offset=(", secondaryTransform.z, ",", secondaryTransform.w, ")");
+    } else if (conflictingMappings && secondarySet != UINT32_MAX) {
+      describeLayer("no unique secondary mapping");
+    } else if (hasSecondary) {
+      describeLayer("secondary mapping varies too often");
+    } else if (!domain.mask && detailStage && !lightingScales.empty()) {
+      describeLayer("lighting uses the primary UV set");
+    }
     domain.layered = std::any_of(colorScales.begin(), colorScales.end(), [&](const Vector2& s) {
       return std::abs(s.x - colorScales.front().x) > 1e-4f || std::abs(s.y - colorScales.front().y) > 1e-4f;
     });
+    domain.layered |= domain.secondaryTexcoordSet != UINT32_MAX && detailStage.has_value();
     domain.storeEmission = m_frameOptions.ue3CompositeEmission && info.hasEmissive &&
                            info.lighting != DxsoUe3CompositeLighting::Unlit && !emissionLeftOut && domain.multiplyScale == 0.0f;
     domain.texturesHash = textureRecords.empty()
@@ -779,7 +798,6 @@ namespace dxvk {
     request->width = domain.width;
     request->height = domain.height;
     request->period = domain.period;
-    request->surfaceTransform = domain.surfaceTransform();
     // A multiplying draw multiplies by its whole output, emission included.
     request->emissivePass = info.hasEmissive && info.lighting != DxsoUe3CompositeLighting::Unlit && domain.multiplyScale == 0.0f;
     request->storeEmission = domain.storeEmission;
@@ -847,6 +865,7 @@ namespace dxvk {
       mask.isSrgb = (d3d9State().samplerStates[stage][D3DSAMP_SRGBTEXTURE] & 0x1u) != 0;
       mask.channel = domain.mask->channel;
       mask.degree = domain.mask->degree;
+      mask.secondaryUv = domain.secondaryTexcoordSet != UINT32_MAX;
       mask.transform = domain.mask->transform;
       mask.captureRepeat = domain.mask->captureRepeat;
       request->mask = std::move(mask);
@@ -859,7 +878,6 @@ namespace dxvk {
     if (info.lighting == DxsoUe3CompositeLighting::SimpleVertexLightmap && request->emissivePass) {
       request->emissiveVertexShader = getOrBuildUe3CompositeVertexShader(ue3.inferredPs, info, domain, texcoordIdx, 0.0f);
     }
-    request->log = m_frameOptions.ue3LogCompositeMaterials;
     request->description = domain.description;
     return request;
   }
@@ -912,8 +930,7 @@ namespace dxvk {
 
     // The bake covers one repeat of the UV set its diffuse layers read (its colour layers', when none is
     // lit), so that is the set the surface has to read, whichever layer won the pick. A diffuse pick
-    // keeps its own set, so where diffuse layers read several, the bake keeps the pick's detail and
-    // averages the others.
+    // keeps its own set. A separate detail layer never moves the bake to its UV set.
     const PsSamplerTexcoordEntry& entry = *ue3.inferredPsEntry;
     const PsSamplerUvOrigin& pickOrigin = entry.samplerUvOrigin[pickStage];
     const bool pickIsDiffuse = std::any_of(info.layers.begin(), info.layers.end(), [&](const DxsoUe3CompositeLayer& layer) {
@@ -972,7 +989,7 @@ namespace dxvk {
     std::string refusal;
 
     if (!tagged) {
-      if (solveUe3CompositeDomain(ue3, info, texcoordIdx, state.lightingScales, true, domain, refusal) == nullptr && domain.layered) {
+      if (solveUe3CompositeDomain(ue3, info, texcoordIdx, state, true, domain, refusal) == nullptr && domain.layered) {
         Logger::info(str::format(
           "[RTX-Compatibility][UE3-Composite] Candidate materialHash=0x", std::hex, materialHash,
           " textureSetShader=0x", textureSetShaderHash, " pick=0x", pickHash, std::dec,
@@ -984,12 +1001,12 @@ namespace dxvk {
     }
 
     // Only the log and a new request read the descriptions, so the draws of a known key solve without them.
-    if (const char* reason = solveUe3CompositeDomain(ue3, info, texcoordIdx, state.lightingScales, false, domain, refusal)) {
+    if (const char* reason = solveUe3CompositeDomain(ue3, info, texcoordIdx, state, false, domain, refusal)) {
       const XXH64_hash_t refusalKey = XXH3_64bits(reason, std::strlen(reason));
       if (state.loggedRefusal != refusalKey) {
         state.loggedRefusal = refusalKey;
         Ue3CompositeDomain described;
-        solveUe3CompositeDomain(ue3, info, texcoordIdx, state.lightingScales, true, described, refusal);
+        solveUe3CompositeDomain(ue3, info, texcoordIdx, state, true, described, refusal);
         Logger::warn(str::format(
           "[RTX-Compatibility][UE3-Composite] materialHash=0x", std::hex, materialHash, " pick=0x", pickHash, std::dec,
           " is tagged in rtx.ue3CompositeMaterialTextures but cannot be baked: ", refusal,
@@ -1011,12 +1028,8 @@ namespace dxvk {
       state.hasDomain = false;
     }
 
-    // A bake is only current for the material constant values it ran with, so they are part of its key. A flow layer's
-    // samples are bound flat for the bake and scroll over it instead (rtx.d3d9.ue3FlowLayers), so the registers only they
-    // are offset by, its panners, are not.
-    // Nor are the registers that only move layers the bake averages, such as a detail layer's panner,
-    // since an average does not depend on where it is read.
-    // A live bake re-renders with the current values every frame, so none of them are in its key.
+    // The bake key excludes panners that only move flat flow samples or averaged layers.
+    // Live bakes read all material constants again every frame.
     const DxsoUe3FlowShaderInfo* const flow = getUe3FlowShaderForBake(ue3);
     auto isFlowOnlyRegister = [&](const uint32_t reg) {
       return flow != nullptr &&
@@ -1086,12 +1099,16 @@ namespace dxvk {
       uint32_t flatNormalSamplers;
       uint32_t opacityAlpha;
       uint32_t live;
+      uint32_t liftedSamplerMask;
+      uint16_t captureRepeatU;
+      uint16_t captureRepeatV;
       XXH64_hash_t materialHash;
       XXH64_hash_t psHash;
       XXH64_hash_t texturesHash;
       XXH64_hash_t constantsHash;
     };
-    static_assert(sizeof(KeyRecord) == 80, "KeyRecord is hashed by memory.");
+    static_assert(sizeof(KeyRecord) == 88, "KeyRecord is hashed by memory.");
+    static_assert(kUe3CompositeMaxPeriodMultiple <= UINT16_MAX);
     KeyRecord record = {};
     record.lighting = uint32_t(info.lighting);
     record.width = domain.width;
@@ -1105,6 +1122,16 @@ namespace dxvk {
     record.flatNormalSamplers = flow != nullptr ? flow->flowSamplerMask : 0u;
     record.opacityAlpha = domain.opacityAlpha;
     record.live = state.live;
+
+    // A live bake's key omits the constants that select the lifted mask and its repeats.
+    if (domain.mask) {
+      // The low bits name scalar masks and the high bits name secondary RGB factors.
+      static_assert(2 * caps::MaxTexturesPS <= 32);
+      record.liftedSamplerMask = 1u << (domain.mask->stage + (domain.secondaryTexcoordSet != UINT32_MAX ? caps::MaxTexturesPS : 0u));
+      record.captureRepeatU = uint16_t(domain.mask->captureRepeat.x);
+      record.captureRepeatV = uint16_t(domain.mask->captureRepeat.y);
+    }
+
     record.materialHash = materialHash;
     record.psHash = ue3.inferredPsHash;
     record.texturesHash = domain.texturesHash;
@@ -1112,21 +1139,19 @@ namespace dxvk {
     const XXH64_hash_t key = XXH3_64bits(&record, sizeof(record));
 
     const Vector2 surfacePeriod = domain.surfacePeriod();
-    const Matrix4 surfaceTransform = domain.surfaceTransform();
-    if (!state.hasDomain) {
-      state.hasDomain = true;
-      state.surfacePeriod = surfacePeriod;
-      state.surfaceTransform = surfaceTransform;
-    } else if (!state.domainConflictWarned &&
-               (state.surfacePeriod.x != surfacePeriod.x || state.surfacePeriod.y != surfacePeriod.y ||
-                state.surfaceTransform != surfaceTransform)) {
+    const Vector4 surfaceTransform = domain.surfaceTransform();
+    if (state.hasDomain && !state.domainConflictWarned &&
+        (state.surfacePeriod != surfacePeriod || state.surfaceTransform != surfaceTransform)) {
       state.domainConflictWarned = true;
       Logger::warn(str::format(
         "[RTX-Compatibility][UE3-Composite] materialHash=0x", std::hex, materialHash, std::dec,
-        " is drawn with two UV repeats, (", state.surfacePeriod.x, ",", state.surfacePeriod.y, ") and (", surfacePeriod.x, ",",
-        surfacePeriod.y, "): a replacement authored over one of them is misaligned on the other. Material identity "
-        "leaves tiling parameters out, so these are materials that differ only by their tiling."));
+        " is drawn with different UV mappings: period ", state.surfacePeriod, " with scale and offset ", state.surfaceTransform,
+        " and period ", surfacePeriod, " with scale and offset ", surfaceTransform,
+        ". A replacement authored over one mapping may not line up with the other."));
     }
+    state.hasDomain = true;
+    state.surfacePeriod = surfacePeriod;
+    state.surfaceTransform = surfaceTransform;
 
     if (m_ue3CompositeRequests.size() > kUe3CompositeMaxRequests) {
       m_ue3CompositeRequests.clear();
@@ -1134,7 +1159,7 @@ namespace dxvk {
     std::shared_ptr<const Ue3CompositeBakeRequest>& request = m_ue3CompositeRequests[key];
     if (request == nullptr) {
       Ue3CompositeDomain described;
-      solveUe3CompositeDomain(ue3, info, texcoordIdx, state.lightingScales, true, described, refusal);
+      solveUe3CompositeDomain(ue3, info, texcoordIdx, state, true, described, refusal);
       if (state.live) {
         fitLiveBake(described, m_frameOptions.ue3CompositeLiveBakeMaxResolution);
       }
@@ -1154,7 +1179,9 @@ namespace dxvk {
           ? " baked as an alpha blend"
           : domain.opacityAlpha ? " baked with its opacity" : "";
         std::string maskCapture;
-        if (request->mask.has_value()) {
+        if (request->mask && request->mask->secondaryUv) {
+          maskCapture = " captured with averaged detail";
+        } else if (request->mask) {
           const Vector2i& captureRepeat = request->mask->captureRepeat;
           maskCapture = captureRepeat.x > 0 && captureRepeat.y > 0
             ? str::format(" captured with the mask over ", captureRepeat.x, "x", captureRepeat.y, " repeats")
@@ -1181,12 +1208,15 @@ namespace dxvk {
           state.live ? " re-baked every frame" : "",
           " layers=[", described.description, "] constants=[", constants, "] repeat=(", domain.period.x, ",", domain.period.y, ")",
           maskCapture, " bake=", formatBakeSize(domain), " (~", megabytes, " MB)",
-          " uvTransform=(", request->surfaceTransform[0].x, ",", request->surfaceTransform[1].y, ",",
-          request->surfaceTransform[3].x, ",", request->surfaceTransform[3].y, ")"));
+          " uvTransform=(", surfaceTransform.x, ",", surfaceTransform.y, ",", surfaceTransform.z, ",", surfaceTransform.w, ")"));
       }
     }
 
     m_activeDrawCallState.ue3CompositeRequest = request;
+    m_activeDrawCallState.ue3CompositeSurfaceTransform = surfaceTransform;
+    m_activeDrawCallState.ue3CompositeSecondaryTexcoordSet = domain.secondaryTexcoordSet;
+    m_activeDrawCallState.ue3CompositeSecondaryTransform = domain.secondaryTransform;
+    m_ue3SecondaryTexcoordSet = domain.secondaryTexcoordSet;
     bool applyDrawState = !Ue3CompositeBaker::isSettled(key);
     if (state.live) {
       // An opacity micromap built from one frame of a live bake would not follow the next.

@@ -25,6 +25,7 @@
 #include <cmath>
 
 #include "dxso_code.h"
+#include "dxso_color_terms.h"
 #include "dxso_common.h"
 
 #include "../util/xxHash/xxhash.h"
@@ -37,6 +38,7 @@ namespace dxvk::dxso_symbolic {
     constexpr uint32_t kTagCollapse   = 0x10000u;
     constexpr uint32_t kTagPredicated = 0x20000u;
     constexpr uint32_t kTagModifier   = 0x30000u;
+    constexpr uint32_t kTagSaturate   = 0x40000u;
     constexpr uint32_t kTagAllLanes   = 0xFFu;
 
     uint64_t hashPoly(uint64_t seed, const Poly& p) {
@@ -535,6 +537,10 @@ namespace dxvk::dxso_symbolic {
         ? SymbolKind::VertexColor : SymbolKind::Interpolant;
       s.reg = uint16_t(num);
       s.component = uint8_t(component);
+      if (m_options.lightingInputMask && reg.id.type != DxsoRegisterType::MiscType) {
+        const uint32_t bit = getDxsoColorInputBit(num, reg.id.type != DxsoRegisterType::Input);
+        s.lighting = (m_options.lightingInputMask & bit) != 0;
+      }
       value = polySymbol(makeSymbol(baseKey(s.kind, uint32_t(reg.id.type), num, component), s));
       break;
     }
@@ -785,11 +791,12 @@ namespace dxvk::dxso_symbolic {
       return;
     }
 
-    // _sat is treated as the identity: the colour math it clamps stays in range, and the lerp
-    // it would wrap is still the lerp.
     for (uint32_t lane = 0; lane < 4; lane++) {
       if (!mask[lane]) {
         continue;
+      }
+      if (m_options.preserveSaturate && ctx.dst.saturate) {
+        results[lane] = opaque(kTagSaturate, { &results[lane] });
       }
       if (ctx.instruction.predicated) {
         // either the new value or the old one, depending on the predicate

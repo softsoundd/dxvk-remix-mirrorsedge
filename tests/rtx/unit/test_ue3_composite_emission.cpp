@@ -116,6 +116,43 @@ namespace dxvk {
               "A material without a bake must leave the replacement's own emissive texture.");
     }
 
+    void testCompositeMapping() {
+      LegacyMaterialData legacy;
+      legacy.ue3CompositeAlbedo = makeTexture(1);
+      legacy.ue3CompositeEmissive = makeTexture(2);
+      legacy.ue3CompositeMask = makeTexture(3);
+      legacy.ue3CompositeMaskedAlbedo = makeTexture(4);
+      legacy.ue3CompositeMaskCaptureRepeat = Vector2i(10, 4);
+      OpaqueMaterialData material;
+      material.setAlbedoOpacityTexture(legacy.ue3CompositeAlbedo);
+      material.setEmissiveColorTexture(legacy.ue3CompositeEmissive);
+      material.setNormalTexture(makeTexture(5));
+      material.setNormalGameTiling(true);
+      material.setMetallicGameTiling(true);
+      auto mapping = legacy.computeUe3CompositeMapping(material, false);
+      require(mapping.requestedTextures == MASK_LAYER_MATERIAL_BAKE_NORMAL, "An empty metallic slot cannot request tiling.");
+      require(mapping.bakeTextures == (MASK_LAYER_MATERIAL_BAKE_ALBEDO | MASK_LAYER_MATERIAL_BAKE_EMISSIVE |
+                                       MASK_LAYER_MATERIAL_BAKE_NORMAL),
+              "The inherited albedo and emission must repeat even when their switches are off.");
+
+      legacy.ue3CompositeSecondaryUv = true;
+      legacy.ue3CompositeMaskCaptureRepeat = Vector2i(0, 0);
+      material.setAlbedoOpacityGameTiling(true);
+      material.setEmissiveColorGameTiling(true);
+      mapping = legacy.computeUe3CompositeMapping(material, true);
+      require(mapping.secondaryUv && mapping.bakeTextures == MASK_LAYER_MATERIAL_BAKE_NORMAL &&
+              mapping.maskedTextures == MASK_LAYER_MATERIAL_BAKE_ALBEDO,
+              "The normal must move independently while the inherited albedo keeps its own detail and opacity.");
+      material.setAlbedoOpacityTexture(makeTexture(6));
+      mapping = legacy.computeUe3CompositeMapping(material, true);
+      require(mapping.bakeTextures == (MASK_LAYER_MATERIAL_BAKE_ALBEDO | MASK_LAYER_MATERIAL_BAKE_NORMAL) &&
+              mapping.maskedTextures == MASK_LAYER_MATERIAL_BAKE_ALBEDO,
+              "A switched replacement albedo must supply the detail and sample opacity on its own UVs.");
+      mapping = legacy.computeUe3CompositeMapping(material, false);
+      require(!mapping.secondaryUv && !mapping.bakeTextures && !mapping.maskedTextures,
+              "A replacement mesh without the second UV set must not receive a detail layer.");
+    }
+
     void testMaskLayerPacking() {
       // Is the byte offset of MaskLayerMaterial::maskedTextures in surface_material.h.
       constexpr size_t kMaskedTexturesOffset = 26;
@@ -144,6 +181,7 @@ int main() {
   try {
     dxvk::testDeserialization();
     dxvk::testMerge();
+    dxvk::testCompositeMapping();
     dxvk::testMaskLayerPacking();
   } catch (const dxvk::DxvkError& error) {
     std::cerr << "TEST FAILED: " << error.message() << std::endl;

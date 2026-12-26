@@ -121,7 +121,11 @@ namespace dxvk {
         uint32_t(m_texcoordCompU), uint32_t(m_texcoordCompV),
         uint32_t(m_uvResolutionMode), m_forceIaTexcoordForOutlier);
 
-    const XXH64_hash_t headerHash = XXH3_64bits_withSeed(&header, sizeof(header), kSeed);
+    // Identical input streams can supply different secondary sets to different materials.
+    const XXH64_hash_t seed = m_ue3SecondaryTexcoords.defined()
+      ? XXH3_64bits_withSeed(&m_ue3SecondaryTexcoordSet, sizeof(m_ue3SecondaryTexcoordSet), kSeed)
+      : kSeed;
+    const XXH64_hash_t headerHash = XXH3_64bits_withSeed(&header, sizeof(header), seed);
     return hashUe3KeyStreamRecords(d3d9State().vertexDecl->GetElements(), vertexContext, headerHash,
                                    m_currentUe3Instancing.instanceDataStreamMask);
   }
@@ -465,6 +469,7 @@ namespace dxvk {
         for (uint32_t i = 0; i < uint32_t(HashComponents::Count); i++) {
           hashes[HashComponents(i)] = entry.componentHashes[i];
         }
+        hashes.secondaryTexcoords = entry.secondaryTexcoords;
         hashes[HashComponents::VertexShader] = computeGeometryVertexShaderHash();
         hashes.precombine();
         geoData.hashes = hashes;

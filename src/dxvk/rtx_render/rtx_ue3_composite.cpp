@@ -42,6 +42,7 @@
 #include "rtx/pass/ue3_composite/ue3_composite_flatten.h"
 #include "../../d3d9/d3d9_rtx.h"
 #include "../../d3d9/d3d9_spec_constants.h"
+#include "../../dxso/dxso_ue3_composite.h"
 
 #include <rtx_shaders/ue3_composite_encode.h>
 #include <rtx_shaders/ue3_composite_flatten.h>
@@ -126,6 +127,26 @@ namespace dxvk {
       return resource.views.empty() ? resource.view : resource.views[0];
     }
 
+    // Cancel the primary mapping before the surface matrix applies the Toolkit transform and scroll.
+    std::optional<Vector4> computeSecondaryTransform(const DrawCallState& draw) {
+      if (draw.ue3CompositeSecondaryTexcoordSet == UINT32_MAX ||
+          draw.ue3CompositeSecondaryTexcoordSet != draw.getGeometryData().secondaryTexcoordSet) {
+        return std::nullopt;
+      }
+      const Vector4& primary = draw.ue3CompositeSurfaceTransform;
+      const Vector4& secondary = draw.ue3CompositeSecondaryTransform;
+      if (primary.x == 0.0f || primary.y == 0.0f) {
+        return std::nullopt;
+      }
+      const Vector4 relative(secondary.x / primary.x, secondary.y / primary.y,
+                             (secondary.z - primary.z) / primary.x, (secondary.w - primary.w) / primary.y);
+      if (relative.x == 0.0f || relative.y == 0.0f || !std::isfinite(relative.x) || !std::isfinite(relative.y) ||
+          !std::isfinite(relative.z) || !std::isfinite(relative.w)) {
+        return std::nullopt;
+      }
+      return relative;
+    }
+
   }
 
   bool Ue3CompositeBaker::isSettled(const XXH64_hash_t key) {
@@ -143,6 +164,60 @@ namespace dxvk {
     return s_totalBytes;
   }
 
+  void Ue3CompositeBaker::logGameTiling(const DrawCallState& draw, const uint32_t textures) {
+    // A bake waiting for a slot has no textures yet. Its request already knows how the maps will tile.
+    const auto& request = draw.ue3CompositeRequest;
+    const auto* pMask = request != nullptr && request->mask.has_value() ? &request->mask.value() : nullptr;
+    const bool hasCaptureRepeat = pMask != nullptr && pMask->captureRepeat.x > 0 && pMask->captureRepeat.y > 0;
+    const bool secondary = request != nullptr && draw.ue3CompositeSecondaryTexcoordSet != UINT32_MAX;
+    if ((hasCaptureRepeat && pMask->captureRepeat != Vector2i(1, 1)) || (secondary && computeSecondaryTransform(draw))) {
+      return;
+    }
+
+    const LegacyMaterialData& material = draw.getMaterialData();
+    const bool missingSet = secondary && draw.ue3CompositeSecondaryTexcoordSet != draw.getGeometryData().secondaryTexcoordSet;
+    const uint32_t selection[] = { textures, request != nullptr, pMask != nullptr, hasCaptureRepeat, secondary, missingSet };
+    if (!m_loggedGameTiling.insert(XXH3_64bits_withSeed(selection, sizeof(selection), material.getHash())).second) {
+      return;
+    }
+
+    std::string maps;
+    auto addMap = [&](const uint32_t bit, const char* pName) {
+      if (textures & bit) {
+        if (!maps.empty()) {
+          maps += ", ";
+        }
+        maps += pName;
+      }
+    };
+    addMap(MASK_LAYER_MATERIAL_BAKE_ALBEDO, "albedo/opacity");
+    addMap(MASK_LAYER_MATERIAL_BAKE_NORMAL, "normal");
+    addMap(MASK_LAYER_MATERIAL_BAKE_HEIGHT, "height");
+    addMap(MASK_LAYER_MATERIAL_BAKE_ROUGHNESS, "roughness");
+    addMap(MASK_LAYER_MATERIAL_BAKE_METALLIC, "metallic");
+    addMap(MASK_LAYER_MATERIAL_BAKE_EMISSIVE, "emissive mask");
+
+    std::string reason;
+    if (request == nullptr) {
+      reason = "This draw has no composite bake. Check rtx.ue3CompositeMaterialTextures and any bake refusals.";
+    } else if (missingSet) {
+      reason = str::format("The mesh does not carry the requested second UV set (IA TEXCOORD",
+                           draw.ue3CompositeSecondaryTexcoordSet, ").");
+    } else if (secondary) {
+      reason = "The composite's secondary UV transform is degenerate.";
+    } else if (pMask == nullptr) {
+      reason = "The bake has no lifted mask or independent UV mapping.";
+    } else if (!hasCaptureRepeat) {
+      reason = str::format("The lifted mask does not repeat on both axes within ", kUe3CompositeMaxPeriodMultiple, " bake repeats.");
+    } else {
+      reason = "The lifted mask fits in one bake repeat.";
+    }
+    Logger::warn(str::format(
+      "[RTX-Compatibility][UE3-Composite] materialHash=0x", std::hex, material.getHash(),
+      " pick=0x", material.getColorTexture().getImageHash(), std::dec,
+      " Game Tiling (", maps, ") does not change the UV scale. ", reason));
+  }
+
   const Ue3CompositeBaker::Entry* Ue3CompositeBaker::find(const XXH64_hash_t key, const uint32_t frame) {
     auto it = m_entries.find(key);
     if (it == m_entries.end()) {
@@ -152,12 +227,21 @@ namespace dxvk {
     return &it->second;
   }
 
-  const Ue3CompositeBaker::Entry* Ue3CompositeBaker::findLatest(const XXH64_hash_t lineage, const Vector2& period,
-                                                                 const uint32_t frame) {
+  const Ue3CompositeBaker::Entry* Ue3CompositeBaker::findLatest(const Ue3CompositeBakeRequest& request, const uint32_t frame) {
     Entry* latest = nullptr;
     for (auto& [key, entry] : m_entries) {
-      if (entry.lineage == lineage && entry.period == period &&
-          (latest == nullptr || entry.bakedFrame > latest->bakedFrame)) {
+      if (entry.lineage != request.lineage || entry.period != request.period || entry.mask.has_value() != request.mask.has_value()) {
+        continue;
+      }
+
+      // The surface uses the new draw's UVs even while it renders the earlier bake.
+      if (entry.mask && (entry.mask->slot != request.mask->slot || entry.mask->secondaryUv != request.mask->secondaryUv ||
+                         entry.mask->captureRepeat != request.mask->captureRepeat ||
+                         entry.mask->transform != request.mask->transform ||
+                         entry.mask->isSrgb != request.mask->isSrgb)) {
+        continue;
+      }
+      if (latest == nullptr || entry.bakedFrame > latest->bakedFrame) {
         latest = &entry;
       }
     }
@@ -397,12 +481,15 @@ namespace dxvk {
 
   void Ue3CompositeBaker::onFrameEnd(Rc<DxvkContext> ctx, const uint32_t frame) {
     bool changed = false;
-    if (s_clearRequested.exchange(false, std::memory_order_relaxed)) {
+    const uint32_t generation = getClearGeneration();
+    if (generation != m_clearGeneration) {
+      m_clearGeneration = generation;
       for (auto& [key, entry] : m_entries) {
         release(ctx, key, entry, "re-bake requested");
       }
       m_entries.clear();
       m_failedKeys.clear();
+      m_loggedGameTiling.clear();
       m_firstDrawnFrames.clear();
       {
         std::lock_guard<std::mutex> lock(s_mutex);
@@ -475,11 +562,8 @@ namespace dxvk {
 
   namespace {
 
-    // Returns whether the replacement the draw resolves to authors an albedo that leaves the bake unused.
-    // Its albedo was authored over the composite's repeat, so the surface only needs that repeat,
-    // unless it repeats at the game's tiling under a lifted mask, which blends into it from the bake.
-    // A replacement that emits the bake needs it too.
-    // The tiers are the ones SceneManager::determineMaterialData resolves, in its order.
+    // A replacement with its own albedo can still need the bake for a mask, detail or emission.
+    // Match the lookup order in SceneManager::determineMaterialData.
     bool replacementLeavesBakeUnused(SceneManager& sceneManager, const LegacyMaterialData& material,
                                      const Ue3CompositeBakeRequest& request) {
       const std::unique_ptr<AssetReplacer>& replacer = sceneManager.getAssetReplacer();
@@ -511,15 +595,27 @@ namespace dxvk {
       return false;
     }
 
-    // Moves the surface onto the bake's UVs. The game's own Runner Vision glow texture does not tile with them,
-    // so a highlight glows the surface colour instead.
-    void useBakeUvs(DrawCallState& drawCallState, const Ue3CompositeBakeRequest& request) {
-      drawCallState.modifyTransformData().textureTransform = request.surfaceTransform;
-      LegacyMaterialData& material = drawCallState.modifyMaterialData();
-      material.ue3HighlightGlowTexture = TextureRef();
-      material.ue3CompositeMaskCaptureRepeat = request.mask.has_value() ? request.mask->captureRepeat : Vector2i(0, 0);
-    }
+  }
 
+  void Ue3CompositeBakeRequest::applySurfaceUvs(DrawCallState& draw) const {
+    const Vector4& uv = draw.ue3CompositeSurfaceTransform;
+    Matrix4& transform = draw.modifyTransformData().textureTransform;
+    transform = Matrix4();
+    transform[0].x = uv.x;
+    transform[1].y = uv.y;
+    transform[3].x = uv.z;
+    transform[3].y = uv.w;
+
+    // The Runner Vision glow texture does not tile with the bake, so a highlight glows the surface colour instead.
+    LegacyMaterialData& material = draw.modifyMaterialData();
+    material.ue3HighlightGlowTexture = TextureRef();
+    material.ue3CompositeMaskCaptureRepeat = mask ? mask->captureRepeat : Vector2i(0, 0);
+
+    const auto secondary = computeSecondaryTransform(draw);
+    material.ue3CompositeSecondaryUv = secondary.has_value();
+    if (secondary) {
+      material.ue3CompositeMaskTransform = *secondary;
+    }
   }
 
   void RtxContext::bakeUe3Composite(DrawCallState& drawCallState) {
@@ -533,14 +629,14 @@ namespace dxvk {
     const uint32_t frame = m_device->getCurrentFrameId();
 
     if (replacementLeavesBakeUnused(getSceneManager(), drawCallState.getMaterialData(), *request)) {
-      useBakeUvs(drawCallState, *request);
+      request->applySurfaceUvs(drawCallState);
       baker.markSettled(request->key);
       return;
     }
 
     const Ue3CompositeBaker::Entry* entry = baker.find(request->key, frame);
     if (entry == nullptr && !baker.hasFailed(request->key)) {
-      const Ue3CompositeBaker::Entry* previous = baker.findLatest(request->lineage, request->period, frame);
+      const Ue3CompositeBaker::Entry* previous = baker.findLatest(*request, frame);
       if (!drawCallState.ue3CompositeDrawStateApplied) {
         // The draw came without its state because the key's bake was released after it settled.
         // The key's next draw brings its state for a bake again.
@@ -562,6 +658,7 @@ namespace dxvk {
       return;
     }
 
+    request->applySurfaceUvs(drawCallState);
     LegacyMaterialData& material = drawCallState.modifyMaterialData();
     material.ue3CompositeAlbedo = TextureRef(entry->albedo.view);
     material.ue3CompositeEmissive = entry->emissive.isValid() ? TextureRef(entry->emissive.view) : TextureRef();
@@ -570,12 +667,14 @@ namespace dxvk {
     material.ue3CompositeEmissiveIntensity = baker.emissiveIntensity(frame);
     material.ue3CompositeCoverage = entry->coverage;
     material.ue3CompositeAlbedoIsEmission = entry->albedoIsEmission;
-    if (entry->mask.has_value() && entry->maskedAlbedo.isValid()) {
+    if (entry->mask && entry->maskedAlbedo.isValid() && (!entry->mask->secondaryUv || material.ue3CompositeSecondaryUv)) {
       material.ue3CompositeMaskedAlbedo = TextureRef(entry->maskedAlbedo.view);
       material.ue3CompositeMaskedHalfAlbedo =
         entry->maskedHalfAlbedo.isValid() ? TextureRef(entry->maskedHalfAlbedo.view) : TextureRef();
       material.ue3CompositeMask = entry->mask->texture;
-      material.ue3CompositeMaskTransform = entry->mask->transform;
+      if (!entry->mask->secondaryUv) {
+        material.ue3CompositeMaskTransform = entry->mask->transform;
+      }
       material.ue3CompositeMaskChannel = entry->mask->channel;
       material.ue3CompositeMaskIsSrgb = entry->mask->isSrgb;
     }
@@ -583,7 +682,6 @@ namespace dxvk {
       material.blendMode.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
       material.blendMode.colorDstFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     }
-    useBakeUvs(drawCallState, *request);
   }
 
   bool RtxContext::bakeUe3CompositeNow(const Ue3CompositeBakeRequest& request, const bool inPlace) {
@@ -750,7 +848,7 @@ namespace dxvk {
     for (const uint32_t slot : request.flatNormalTextureSlots) {
       bindResourceView(slot, baker.getFlatNormalTexture(ctx), nullptr);
     }
-    if (masked) {
+    if (masked && !request.mask->secondaryUv) {
       bindResourceView(request.mask->slot, baker.getBlackTexture(ctx), nullptr);
     }
 
@@ -878,14 +976,19 @@ namespace dxvk {
     }
     entry.description = request.description;
 
-    if (request.log) {
+    if (D3D9Rtx::ue3LogCompositeMaterials()) {
+      const char* pLayer = "";
+      if (masked) {
+        pLayer = request.mask->secondaryUv
+          ? " and a base albedo for secondary detail"
+          : maskedHalf ? " and albedos with the mask at 1/2 and 1" : " and a second albedo with the mask at 1";
+      }
       Logger::info(str::format(
         "[RTX-Compatibility][UE3-Composite] Baked materialHash=0x", std::hex, request.materialHash,
         " pick=0x", request.pickTextureHash, " key=0x", request.key, std::dec,
         " ", request.width, "x", request.height,
         !request.storeEmission ? "" : request.uniformEmission ? " with uniform emission" : " with emission",
-        maskedHalf ? " and albedos with the mask at 1/2 and 1" : masked ? " and a second albedo with the mask at 1" : "",
-        " (", double(entry.bytes) / (1024.0 * 1024.0), " MB, ",
+        pLayer, " (", double(entry.bytes) / (1024.0 * 1024.0), " MB, ",
         double(baker.getTotalBytes() + entry.bytes) / (1024.0 * 1024.0), " MB in all composite bakes)"));
     }
 

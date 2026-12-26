@@ -22,11 +22,14 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "dxso_opcode_util.h"
+#include "../util/util_vector.h"
 
 namespace dxvk {
 
@@ -90,6 +93,8 @@ namespace dxvk {
     // These say whether the layer reaches the colour output unlit, and whether it reaches it through the lighting.
     bool emissive = false;
     bool diffuse = false;
+    // Each diffuse channel contains exactly one factor of the matching channel of this read.
+    bool diffuseFactor = false;
 
     // Is set when the layer reaches oC0.a or texkill.
     bool opacity = false;
@@ -171,6 +176,10 @@ namespace dxvk {
   // memory, since the bake's resolution is capped.
   constexpr uint32_t kUe3CompositeMaxPeriodMultiple = 32;
 
+  // Bound the requested size on each axis before the configured resolution cap applies.
+  constexpr uint32_t kUe3CompositeMinResolution = 64;
+  constexpr uint32_t kUe3CompositeResolutionLimit = 1u << 15;
+
   // Returns the smallest period P = k / minScale, k = 1..maxMultiple, at which every scale * P is a whole
   // number, so every layer repeats a whole number of times over [0, P].
   // Returns 0 when there is none.
@@ -178,6 +187,31 @@ namespace dxvk {
   // repeat where the bake would wrap, so a longer period cannot pass off a near miss.
   float solveUe3CompositePeriod(const float* scales, uint32_t count, uint32_t maxMultiple = kUe3CompositeMaxPeriodMultiple,
                                 float tolerance = 1e-3f);
+
+  // Describes one texture read. The offline shader dump knows the scales but not the bound texture's size.
+  struct Ue3CompositeTiling {
+    float scaleU;
+    float scaleV;
+    bool canLift = false;
+    uint32_t width = 0;
+    uint32_t height = 0;
+  };
+
+  struct Ue3CompositeRepeat {
+    // Indexes the one read left out of the repeat, if any.
+    std::optional<size_t> mask;
+    float u = 0.0f;
+    float v = 0.0f;
+    uint32_t neededWidth = 0;
+    uint32_t neededHeight = 0;
+    bool lightingLeftOut = false;
+  };
+
+  // Compares repeats after covering lighting-only layers where the resolution cap allows it.
+  // See "Masks" in UE3Compatibility.md.
+  Ue3CompositeRepeat solveUe3CompositeRepeat(const std::vector<Ue3CompositeTiling>& tilings,
+                                             const std::vector<Vector2>& lightingScales = {},
+                                             uint32_t maxResolution = kUe3CompositeResolutionLimit);
 
   // Returns the smallest number of a bake's repeats, k = 1..maxRepeats, over which a lifted mask that repeats
   // maskScale times per bake repeat also repeats a whole number of times. A capture bakes the mask in over them.
