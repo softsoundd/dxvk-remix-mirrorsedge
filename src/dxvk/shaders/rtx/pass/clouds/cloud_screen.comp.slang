@@ -26,14 +26,10 @@
 // into the light the glass transmits. Output is the premultiplied layer (rgb) and transmittance (a), see
 // cloud_march. Mirrors' and glass's reflections into the sky get a layer of their own along the reflected ray.
 //
-// The march jitters by spatio-temporal blue noise; a reprojected history, clamped to the 3x3 neighbourhood of
-// the current frame, resolves it before DLSS sees it: evenly over the frames a young history holds, then at the
-// tier's blend weight. That weight keeps a long history: a sunlit face's light falls off within its first optical
-// depth, where the march's steps are long, and under drifting clouds the upscaler no longer averages that grain
-// away but shows it as a slow fizzle. A pixel whose ray the scene stops short of every cloud takes part in
-// neither, or its empty layer would outline a facade's silhouette with sky. The history marks such pixels
-// (transmittance -1), and composite reads a copy of the layer without the marks. Where clouds cover the sky the
-// pass also writes the upscalers' motion vectors with the clouds' own motion.
+// Reprojected history smooths the march's blue noise jitter before DLSS sees it.
+// A ray that stops at the scene before reaching any cloud leaves a mark in the history (transmittance -1).
+// Excluding these pixels from filtering prevents sky outlines around silhouettes.
+// Composite reads a separate copy of the layer without the marks.
 
 #include "rtx/pass/raytrace_args.h"
 #include "rtx/pass/clouds/cloud_march.slangh"
@@ -306,11 +302,9 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
 
   const float jitter = BlueNoise[uint3(pixel & 127u, cloud.frameIndex & 63u)].x;
 
-  // At half rate, half the rays into the layer march each frame, alternating in a checkerboard. At quarter rate, one
-  // pixel of each 2x2 block marches each frame, in turn. The others keep their history, which is the filtered layer
-  // of their last march, until their next march clamps it to the current frame again.
-  // A ray with no history, such as one into sky just uncovered, marches anyway.
-  // The cloud debug views show the march's own result, so every ray marches while one is active.
+  // Half rate alternates a checkerboard. Quarter rate visits each pixel of a 2x2 block in turn.
+  // Resting pixels reuse their filtered history and march if it is missing.
+  // Cloud debug views need a current result at every pixel.
   const bool quarterRate = (cloud.flags & CLOUD_FLAG_QUARTER_RATE_MARCH) != 0;
   const bool interleaved = quarterRate || (cloud.flags & CLOUD_FLAG_HALF_RATE_MARCH) != 0;
   const bool historyEnabled = (cloud.flags & CLOUD_FLAG_HISTORY_VALID) != 0 && cloud.historyBlend < 1.0f;
@@ -318,41 +312,54 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   const bool marchesThisFrame = quarterRate
     ? (pixel.x & 1u) + 2u * (pixel.y & 1u) == kQuarterRateOrder[cloud.frameIndex & 3u]
     : ((pixel.x + pixel.y + cloud.frameIndex) & 1u) == 0u;
-  const bool rests = interleaved && historyEnabled && !cloudDebugView && !marchesThisFrame
-    && cloudRayEntersLayer(dirYUp, sceneDistanceKm, cloud, atmosphere);
+  const bool entersLayer = cloudRayEntersLayer(dirYUp, sceneDistanceKm, cloud, atmosphere);
+  const bool rests = entersLayer && interleaved && historyEnabled && !cloudDebugView && !marchesThisFrame;
   CloudMarchResult result = cloudEmptyMarchResult();
-  if (!rests) {
+  if (entersLayer && !rests)
+  {
     result = cloudMarch(dirYUp, settings, jitter, cloud, atmosphere);
   }
-  vec4 current = vec4(result.radiance, result.transmittance);
+  const vec4 current = vec4(result.radiance, result.transmittance);
   bool hidden = !rests && sceneDistanceKm < 1e8f && result.firstHitKm < 0.0f;
 
-  // Neighbourhood of the current frame within the tile, the range the history is clamped to. At quarter rate it spans
-  // 5x5, the smallest window around a marching pixel that holds others.
+  // Resting and hidden pixels contribute no samples to their neighbours' history clamp.
   tileLayer[localId.y][localId.x] = hidden || rests ? vec4(0.0f, 0.0f, 0.0f, kHiddenMark) : current;
   tileDepth[localId.y][localId.x] = vec2(result.meanDepthKm, result.meanDepthKm > 0.0f ? 1.0f - result.transmittance : 0.0f);
   GroupMemoryBarrierWithGroupSync();
+
+  // At quarter rate a marching pixel needs a 5x5 window to find other marching pixels.
   const int neighbourhoodRadius = quarterRate ? 2 : 1;
   vec4 neighbourhoodMin = current;
   vec4 neighbourhoodMax = current;
   vec2 neighbourhoodDepth = vec2(0.0f);
-  [unroll]
-  for (int dy = -2; dy <= 2; ++dy) {
+  const bool reachedClouds = result.firstHitKm >= 0.0f;
+
+  // Even a miss can need the neighbourhood depth for motion if transmittance rounds below one.
+  if (rests || reachedClouds || result.transmittance < 1.0f)
+  {
     [unroll]
-    for (int dx = -2; dx <= 2; ++dx) {
-      if (max(abs(dx), abs(dy)) > neighbourhoodRadius) {
-        continue;
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+      [unroll]
+      for (int dx = -2; dx <= 2; ++dx)
+      {
+        if (max(abs(dx), abs(dy)) > neighbourhoodRadius)
+        {
+          continue;
+        }
+        const int2 neighbour = clamp(int2(localId) + int2(dx, dy), int2(0), int2(7));
+        const vec4 value = tileLayer[neighbour.y][neighbour.x];
+        if (value.a >= 0.0f)
+        {
+          neighbourhoodMin = min(neighbourhoodMin, value);
+          neighbourhoodMax = max(neighbourhoodMax, value);
+        }
+        const vec2 depth = tileDepth[neighbour.y][neighbour.x];
+        neighbourhoodDepth += vec2(depth.x * depth.y, depth.y);
       }
-      const int2 neighbour = clamp(int2(localId) + int2(dx, dy), int2(0), int2(7));
-      const vec4 value = tileLayer[neighbour.y][neighbour.x];
-      if (value.a >= 0.0f) {
-        neighbourhoodMin = min(neighbourhoodMin, value);
-        neighbourhoodMax = max(neighbourhoodMax, value);
-      }
-      const vec2 depth = tileDepth[neighbour.y][neighbour.x];
-      neighbourhoodDepth += vec2(depth.x * depth.y, depth.y);
     }
   }
+
   const float neighbourhoodDepthKm = neighbourhoodDepth.y > 1e-4f
     ? neighbourhoodDepth.x / neighbourhoodDepth.y
     : kReprojectionFallbackKm;
@@ -361,44 +368,39 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   vec4 filtered = current;
   float historyWeight = 0.0f;
   float age = 1.0f;
-  if (rests) {
-    // The history is reprojected at the marching neighbours' cloud depth.
-    const float reprojectionKm = min(neighbourhoodDepthKm, sceneDistanceKm);
+  if (rests || (historyEnabled && reachedClouds))
+  {
+    // Resting pixels borrow their neighbours' depth. A marched ray that missed keeps its empty layer.
+    const float hitDepthKm = result.meanDepthKm > 0.0f ? result.meanDepthKm : kReprojectionFallbackKm;
+    const float reprojectionKm = min(rests ? neighbourhoodDepthKm : hitDepthKm, sceneDistanceKm);
     const vec3 previousPosition = cloudPreviousTranslatedPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
     const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, previousPosition, vec3(0.0f)));
     float footprint = 0.0f;
     float historyAge = 0.0f;
     const vec4 history = sampleHistory(CloudLayerHistory, true, previousUv, footprint, historyAge);
-    if (all(previousUv > vec2(0.0f)) && all(previousUv < vec2(1.0f)) && footprint > 0.0f) {
-      filtered = history;
-      historyWeight = 1.0f;
-      age = historyAge;
-    } else {
-      result = cloudMarch(dirYUp, settings, jitter, cloud, atmosphere);
-      current = vec4(result.radiance, result.transmittance);
-      hidden = sceneDistanceKm < 1e8f && result.firstHitKm < 0.0f;
-      filtered = current;
+
+    if (all(previousUv > vec2(0.0f)) && all(previousUv < vec2(1.0f)) && footprint > 0.0f)
+    {
+      if (rests)
+      {
+        filtered = history;
+        historyWeight = 1.0f;
+        age = historyAge;
+      }
+      else
+      {
+        // Average newly uncovered sky evenly until its history reaches the tier's blend weight.
+        const float blend = max(saturate(cloud.historyBlend), 1.0f / (historyAge + 1.0f));
+        historyWeight = 1.0f - blend;
+        filtered = lerp(clamp(history, neighbourhoodMin, neighbourhoodMax), current, blend);
+        age = min(historyAge + 1.0f, kMaxHistoryAge);
+      }
     }
-  }
-
-  // A ray that met no cloud has exactly no layer, which no history may blur onto it.
-  const bool reachedClouds = result.firstHitKm >= 0.0f;
-
-  if (!rests && historyEnabled && reachedClouds) {
-    // The pixel's centre, without this frame's jitter, at the cloud's depth, back where the cloud was a frame ago.
-    const float reprojectionKm = min(result.meanDepthKm > 0.0f ? result.meanDepthKm : kReprojectionFallbackKm, sceneDistanceKm);
-    const vec3 previousPosition = cloudPreviousTranslatedPosition(pixelDirection, reprojectionKm, cloud, atmosphere);
-    const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, previousPosition, vec3(0.0f)));
-    float footprint = 0.0f;
-    float historyAge = 0.0f;
-    const vec4 history = sampleHistory(CloudLayerHistory, true, previousUv, footprint, historyAge);
-    if (all(previousUv > vec2(0.0f)) && all(previousUv < vec2(1.0f)) && footprint > 0.0f) {
-      // A young history (sky a facade just uncovered) is averaged evenly with this frame, so that its first,
-      // noisiest frames do not linger at the tier's long history weight.
-      const float blend = max(saturate(cloud.historyBlend), 1.0f / (historyAge + 1.0f));
-      historyWeight = 1.0f - blend;
-      filtered = lerp(clamp(history, neighbourhoodMin, neighbourhoodMax), current, blend);
-      age = min(historyAge + 1.0f, kMaxHistoryAge);
+    else if (rests)
+    {
+      result = cloudMarch(dirYUp, settings, jitter, cloud, atmosphere);
+      hidden = sceneDistanceKm < 1e8f && result.firstHitKm < 0.0f;
+      filtered = vec4(result.radiance, result.transmittance);
     }
   }
 
@@ -435,24 +437,28 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
 
   tileReflection[localId.y][localId.x] = reflectsSky ? reflection : vec4(0.0f, 0.0f, 0.0f, kHiddenMark);
   GroupMemoryBarrierWithGroupSync();
-  vec4 reflectionMin = reflection;
-  vec4 reflectionMax = reflection;
-  [unroll]
-  for (int ry = -1; ry <= 1; ++ry) {
+
+  // A planar reflection mirrors the camera ray, so its history reprojects along that ray like the open sky.
+  vec4 filteredReflection = reflection;
+  if (reflectsSky && (cloud.flags & CLOUD_FLAG_HISTORY_VALID) != 0)
+  {
+    vec4 reflectionMin = reflection;
+    vec4 reflectionMax = reflection;
     [unroll]
-    for (int rx = -1; rx <= 1; ++rx) {
-      const vec4 value = tileReflection[clamp(int(localId.y) + ry, 0, 7)][clamp(int(localId.x) + rx, 0, 7)];
-      if (value.a >= 0.0f) {
-        reflectionMin = min(reflectionMin, value);
-        reflectionMax = max(reflectionMax, value);
+    for (int ry = -1; ry <= 1; ++ry)
+    {
+      [unroll]
+      for (int rx = -1; rx <= 1; ++rx)
+      {
+        const vec4 value = tileReflection[clamp(int(localId.y) + ry, 0, 7)][clamp(int(localId.x) + rx, 0, 7)];
+        if (value.a >= 0.0f)
+        {
+          reflectionMin = min(reflectionMin, value);
+          reflectionMax = max(reflectionMax, value);
+        }
       }
     }
-  }
 
-  // The sky a planar mirror or pane reflects lies, seen from the camera, along the camera's own ray, mirrored, so
-  // its history is where that ray's direction looked a frame ago, as for the open sky.
-  vec4 filteredReflection = reflection;
-  if (reflectsSky && (cloud.flags & CLOUD_FLAG_HISTORY_VALID) != 0) {
     const vec3 virtualPosition = pixelDirection * (reflectionDepthKm * cloud.worldUnitsPerKm);
     const vec2 previousUv = cameraNDCToScreenUV(cb.camera, cameraTranslatedWorldPosToPrevNDC(cb.camera, virtualPosition, vec3(0.0f)));
     float footprint = 0.0f;

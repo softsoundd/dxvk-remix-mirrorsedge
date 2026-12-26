@@ -21,7 +21,7 @@
 */
 #pragma once
 
-// The view march through the cloud layer, shared by the screen pass and the reflection dome.
+// The screen, glossy reflection and dome passes share this march through the cloud layer.
 //
 // Output is the layer as premultiplied radiance C and transmittance T, defined so the background composites
 // as C + T B with B the radiance the atmosphere alone gives that pixel (the sky-view LUT's sky, or the scene
@@ -40,6 +40,7 @@
 // shortens steps there. A ray that exhausts its budget integrates the rest in four coarse steps.
 
 #include "rtx/pass/clouds/cloud_lighting.slangh"
+#include "rtx/utility/debug_view_indices.h"
 
 struct CloudAirSegment {
   vec3 inScatter;
@@ -162,7 +163,7 @@ float cloudMarchSample(
   return extinction;
 }
 
-// Returns whether a ray enters the layer within maxDistanceKm, the bound cloudMarch applies.
+// Resting pixels can reuse history anywhere the ray enters the layer, even where the horizon bias hides it.
 bool cloudRayEntersLayer(vec3 dirYUp, float maxDistanceKm, CloudArgs cloud, AtmosphereArgs atmosphere) {
   if (!cloud.enabled) {
     return false;
@@ -175,6 +176,19 @@ bool cloudRayEntersLayer(vec3 dirYUp, float maxDistanceKm, CloudArgs cloud, Atmo
       return true;
     }
   }
+  return false;
+}
+
+// Horizontal distance from the eye grows along the ray, so one endpoint bounds the fade.
+// Keep every step in a partly faded span. Even empty steps set the positions of later samples.
+bool cloudSpanFullyFaded(vec2 entryKm, vec2 exitKm, CloudArgs cloud)
+{
+  if (cloud.horizonBiasShiftKm > 0.0f && abs(cloud.horizonBias) == 1.0f && cloud.debugView != DEBUG_VIEW_CLOUD_SAMPLE_COUNT)
+  {
+    const vec2 endpoint = cloud.horizonBias > 0.0f ? exitKm : entryKm;
+    return cloudHorizonBiasReduction(endpoint, cloud) == 1.0f;
+  }
+
   return false;
 }
 
@@ -217,9 +231,14 @@ CloudMarchResult cloudMarch(vec3 dirYUp, CloudMarchSettings settings, float jitt
       continue;
     }
 
-    // The coverage and type fields vary over tens of km, so the slab's entry and exit bound them along the ray.
     const vec3 entryKm = cloud.cameraPositionKm + dirYUp * tEntry;
     const vec3 exitKm = cloud.cameraPositionKm + dirYUp * tExit;
+    if (cloudSpanFullyFaded(entryKm.xz, exitKm.xz, cloud))
+    {
+      continue;
+    }
+
+    // Coverage and type vary slowly enough to interpolate between the endpoints.
     const vec2 controlsEntry = cloudControls(entryKm.xz, cloud);
     const vec2 controlsExit = cloudControls(exitKm.xz, cloud);
 
