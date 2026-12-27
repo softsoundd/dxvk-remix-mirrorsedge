@@ -572,6 +572,12 @@ struct Surface
     get { return packedFlagGet(data13.z, 1 << 30); }
   }
 
+  // Marks solid player geometry whose visibility hits can fade near the receiver.
+  property bool isOpaquePlayerModel
+  {
+    get { return packedFlagGet(data13.z, 1u << 31); }
+  }
+
   // rtx.d3d9.ue3MaterialFades: how far the material parameters that fade this draw have faded it in.
   property bool hasFadeCoverage
   {

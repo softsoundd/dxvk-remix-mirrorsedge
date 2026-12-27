@@ -25,6 +25,7 @@
 #include "rtx/concept/surface/surface.slangh"
 #include "rtx/concept/surface_material/surface_material.slangh"
 #include "rtx/utility/packing.slangh"
+#include "rtx/utility/geometry_flags.slangh"
 #include "rtx/algorithm/resolve.slangh"
 #include "rtx/algorithm/volume_lighting.slangh"
 
@@ -36,45 +37,82 @@ static const uint visibilityModeEnableSubsurfaceMaterials = (1 << 3);  // Enable
 static const uint visibilityModeEnablePom = (1 << 4);                  // Enable parallax occlusion mapping visibility
 static const uint visibilityModeOpaqueOnly = (1 << 5);                 // Only query visibility for opaque only, no alphatest/blend
 static const uint visibilityModeLeanOpaqueHits = (1 << 6);             // Evaluate only the opacity of opaque hits, without generating their normals and tangents
+static const uint visibilityModeViewModelContact = (1 << 7);           // Include contact shadows on directly lit camera surfaces.
 
 // Visibility Helper Functions
+
+// Previous TLAS indices must be mapped before reading the current surface table.
+bool tryGetVisibilitySurfaceIndex(RayHitInfo hit, bool usePreviousTLAS, out uint index)
+{
+  index = calculateSurfaceIndex(hit);
+  if (!usePreviousTLAS)
+  {
+    return true;
+  }
+
+  // View models have no inter-frame mapping.
+  uint mappingCount;
+  uint mappingStride;
+  surfaceMapping.GetDimensions(mappingCount, mappingStride);
+  if ((hit.customIndex & CUSTOM_INDEX_IS_VIEW_MODEL) || index >= mappingCount)
+  {
+    return false;
+  }
+
+  index = surfaceMapping[index];
+  return index < cb.surfaceCount;
+}
+
+bool shouldSkipShadowBackface(RayHitInfo hit, bool usePreviousTLAS)
+{
+  uint index;
+  if (!tryGetVisibilitySurfaceIndex(hit, usePreviousTLAS, index))
+  {
+    return false;
+  }
+  return surfaces[index].cullBackfacesInShadows;
+}
 
 // Returns the attenuation factor for the surface, i.e. (1.0 - opacity)
 vec3 handleVisibilityVertex<let VisibilityMode : uint>(
   Ray ray,
   RayHitInfo rayHitInfo,
   const bool usePreviousTLAS,
-  const bool allowThinOpaqueSecondaryRays)
+  const bool allowThinOpaqueSecondaryRays,
+  const float segmentStart,
+  inout float playerShadowCoverage,
+  out bool opaquePlayerHit)
 {
-  RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
-  
-  if (usePreviousTLAS)
+  opaquePlayerHit = false;
+
+  // Treat unmapped candidates as transparent to avoid biasing ReSTIR against missing surfaces.
+  uint surfaceIndex;
+  if (!tryGetVisibilitySurfaceIndex(rayHitInfo, usePreviousTLAS, surfaceIndex))
   {
-    // View model instances don't have an inter-frame mapping, assume they're transparent
-    if (rayHitInfo.customIndex & CUSTOM_INDEX_IS_VIEW_MODEL)
-    {
-      return vec3(1.0f);
-    }
-
-    // Map the surface index from the previous frame to the current frame
-    uint mappingCount;
-    uint mappingStride;
-    surfaceMapping.GetDimensions(mappingCount, mappingStride);
-    if (rayInteraction.surfaceIndex >= mappingCount)
-    {
-      return vec3(1.0f);
-    }
-    rayInteraction.surfaceIndex = surfaceMapping[rayInteraction.surfaceIndex];
-
-    if (rayInteraction.surfaceIndex >= cb.surfaceCount)
-    {
-      // Surface no longer exists - assume it was transparent, which is safer than
-      // assuming an opaque surface, because that would introduce more bias in ReSTIR
-      return vec3(1.0f);
-    }
+    return vec3(1.0f);
   }
 
-  Surface surface = surfaces[uint(rayInteraction.surfaceIndex)]; 
+  Surface surface = surfaces[surfaceIndex];
+
+  if (cb.enableShadowBackfaceSkip && !rayHitInfo.frontHit && surface.cullBackfacesInShadows)
+  {
+    return vec3(1.0f);
+  }
+
+  if (surface.isOpaquePlayerModel)
+  {
+    const float distance = segmentStart + rayHitInfo.hitDistance;
+    opaquePlayerHit = distance >= cb.playerModelShadowContactDistance;
+    if (!opaquePlayerHit)
+    {
+      // The front and back of a limb can arrive in either order, so count the deepest crossing once.
+      playerShadowCoverage = max(playerShadowCoverage, smoothstep(0.0f, cb.playerModelShadowContactDistance, distance));
+    }
+    return vec3(1.0f);
+  }
+
+  RayInteraction rayInteraction = rayInteractionCreate(ray, rayHitInfo);
+  rayInteraction.surfaceIndex = surfaceIndex;
 
   // Since during visibility testing, we dont need all the data, we can just explicitly
   //   initialize these values and  help the compiler generate more optimal code paths.
@@ -336,14 +374,157 @@ struct VisibilityResult {
   bool hasPOMHit;
 };
 
+// Only a straight primary ray can recover the limb position from the original hit distance.
+bool useViewModelLightPosition(GeometryFlags flags)
+{
+  return cb.ue3ForegroundRayTMax > 0.0f && flags.isViewModel && !flags.performedAnyPSR() &&
+    !flags.pomOpaqueSurfaceEncountered && flags.portalSpace == PORTAL_SPACE_NONE;
+}
+
+bool isViewModelPositionDisplaced(float distance, float hitDistance)
+{
+  // Ignore the rounding difference between barycentric reconstruction and the camera hit.
+  return distance > 0.0f && hitDistance <= cb.ue3ForegroundRayTMax &&
+    hitDistance - distance > 0.001f * cb.metersToWorldUnitScale;
+}
+
+float3 viewModelLightPosition(float3 visibilityPosition, float3 cameraPosition, float hitDistance)
+{
+  const float3 fromCamera = visibilityPosition - cameraPosition;
+  const float distance = length(fromCamera);
+
+  // Keep the original barycentric position for unoccluded limbs, including Intermediate draws.
+  if (isViewModelPositionDisplaced(distance, hitDistance))
+  {
+    return cameraPosition + fromCamera * (hitDistance / distance);
+  }
+  return visibilityPosition;
+}
+
+// Start at the wall exit along the limb-to-light ray so the shadow follows the limb.
+// See the foreground lighting section in documentation/UE3Compatibility.md.
+float3 viewModelShadowOrigin(float3 visiblePoint, float3 limbPoint, float3 lightPoint, bool previous)
+{
+  if (all(visiblePoint == limbPoint))
+  {
+    return visiblePoint;
+  }
+
+  const float gap = length(visiblePoint - limbPoint);
+  const float3 toLight = lightPoint - limbPoint;
+  const float lightDistance = length(toLight);
+  const float bias = length(calculateRayOffset(calculatePositionError(visiblePoint), float3(1, 0, 0)));
+  const float clearance = max(4.0f * bias, 0.001f * cb.metersToWorldUnitScale);
+  if (gap <= clearance || lightDistance <= clearance)
+  {
+    return visiblePoint;
+  }
+
+  // Limit the search at grazing angles and reject entry faces that could cast a shadow.
+  RayDesc probe;
+  probe.Origin = limbPoint;
+  probe.Direction = toLight / lightDistance;
+  probe.TMin = 0.0f;
+  probe.TMax = min(lightDistance - clearance, 3.0f * gap);
+  RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> wall;
+  if (previous)
+  {
+    wall.TraceRayInline(previousTopLevelAS, RAY_FLAG_NONE, OBJECT_MASK_OPAQUE, probe);
+  }
+  else
+  {
+    wall.TraceRayInline(topLevelAS, RAY_FLAG_NONE, OBJECT_MASK_OPAQUE, probe);
+  }
+  while (wall.Proceed())
+  {
+  }
+  if (wall.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+  {
+    return visiblePoint;
+  }
+  if (wall.CommittedTriangleFrontFace())
+  {
+    return visiblePoint;
+  }
+
+  const float exitT = wall.CommittedRayT();
+  const float weight = 1.0f - smoothstep(2.0f * gap, 3.0f * gap, exitT);
+  const float3 exitPoint = limbPoint + probe.Direction * (exitT + clearance);
+  const float3 shift = (exitPoint - visiblePoint) * weight;
+  const float shiftLength = length(shift);
+  if (shiftLength <= clearance)
+  {
+    return visiblePoint;
+  }
+
+  // In a corner or thin wall the exit can be on the wrong side of another surface.
+  // Require an unobstructed segment from the known safe point, including the visible mesh.
+  probe.Origin = visiblePoint;
+  probe.Direction = shift / shiftLength;
+  probe.TMax = shiftLength;
+  RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> guard;
+  if (previous)
+  {
+    guard.TraceRayInline(previousTopLevelAS, RAY_FLAG_NONE, OBJECT_MASK_ALL_STANDARD | OBJECT_MASK_VIEWMODEL, probe);
+  }
+  else
+  {
+    guard.TraceRayInline(topLevelAS, RAY_FLAG_NONE, OBJECT_MASK_ALL_STANDARD | OBJECT_MASK_VIEWMODEL, probe);
+  }
+  while (guard.Proceed())
+  {
+  }
+  return guard.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? visiblePoint : visiblePoint + shift;
+}
+
+// Restrict first-person contact to nearby ground because the two sets of feet can land in different places.
+float calculateViewModelContactCoverage(Ray ray, float receiverUp, bool usePreviousTLAS, out float contactT)
+{
+  contactT = ray.tMax;
+  const float3 cameraPosition = usePreviousTLAS ? cameraGetPreviousWorldPosition(cb.camera) : cameraGetWorldPosition(cb.camera);
+  const float3 toCamera = (cameraPosition - ray.origin) / cb.metersToWorldUnitScale;
+  const float height = cb.isZUp ? toCamera.z : toCamera.y;
+  const float weight = smoothstep(0.5f, 0.85f, receiverUp) * smoothstep(0.35f, 0.7f, height) *
+                       (1.0f - smoothstep(2.2f, 2.5f, length(toCamera)));
+  if (weight <= 0.0f)
+  {
+    return 0.0f;
+  }
+
+  const float fade = cb.playerModelShadowContactDistance;
+  ray.tMax = min(ray.tMax, fade);
+  RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+  if (usePreviousTLAS)
+  {
+    query.TraceRayInline(previousTopLevelAS, RAY_FLAG_NONE, OBJECT_MASK_VIEWMODEL, rayToRayDesc(ray));
+  }
+  else
+  {
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, OBJECT_MASK_VIEWMODEL, rayToRayDesc(ray));
+  }
+  while (query.Proceed())
+  {
+  }
+  if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+  {
+    return 0.0f;
+  }
+
+  contactT = query.CommittedRayT();
+
+  // Soften the exit edge if the first-person sole itself intersects the floor.
+  const float exitWeight = query.CommittedTriangleFrontFace() ? 1.0f : smoothstep(0.0f, 0.2f * fade, contactT);
+  return weight * exitWeight * (1.0f - smoothstep(0.0f, fade, contactT));
+}
+
 VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   Ray visibilityRay,
   uint8_t rayMask, uint8_t expectedRayPortalIndex, PortalSpace2BitsType rayOriginPortalSpace,
-  // ViewModel instances are not to occlude anything but rays originating from a ViewModel surface
   bool hasRayOriginatedFromViewModel = false,
   bool usePreviousTLAS = false,
   bool clearOpaqueHitAttenuation = true,
-  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays)
+  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays,
+  float receiverUp = 0.0f)
 {
   // Exclude the portals from the ray mask because we have special handling for them.
   rayMask &= ~OBJECT_MASK_PORTAL;
@@ -354,6 +535,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   result.rayDirection = visibilityRay.direction;
 
   const float originalTMax = visibilityRay.tMax;
+  const Ray originalRay = visibilityRay;
 
   // If we're expecting to cross a particular portal, test whether the ray intersects that portal first.
   // If it doesn't, there's no need to trace any rays as the result is always "invisible".
@@ -397,6 +579,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   uint shadowBackfaceSkipCount = 0;
   const uint maxShadowBackfaceSkips = 8;
   float skippedShadowBackfaceT = 0.0f;
+  float playerShadowCoverage = 0.0f;
 
   while (true)
   {
@@ -427,17 +610,19 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
         RayHitInfo rayHitInfo;
         RAY_HIT_INFO_CREATE_RAY_QUERY_CANDIDATE(rayHitInfo, rayQuery)
 
-        if (cb.enableShadowBackfaceSkip && !rayHitInfo.frontHit)
-        {
-          const Surface skipSurface = surfaces[calculateSurfaceIndex(rayHitInfo)];
-          if (skipSurface.cullBackfacesInShadows)
-          {
-            continue;
-          }
-        }
-
+        const float segmentStart = skippedShadowBackfaceT +
+          (expectedRayPortalIndex == invalidRayPortalIndex ? portalIntersectionT : 0.0f);
+        bool opaquePlayerHit;
         vec3 surfaceAttenuation = handleVisibilityVertex<VisibilityMode>(
-          visibilityRay, rayHitInfo, usePreviousTLAS, allowThinOpaqueSecondaryRays);
+          visibilityRay, rayHitInfo, usePreviousTLAS, allowThinOpaqueSecondaryRays,
+          segmentStart, playerShadowCoverage, opaquePlayerHit);
+
+        // Keep searching for a closer blocker when the ray needs an accurate hit distance.
+        if (opaquePlayerHit)
+        {
+          rayQuery.CommitNonOpaqueTriangleHit();
+          continue;
+        }
 
         vec3 prevAttenuation = result.attenuation;
         result.attenuation *= surfaceAttenuation;
@@ -462,8 +647,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
           shadowBackfaceSkipCount < maxShadowBackfaceSkips)
       {
         RAY_HIT_INFO_CREATE_RAY_QUERY_COMMITTED(skipHitInfo, rayQuery)
-        const Surface skipSurface = surfaces[calculateSurfaceIndex(skipHitInfo)];
-        if (skipSurface.cullBackfacesInShadows)
+        if (shouldSkipShadowBackface(skipHitInfo, usePreviousTLAS))
         {
           const float t = rayQuery.CommittedRayT();
           const vec3 hitP = visibilityRay.origin + visibilityRay.direction * t;
@@ -525,6 +709,27 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
     }
   }
   
+  if (!result.hasOpaqueHit)
+  {
+    if ((VisibilityMode & visibilityModeViewModelContact) && cb.enableViewModelContactShadows &&
+        !hasRayOriginatedFromViewModel && (rayMask & OBJECT_MASK_PLAYER_MODEL) && !cb.numActiveRayPortals)
+    {
+      // Fully overlapping contacts must also occlude the light during RTXDI sample reuse.
+      float contactT;
+      playerShadowCoverage += calculateViewModelContactCoverage(originalRay, receiverUp, usePreviousTLAS, contactT);
+      if (playerShadowCoverage >= 1.0f)
+      {
+        result.hasOpaqueHit = true;
+        result.hitDistance = contactT;
+        if (clearOpaqueHitAttenuation)
+        {
+          result.attenuation = vec3(0.0f);
+        }
+        return result;
+      }
+    }
+    result.attenuation *= 1.0f - playerShadowCoverage;
+  }
   return result;
 }
 
@@ -629,7 +834,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   VisibilityResult result = traceVisibilityRay<VisibilityMode>(
     visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace,
     hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation,
-    allowThinOpaqueSecondaryRays);
+    allowThinOpaqueSecondaryRays, cb.isZUp ? minimalSurfaceInteraction.geometryNormal.z : minimalSurfaceInteraction.geometryNormal.y);
 
   // We want to calculate the attenuation from the light to the surface - which is why we use targetPosition (light) and neg-direction (light to surface)
   result.attenuation *= calcVolumetricAttenuation(cb.volumeArgs, none, false, result.hitDistance, targetPosition, -visibilityRay.direction);

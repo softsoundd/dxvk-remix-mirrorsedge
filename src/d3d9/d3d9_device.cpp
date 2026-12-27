@@ -1640,10 +1640,6 @@ namespace dxvk {
 
     D3D9DeviceLock lock = LockDevice();
 
-    // NV-DXVK start: UE3 foreground draw boundary
-    m_rtx.OnClear(Flags);
-    // NV-DXVK end
-
     const auto& vp = m_state.viewport;
     const auto& sc = m_state.scissorRect;
 
@@ -1670,6 +1666,14 @@ namespace dxvk {
             && pRects[0].x2 >= offset.x + int32_t(extent.width) && pRects[0].y2 >= offset.y + int32_t(extent.height))
         Count = 0;
     }
+
+    // NV-DXVK start
+    // A partial clear cannot start the UE3 foreground group for the whole viewport.
+    if (!Count && offset.x == int32_t(vp.X) && offset.y == int32_t(vp.Y) &&
+        extent.width == vp.Width && extent.height == vp.Height) {
+      m_rtx.OnClear(Flags);
+    }
+    // NV-DXVK end
 
     // Here, Count of 0 will denote whether or not to care about user rects.
     VkClearValue clearValueDepth;

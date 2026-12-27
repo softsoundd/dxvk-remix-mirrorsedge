@@ -718,7 +718,7 @@ namespace dxvk {
         m_currentUe3PassType = Ue3PassType::SceneCapture;
         // Undo probe draws that armed the main-view gate before mirror/oblique detection.
         if (!m_ue3ForegroundDpgActive) {
-          m_ue3SeenMainViewWorldDraw = false;
+          m_ue3SceneDepthImage = nullptr;
         }
         m_activeDrawCallState.allowMainCameraUpdate = false;
         m_activeDrawCallState.ue3PassDescription = describeUe3PassType(m_currentUe3PassType);

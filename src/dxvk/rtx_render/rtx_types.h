@@ -965,9 +965,7 @@ struct DrawCallState {
   // UE3 pass classification for diagnostics (points to a static string)
   const char* ue3PassDescription = "Unknown";
 
-  // Draw happened in UE3's SDPG_Foreground segment (after the mid-scene depth-only clear):
-  // first-person overlay geometry such as arms, held weapon, muzzle flash.
-  // See rtx.d3d9.ue3ForegroundDpgIsViewModel.
+  // The game drew this section in SDPG_Foreground after clearing the main scene depth.
   bool isUe3ForegroundDpg = false;
 
   float minZ = 0.0f;

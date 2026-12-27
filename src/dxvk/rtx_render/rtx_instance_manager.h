@@ -38,6 +38,7 @@
 #include "rtx_camera_manager.h"
 #include "dxvk_cmdlist.h"
 #include "rtx_opacity_micromap_manager.h"
+#include "rtx_option.h"
 
 namespace dxvk 
 {
@@ -147,8 +148,10 @@ public:
   // Rays can then hit the instance even when its geometric mask is 0.
   // setFrameLastUpdated clears it on the next frame.
   void markTracedThroughBillboards() const { m_isTracedThroughBillboards = true; }
-  // Returns true if a new camera type was registered
-  bool registerCamera(CameraType::Enum cameraType, uint32_t frameIndex);
+
+  // Returns true on the first draw from this camera type in the current frame.
+  bool registerCamera(const DrawCallState& drawCall);
+  bool wasDrawnInUe3Foreground() const { return m_drawnInUe3Foreground; }
   bool isCameraRegistered(CameraType::Enum cameraType) const;
   void setCustomIndexBit(uint32_t oneBitMask, bool value);
   bool getCustomIndexBit(uint32_t oneBitMask) const;
@@ -160,6 +163,7 @@ public:
     return m_materialType;
   }
   bool isOpaque() const;
+  bool isOpaqueToVisibilityRays() const;
 
   uint32_t getAlbedoOpacityTextureIndex() const { return m_albedoOpacityTextureIndex; }
   uint32_t getSamplerIndex() const { return m_samplerIndex; }
@@ -292,6 +296,7 @@ private:
 
   bool m_isHidden = false;
   bool m_isPlayerModel = false;
+  bool m_drawnInUe3Foreground = false;
   bool m_isWorldSpaceUI = false;
   bool m_isUnordered = false;
   bool m_isObjectToWorldMirrored = false;
@@ -372,6 +377,16 @@ struct IntersectionBillboard {
 //  and the GPU buffers which are required by VK for instancing.
 class InstanceManager : public CommonDeviceObject {
 public:
+  RTX_OPTION("rtx.viewModel", float, ue3ForegroundRangeMeters, 0.f,
+             "Draws opaque UE3 foreground limbs and equipment over the world within this distance of the camera in meters. "
+             "Requires UE3 foreground detection and a scene without ray portals. Zero keeps ordinary depth testing.");
+  RTX_OPTION("rtx.playerModel", float, shadowContactFadeMeters, 0.f,
+             "Fades the hidden third-person body's shadow near surfaces it intersects. "
+             "Sets the distance in meters along the shadow ray at which the shadow reaches full strength. Zero disables the fade.");
+  RTX_OPTION("rtx.playerModel", bool, viewModelContactShadows, false,
+             "Blends the visible feet into the third-person shadow on the ground below the camera. "
+             "Requires Primary Shadows and a nonzero Shadow Contact Fade.");
+
   InstanceManager(InstanceManager const&) = delete;
   InstanceManager& operator=(InstanceManager const&) = delete;
 
@@ -460,6 +475,9 @@ public:
   const std::array<Matrix3, 2>& getEyeShadingToWorld() const { return m_eyeShadingToWorld; }
   const std::array<Matrix3, 2>& getEyeWorldToShading() const { return m_eyeWorldToShading; }
   float getViewModelDistanceScale() const { return m_viewModelDistanceScale; }
+  float getUe3ForegroundRayTMax() const { return m_ue3ForegroundRayTMax; }
+  float calculatePlayerModelShadowContactDistance() const;
+  bool useViewModelContactShadows() const;
 
   void createPlayerModelVirtualInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
 
@@ -524,6 +542,7 @@ private:
   bool m_hasViewModelEyeCorrection = false;
   // Mean linear scale of this frame's view-model perspective correction (1 without one).
   float m_viewModelDistanceScale = 1.0f;
+  float m_ue3ForegroundRayTMax = 0.f;
 
   // Previous frame's view-model FOV, for detecting in-progress zoom transitions.
   float m_heldEquipmentPrevFovDegrees = -1.f;

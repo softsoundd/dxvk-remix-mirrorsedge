@@ -148,6 +148,7 @@ struct RAB_Surface
   MinimalRayInteraction minimalRayInteraction;
   MinimalSurfaceInteraction minimalSurfaceInteraction;
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction;
+  float3 visibilityPosition;
 
   float hitDistance;
   PortalSpace2BitsType portalSpace;
@@ -155,8 +156,24 @@ struct RAB_Surface
   uint8_t objectMask;
 
   float3 virtualWorldPosition;
+  bool useViewModelPosition;
   bool hasStaticObjectMotion;
 };
+
+// RTXDI samples lights at the same position as final shading.
+// ReSTIR GI uses the camera-side position where the indirect paths start.
+void RAB_PrepareLightPosition(inout RAB_Surface surface, GeometryFlags flags)
+{
+#ifdef RAB_HAS_RTXDI_RESERVOIRS
+  surface.useViewModelPosition = useViewModelLightPosition(flags);
+  if (surface.useViewModelPosition)
+  {
+    surface.visibilityPosition = surface.minimalSurfaceInteraction.position;
+    surface.minimalSurfaceInteraction.position = viewModelLightPosition(
+      surface.visibilityPosition, cameraGetWorldPosition(cb.camera), surface.hitDistance);
+  }
+#endif
+}
 
 typedef LightSample RAB_LightSample;
 
@@ -455,6 +472,7 @@ RAB_Surface RAB_GetInactiveGBufferSurface(ivec2 pixel)
   surface.objectMask = geometryFlags.objectMask;
   surface.hitDistance = hitDistance;
   surface.virtualWorldPosition = cameraGetWorldPosition(cb.camera) + cameraDirections.worldDirection * hitDistance;
+  RAB_PrepareLightPosition(surface, geometryFlags);
 
   return surface;
 }
@@ -543,6 +561,7 @@ RAB_Surface RAB_GetGBufferSurface(ivec2 pixel, bool previousFrame, ivec2 compact
   const float3 cameraPositon = cameraGetWorldPosition(cb.camera);
   const float3 primaryRayDirection = cameraPixelCoordinateToDirection(cb.camera, pixel, false).worldDirection;
   surface.virtualWorldPosition = cameraPositon + primaryRayDirection * surface.hitDistance;
+  RAB_PrepareLightPosition(surface, geometryFlags);
 #endif
 
   return surface;
@@ -1049,6 +1068,14 @@ RAB_Surface RAB_GetSurfaceForTemporalBiasCorrection(RAB_Surface currentSurface, 
       }
   
       temporalSurface.minimalSurfaceInteraction.position = temporalSurfaceInteraction.position;
+#ifdef RAB_HAS_RTXDI_RESERVOIRS
+      if (currentSurface.useViewModelPosition)
+      {
+        temporalSurface.visibilityPosition = temporalSurfaceInteraction.position;
+        temporalSurface.minimalSurfaceInteraction.position = viewModelLightPosition(
+          temporalSurface.visibilityPosition, cameraGetPreviousWorldPosition(cb.camera), GBufferLast[prevPixelID].x);
+      }
+#endif
       temporalSurface.minimalSurfaceInteraction.geometryNormal = temporalSurfaceInteraction.geometryNormal;
       temporalSurface.minimalSurfaceInteraction.geometryTangent = temporalSurfaceInteraction.geometryTangent;
       temporalSurface.minimalSurfaceInteraction.geometryBitangent = temporalSurfaceInteraction.geometryBitangent;
@@ -1470,7 +1497,12 @@ bool RAB_TraceLightSampleVisibility(RAB_Surface surface, RAB_LightSample lightSa
 
   const bool isThinOpaqueSubsurface = isThinOpaqueSubsurfaceMaterial(surface.opaqueSurfaceMaterialInteraction);
 
-  const VisibilityResult visibility = traceVisibilityRay<visibilityModeEnableSubsurfaceMaterials>(
+  if (surface.useViewModelPosition)
+  {
+    surface.minimalSurfaceInteraction.position = viewModelShadowOrigin(surface.visibilityPosition,
+      surface.minimalSurfaceInteraction.position, samplePos, cb.enablePreviousTLAS && usePreviousTLAS);
+  }
+  const VisibilityResult visibility = traceVisibilityRay<visibilityModeEnableSubsurfaceMaterials | visibilityModeViewModelContact>(
     surface.minimalSurfaceInteraction, samplePos,
     rayMask, visibilityExpectedRayPortalIndex, visibilityPortalSpace, false,
     0, 0, 1.0,

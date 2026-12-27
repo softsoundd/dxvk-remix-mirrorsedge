@@ -142,6 +142,7 @@ namespace dxvk {
       { "rtx.numGeometryProcessingThreads",                          "4" },
       { "rtx.viewModel.enable",                                      "True" },
       { "rtx.viewModel.enableVirtualInstances",                      "False" },
+      { "rtx.viewModel.ue3ForegroundRangeMeters",                    "2.5" },
       { "rtx.viewModel.hideBelowFovDegrees",                         "25.0" },
       { "rtx.postfx.enableMotionBlurViewModel",                      "True" },
       { "rtx.playerModel.enableInPrimarySpace",                      "False" },
@@ -149,6 +150,8 @@ namespace dxvk {
       { "rtx.playerModel.autoEnableInPrimarySpaceBodyDistance",      "0.0" },
       { "rtx.playerModel.autoEnableInPrimarySpaceDelayFrames",       "5" },
       { "rtx.playerModel.firstPersonMaxDistance",                    "250.0" },
+      { "rtx.playerModel.shadowContactFadeMeters",                   "0.08" },
+      { "rtx.playerModel.viewModelContactShadows",                   "True" },
     }} },
     /* Star Wars Battlefront (2015)               */
     { R"(\\starwarsbattlefront(trial)?\.exe$)", {{

@@ -228,7 +228,8 @@ struct RtSurface {
 
   // eyeDataIndex is the surface's entry in the eye data buffer. The surface counts as an eye only with a valid index.
   void writeGPUData(unsigned char* data, std::size_t& offset, size_t surfaceIndex, uint64_t timeUs,
-      uint32_t gpuMaterialIndex = MATERIAL_INDEX_INVALID, uint32_t eyeDataIndex = eyeDataIndexInvalid) const {
+      uint32_t gpuMaterialIndex = MATERIAL_INDEX_INVALID, uint32_t eyeDataIndex = eyeDataIndexInvalid,
+      bool isOpaquePlayerModel = false) const {
     [[maybe_unused]] const std::size_t oldOffset = offset;
 
     // Note: Position buffer and surface material index are required for proper
@@ -422,7 +423,7 @@ struct RtSurface {
     textureFlags |= highlightGlowTextureIsLinear ? (1 << 27) : 0;
     textureFlags |= (static_cast<uint32_t>(highlightGlowTextureChannel) & 0x3) << 28;
     textureFlags |= color0IsTexcoord ? (1 << 30) : 0;
-    // textureFlags bit 31 unused
+    textureFlags |= static_cast<uint32_t>(isOpaquePlayerModel) << 31;
 
     writeGPUHelper(data, offset, textureFlags);
 

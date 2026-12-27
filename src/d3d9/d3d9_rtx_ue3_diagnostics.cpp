@@ -264,7 +264,7 @@ namespace dxvk {
       " vsHash=0x", std::hex, vsHash,
       " psHash=0x", psHash, std::dec,
       " rt=", rtWidth, "x", rtHeight,
-      " fg=", m_ue3ForegroundDpgActive ? 1 : 0,
+      " fg=", isUe3ForegroundDraw(),
       " reason=", reason));
   }
 

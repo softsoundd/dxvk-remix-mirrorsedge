@@ -100,6 +100,9 @@ Texture2D<float4> PrimaryWorldPositionWorldTriangleNormal;
 [[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_POSITION_ERROR_INPUT)]]
 Texture2D<float> PrimaryPositionError;
 
+[[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_HIT_DISTANCE_INPUT)]]
+Texture2D<float> PrimaryHitDistance;
+
 // Holds the attenuation of the path to the primary surface, including a PSR path's. It is read only at PSR pixels while shadowEdgeUsesReflectedLight is set.
 [[vk::binding(INTEGRATE_DIRECT_BINDING_PRIMARY_ATTENUATION_INPUT)]]
 Texture2D<uint> PrimaryAttenuation;

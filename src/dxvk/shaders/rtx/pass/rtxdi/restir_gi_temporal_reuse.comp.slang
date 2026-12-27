@@ -225,7 +225,12 @@ void main(int2 thread_id : SV_DispatchThreadID)
   bool discardEnlargedPixels = cb.enableReSTIRGIDiscardEnlargedPixels;
   float reflectionReprojectionWeight = 0;
   float reprojectionDistance = 0;
-  if (cb.enableReSTIRGIReflectionReprojection > 0 && reflectionWeight > 0.05 && length(prevPixelCenter - currentPixelCenter) > 1)
+
+  // Reproject a clipped limb with its motion because the history buffer still stores limb depth.
+  const bool displacedViewModel = useViewModelLightPosition(geometryFlags) &&
+    isViewModelPositionDisplaced(length(surface.minimalSurfaceInteraction.position - cameraGetWorldPosition(camera)), surface.hitDistance);
+  if (cb.enableReSTIRGIReflectionReprojection && reflectionWeight > 0.05 &&
+      length(prevPixelCenter - currentPixelCenter) > 1 && !displacedViewModel)
   {
     float3 worldPos = surface.minimalSurfaceInteraction.position;
     float3 viewVector = -surface.minimalRayInteraction.viewDirection;

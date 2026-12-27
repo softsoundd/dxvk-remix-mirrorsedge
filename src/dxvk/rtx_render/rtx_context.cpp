@@ -1661,6 +1661,9 @@ namespace dxvk {
     constants.enablePlayerModelInPrimarySpace =
       getSceneManager().getInstanceManager().isExternalCameraRegime();
     constants.enablePlayerModelPrimaryShadows = RtxOptions::PlayerModel::enablePrimaryShadows();
+    constants.playerModelShadowContactDistance = getSceneManager().getInstanceManager().calculatePlayerModelShadowContactDistance();
+    constants.enableViewModelContactShadows = constants.playerModelShadowContactDistance > 0.f &&
+      getSceneManager().getInstanceManager().useViewModelContactShadows();
     constants.enablePreviousTLAS = RtxOptions::enablePreviousTLAS() && m_common->getSceneManager().isPreviousFrameSceneAvailable();
     constants.enableUvBoundsLooping = MaterialOptions::enableUvBoundsLooping();
 
@@ -1841,7 +1844,7 @@ namespace dxvk {
 
     constants.uniformRandomNumber = jenkinsHash(constants.frameIdx);
     constants.vertexColorStrength = RtxOptions::vertexColorStrength();
-    constants.viewModelRayTMax = RtxOptions::ViewModel::rangeMeters() * RtxOptions::getMeterToWorldUnitScale();
+    constants.ue3ForegroundRayTMax = getSceneManager().getInstanceManager().getUe3ForegroundRayTMax();
     constants.roughnessDemodulationOffset = m_common->metaDemodulate().demodulateRoughnessOffset();
     
     const RtxGlobalVolumetrics& globalVolumetrics = getCommonObjects()->metaGlobalVolumetrics();

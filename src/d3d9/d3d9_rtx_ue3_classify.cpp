@@ -877,21 +877,19 @@ namespace dxvk {
       return;
     }
 
-    // UE3 renders SDPG_Foreground (first-person arms, held weapon, muzzle flash) after the
-    // world DPG behind a depth-only clear so foreground meshes never depth-clash with the
-    // world. A z-only clear on a main-view-sized viewport after this frame's world draws
-    // marks every subsequent draw as foreground until EndFrame.
-    if ((flags & D3DCLEAR_TARGET) != 0 || (flags & D3DCLEAR_ZBUFFER) == 0) {
+    // Mirror's Edge also clears a full-sized depth target for first-person self-shadowing.
+    // Only a clear of the scene depth image separates SDPG_Intermediate from SDPG_Foreground.
+    if ((flags & D3DCLEAR_TARGET) || !(flags & D3DCLEAR_ZBUFFER)) {
       return;
     }
-    if (m_ue3ForegroundDpgActive || !m_ue3SeenMainViewWorldDraw) {
+    if (m_ue3ForegroundDpgActive || m_ue3SceneDepthImage == nullptr) {
       return;
     }
-    if (d3d9State().depthStencil == nullptr || !m_activePresentParams.has_value()) {
+    if (getCurrentDepthStencilImage() != m_ue3SceneDepthImage || !m_activePresentParams.has_value()) {
       return;
     }
 
-    // Shadow / SceneCapture depth clears use sub-main-view viewports; ignore those.
+    // Shadow and scene capture passes can clear a smaller viewport.
     const D3DVIEWPORT9& vp = d3d9State().viewport;
     const VkExtent2D presented = presentedBackBufferRect().extent;
     if (!ue3ViewportIsMainViewSized(vp.Width, vp.Height, presented.width, presented.height)) {
@@ -899,7 +897,7 @@ namespace dxvk {
     }
 
     m_ue3ForegroundDpgActive = true;
-    ONCE(Logger::info("[RTX-Compatibility-Info] UE3 foreground DPG boundary detected (mid-scene depth-only clear); subsequent draws classify as ViewModel."));
+    ONCE(Logger::info("[RTX-Compatibility-Info] UE3 foreground DPG boundary detected on the scene depth image."));
     Logger::debug(str::format("[RTX-Compatibility][UE3] Foreground DPG boundary after draw=", m_activeDrawCallState.drawCallID));
   }
 
@@ -1029,7 +1027,7 @@ namespace dxvk {
       return DrawCallType { RtxGeometryStatus::Ignored, false };
     case Ue3PassType::SceneCapture:
       if (!m_ue3ForegroundDpgActive) {
-        m_ue3SeenMainViewWorldDraw = false;
+        m_ue3SceneDepthImage = nullptr;
       }
       ONCE(Logger::info("[RTX-Compatibility-Info] Ignored UE3 scene capture offscreen view draw (world geometry, probe viewport)."));
       logUe3Classification(drawContext, m_currentUe3PassType, RtxGeometryStatus::Ignored, "scene capture offscreen view");
@@ -1060,17 +1058,14 @@ namespace dxvk {
       break;
     }
 
-    // Arm the foreground-DPG gate only after a true main-view-sized world draw.
-    if (m_frameOptions.ue3EngineMode &&
-        !m_ue3SeenMainViewWorldDraw &&
+    // Keep the first depth image written by a main-view world material.
+    if (m_frameOptions.ue3ForegroundDpgIsViewModel &&
+        m_ue3SceneDepthImage == nullptr &&
         m_currentUe3PassType == Ue3PassType::Material &&
-        isUe3WorldGeometryVertexFactory(m_currentUe3VertexFactory) &&
-        m_activePresentParams.has_value()) {
-      const D3DVIEWPORT9& vp = d3d9State().viewport;
-      const VkExtent2D presented = presentedBackBufferRect().extent;
-      if (ue3ViewportIsMainViewSized(vp.Width, vp.Height, presented.width, presented.height)) {
-        m_ue3SeenMainViewWorldDraw = true;
-      }
+        d3d9State().renderStates[D3DRS_ZENABLE] == D3DZB_TRUE &&
+        d3d9State().renderStates[D3DRS_ZWRITEENABLE] &&
+        isUe3MainViewSceneTargetDraw()) {
+      m_ue3SceneDepthImage = getCurrentDepthStencilImage();
     }
 
     return std::nullopt;

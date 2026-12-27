@@ -233,7 +233,7 @@ struct RaytraceArgs {
   uint8_t psrrMaxBounces;
   // The maximum number of bounces to evaluate transmission PSR over.
   uint8_t pstrMaxBounces;
-  float viewModelRayTMax;
+  float ue3ForegroundRayTMax;
   uint16_t particleSoftnessFactor;
   uint16_t emissiveIntensity;
   uint8_t rtxdiSpatialSamples;
@@ -302,8 +302,10 @@ struct RaytraceArgs {
   uint enableLegacyRectLightConeShaping;
   uint enableRectLightConeShapingRatioScaling;
   uint enableBillboardOrientationCorrection;
-  uint enablePlayerModelInPrimarySpace;
-  uint enablePlayerModelPrimaryShadows;
+  uint16_t enablePlayerModelInPrimarySpace;
+  uint8_t enablePlayerModelPrimaryShadows;
+  uint8_t enableViewModelContactShadows;
+  float playerModelShadowContactDistance;
   uint enablePreviousTLAS;
   uint useIntersectionBillboardsOnPrimaryRays;
   uint enableUvBoundsLooping;

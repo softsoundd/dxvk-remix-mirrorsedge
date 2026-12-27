@@ -271,7 +271,7 @@ namespace dxvk {
     // Intentionally NOT synced (identity / lifecycle / per-build state):
     //   m_id, m_instanceVectorId, m_cacheIdentity, m_isMarkedForGC, m_isTracedThroughBillboards, m_isUnlinkedForGC,
     //   m_isInsideFrustum, m_frameLastUpdated, m_frameCreated,
-    //   m_frameLastTransformChanged,
+    //   m_frameLastTransformChanged, m_drawnInUe3Foreground,
     //   m_isCreatedByRenderer, m_spatialCacheHash,
     //   OMM request registration state,
     //   m_primInstanceOwner, buildGeometries, buildRanges,
@@ -404,6 +404,7 @@ namespace dxvk {
   bool RtInstance::setFrameLastUpdated(const uint32_t frameIndex) {
     if (m_frameLastUpdated != frameIndex) {
       m_seenCameraTypes.clrAll();
+      m_drawnInUe3Foreground = false;
       m_isTracedThroughBillboards = false;
 
       m_frameLastUpdated = frameIndex;
@@ -419,13 +420,15 @@ namespace dxvk {
   }
 
 
-  bool RtInstance::registerCamera(CameraType::Enum cameraType, uint32_t frameIndex) {
-    const bool settingNewCameraType = !m_seenCameraTypes.test(cameraType);
+  bool RtInstance::registerCamera(const DrawCallState& drawCall) {
+    // A foreground redraw takes priority for the rest of the frame.
+    if (drawCall.cameraType == CameraType::ViewModel && drawCall.isUe3ForegroundDpg) {
+      m_drawnInUe3Foreground = true;
+    }
 
-    if (settingNewCameraType)
-      m_seenCameraTypes.set(cameraType);
-
-    return settingNewCameraType;
+    const bool isNewCamera = !m_seenCameraTypes.test(drawCall.cameraType);
+    m_seenCameraTypes.set(drawCall.cameraType);
+    return isNewCamera;
   }
 
   bool RtInstance::isCameraRegistered(CameraType::Enum cameraType) const {
@@ -444,6 +447,11 @@ namespace dxvk {
     return getMaterialType() == MaterialDataType::Opaque;
   }
 
+  bool RtInstance::isOpaqueToVisibilityRays() const {
+    return isOpaque() && (m_geometryFlags & VK_GEOMETRY_OPAQUE_BIT_KHR) &&
+      !(m_vkInstance.flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
+  }
+
   bool RtInstance::isViewModel() const {
     return getCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL);
   }
@@ -457,7 +465,7 @@ namespace dxvk {
     }
 
   bool RtInstance::isViewModelVirtual() const {
-    return m_vkInstance.mask & OBJECT_MASK_VIEWMODEL_VIRTUAL;
+    return (m_vkInstance.mask & OBJECT_MASK_ALL_VIEWMODEL) == OBJECT_MASK_VIEWMODEL_VIRTUAL;
   }
 
   bool RtInstance::isTraced() const {
@@ -1650,8 +1658,7 @@ namespace dxvk {
 
     // Camera registration. This is per-instance, so this detects the first time an instance
     // is drawn with a given camera each frame.
-    const bool isNewCameraTypeThisFrame =
-        instance.registerCamera(drawCall.cameraType, m_device->getCurrentFrameId());
+    const bool isNewCameraTypeThisFrame = instance.registerCamera(drawCall);
 
     // Re-register view-model candidates every frame; m_viewModelCandidates is cleared in
     // onFrameEnd, and createViewModelInstances() iterates the list later in the frame.
@@ -1812,6 +1819,7 @@ namespace dxvk {
     ScopedGpuProfileZone(ctx, "ViewModel");
     m_hasViewModelEyeCorrection = false;
     m_viewModelDistanceScale = 1.0f;
+    m_ue3ForegroundRayTMax = 0.f;
 
     auto cleanupAllPersistentViewModelInstances = [this]() {
       for (auto& [ref, inst] : m_persistentViewModelInstances) {
@@ -1890,7 +1898,11 @@ namespace dxvk {
       m_viewModelDistanceScale = static_cast<float>(std::cbrt(std::abs(determinant(perspectiveCorrection))));
     }
 
-    // Create any valid view model instances from the list of candidates
+    // The foreground mask shares a bit with virtual view models in scenes with ray portals.
+    const float foregroundRange = ue3ForegroundRangeMeters() * RtxOptions::getMeterToWorldUnitScale();
+    const bool useForeground = foregroundRange > 0.f && !RtCamera::isFreeCameraEnabled() &&
+      !rayPortalManager.getRayPortalInfoSceneData().numActiveRayPortals && m_virtualInstancePortalIndex < 0;
+
     std::vector<RtInstance*> viewModelInstances;
     std::unordered_set<RtInstance*> activeViewModelReferences;
     for (auto* candidateInstance : m_viewModelCandidates) {
@@ -1908,7 +1920,15 @@ namespace dxvk {
       candidateInstance->setCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL, true);
 
       activeViewModelReferences.insert(candidateInstance);
-      viewModelInstances.push_back(createViewModelInstance(ctx, *candidateInstance, perspectiveCorrection, prevPerspectiveCorrection));
+      RtInstance* pViewModel = createViewModelInstance(ctx, *candidateInstance, perspectiveCorrection, prevPerspectiveCorrection);
+      viewModelInstances.push_back(pViewModel);
+
+      // A cutout must still resolve its opacity before it can hide the world.
+      if (useForeground && candidateInstance->wasDrawnInUe3Foreground() && pViewModel->isOpaqueToVisibilityRays()) {
+        pViewModel->m_vkInstance.mask |= OBJECT_MASK_UE3_FOREGROUND;
+        m_ue3ForegroundRayTMax = foregroundRange;
+        ONCE(Logger::info("[RTX-PlayerModel] UE3 foreground depth priority active."));
+      }
     }
 
     // Mark persistent view model instances whose references have disappeared for GC.
@@ -1916,6 +1936,18 @@ namespace dxvk {
 
     // Create virtual instances for the view model instances
     createRayPortalVirtualViewModelInstances(viewModelInstances, cameraManager, rayPortalManager);
+  }
+
+  float InstanceManager::calculatePlayerModelShadowContactDistance() const {
+    if (m_externalCameraRegime || !RtxOptions::PlayerModel::enablePrimaryShadows()) {
+      return 0.f;
+    }
+    return std::max(0.f, shadowContactFadeMeters()) * RtxOptions::getMeterToWorldUnitScale();
+  }
+
+  bool InstanceManager::useViewModelContactShadows() const {
+    return viewModelContactShadows() && !RtCamera::isFreeCameraEnabled() &&
+      !m_persistentViewModelInstances.empty() && !m_playerModelInstances.empty();
   }
 
   // Skinned UE3 draws have identity transforms and bind-pose bounds, so only their bone-derived anchor is

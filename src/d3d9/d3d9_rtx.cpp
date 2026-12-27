@@ -766,6 +766,12 @@ namespace dxvk {
     }
   }
 
+  bool D3D9Rtx::isUe3ForegroundDraw() const {
+    // Translucent attachments can draw without a depth surface.
+    return m_ue3ForegroundDpgActive &&
+           (d3d9State().depthStencil == nullptr || getCurrentDepthStencilImage() == m_ue3SceneDepthImage);
+  }
+
   bool D3D9Rtx::processRenderState(const DrawContext& drawContext) {
     ScopedCpuProfileZone();
     DrawCallTransforms& transformData = m_activeDrawCallState.transformData;
@@ -778,7 +784,7 @@ namespace dxvk {
     m_activeDrawCallState.ue3CompositeSecondaryTexcoordSet = UINT32_MAX;
     m_activeDrawCallState.ue3CompositeDrawStateApplied = false;
     m_activeDrawCallState.ue3PassDescription = describeUe3PassType(m_currentUe3PassType);
-    m_activeDrawCallState.isUe3ForegroundDpg = m_ue3ForegroundDpgActive;
+    m_activeDrawCallState.isUe3ForegroundDpg = isUe3ForegroundDraw();
     m_ue3SecondaryTexcoordSet = UINT32_MAX;
 
     const bool isUe3Mode = m_frameOptions.ue3EngineMode;
@@ -1284,6 +1290,11 @@ namespace dxvk {
     }
 
     return texInfo->GetImage();
+  }
+
+  Rc<DxvkImage> D3D9Rtx::getCurrentDepthStencilImage() const {
+    const auto* pDepth = d3d9State().depthStencil != nullptr ? d3d9State().depthStencil->GetCommonTexture() : nullptr;
+    return pDepth != nullptr ? pDepth->GetImage() : nullptr;
   }
 
   D3D9Format D3D9Rtx::getCurrentRenderTargetFormat() const {
@@ -2426,6 +2437,8 @@ namespace dxvk {
 
     // The main view and the presented region were measured against the old backbuffer
     m_ue3MainView.reset();
+    m_ue3SceneDepthImage = nullptr;
+    m_ue3ForegroundDpgActive = false;
     m_presentedRect = VkRect2D { VkOffset2D { 0, 0 },
                                  VkExtent2D { m_activePresentParams->BackBufferWidth, m_activePresentParams->BackBufferHeight } };
 
@@ -2487,8 +2500,8 @@ namespace dxvk {
     // Allow the next frame's TdToneMapping pass to be captured again
     m_ue3ToneMapCapturedThisFrame = false;
 
-    // New frame: forget the UE3 foreground DPG segment
-    m_ue3SeenMainViewWorldDraw = false;
+    // Each frame selects its own scene depth image.
+    m_ue3SceneDepthImage = nullptr;
     m_ue3ForegroundDpgActive = false;
 
     // Flush this frame's replacement-material-hash tracking as one CS command. Must be

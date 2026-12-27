@@ -244,14 +244,9 @@ namespace dxvk {
                "Maximum world-space mesh extent (meters) for rtx.d3d9.ue3AutoCullEnclosingMeshShadowBackfaces. "
                "Keeps whole-level BSP models from being treated as enclosing shells.");
     RTX_OPTION("rtx.d3d9", bool, ue3ForegroundDpgIsViewModel, true,
-               "UE3 compat: classify SDPG_Foreground draws as view-model (first-person overlay) geometry. "
-               "UE3 renders the foreground depth priority group (first-person arms, held weapon, muzzle flash) "
-               "after the world DPG behind a mid-scene depth-only clear so foreground meshes never depth-clash "
-               "with the world. Draws after that boundary receive the ViewModel category and override any "
-               "player-model tag, so a weapon mesh shared between first- and third-person components can be "
-               "tagged as Player Model Geometry to control the third-person copy while the first-person copy "
-               "stays a view model. Only active in rtx.d3d9.ue3EngineMode; promotion to the ViewModel camera "
-               "additionally requires rtx.viewModel.enable.");
+               "Classifies UE3 foreground draws as view models after the game clears the main scene depth. "
+               "This overrides the player model tag on a shared weapon's first-person copy. "
+               "Requires UE3 engine mode. Enable view models to use the view model camera.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableFrustumCulling, false,
                "Mirror's Edge: patch the game so its renderer skips the per-primitive view frustum test and draws "
                "every primitive within its cull distance, keeping geometry outside the camera's view in the ray "
@@ -1070,9 +1065,8 @@ namespace dxvk {
     Ue3PassType m_currentUe3PassType = Ue3PassType::Unknown;
     fast_unordered_cache<Ue3VertexFactoryType> m_ue3VertexFactoryCache;
 
-    // UE3 SDPG_Foreground tracking: the foreground DPG (first-person arms/weapon) renders
-    // after the world DPG behind a mid-scene depth-only clear. Both reset in EndFrame.
-    bool m_ue3SeenMainViewWorldDraw = false;
+    // The world and intermediate groups share this image until the foreground depth clear.
+    Rc<DxvkImage> m_ue3SceneDepthImage;
     bool m_ue3ForegroundDpgActive = false;
 
     // Holds the viewport and scene target of the frame's first draw allowed to update the Main camera.
@@ -1686,6 +1680,7 @@ namespace dxvk {
     void injectRtxWithOverlays(const Rc<DxvkImage>& targetImage, IDirect3DSurface9* pDisplayOverlayTarget);
     bool ensureDeferredUiHdrCanvas(const VkExtent3D& extent);
     Rc<DxvkImage> getCurrentRenderTargetImage() const;
+    Rc<DxvkImage> getCurrentDepthStencilImage() const;
     D3D9Format getCurrentRenderTargetFormat() const;
     // RT0 has a floating-point format: the game draws linear scene colour into it
     bool isSceneLinearRenderTarget() const;
@@ -1720,6 +1715,7 @@ namespace dxvk {
     // Returns whether the draw is a main-view world draw into UE3's scene buffer,
     // which counts as primary whatever the buffer's size.
     bool isUe3MainViewSceneTargetDraw() const;
+    bool isUe3ForegroundDraw() const;
     void logNonPrimaryRenderTargetOnce() const;
     std::optional<DrawCallType> classifyRenderTargetSamplingDraw(const DrawContext& drawContext);
     DrawCallType makeDrawCallType(const DrawContext& drawContext);

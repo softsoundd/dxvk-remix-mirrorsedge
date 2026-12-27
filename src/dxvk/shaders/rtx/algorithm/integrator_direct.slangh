@@ -92,6 +92,7 @@ void evalNEEPrimary(
   Ray viewRay,
   MinimalRayInteraction minimalRayInteraction,
   MinimalSurfaceInteraction minimalSurfaceInteraction,
+  float3 visibilityPosition,
   uint32_t packedGeometryTBN,
   OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction,
   inout RNG randomState)
@@ -121,6 +122,7 @@ void evalNEEPrimary(
   if (isDiffusionProfileSss)
   {
     MinimalSurfaceInteraction sssSurfaceInteraction = minimalSurfaceInteraction;
+    sssSurfaceInteraction.position = visibilityPosition;
     minimalSurfaceInteractionRestoreTangents(sssSurfaceInteraction, packedGeometryTBN);
 
     sssDiffusionProfileResult = evalSssDiffusionProfile(
@@ -186,13 +188,20 @@ void evalNEEPrimary(
   if (isValidLightSample)
   {
     MinimalSurfaceInteraction traceSurfaceInteraction = minimalSurfaceInteraction;
+    if (cb.ue3ForegroundRayTMax > 0.0f && geometryFlags.isViewModel)
+    {
+      traceSurfaceInteraction.position = viewModelShadowOrigin(
+        visibilityPosition, minimalSurfaceInteraction.position, lightSample.position, false);
+    }
 
     if (needsPomVisibilityInputs)
     {
       minimalSurfaceInteractionRestoreTangents(traceSurfaceInteraction, packedGeometryTBN);
     }
 
-    visibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance | visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials | visibilityModeLeanOpaqueHits>(
+    visibility = traceVisibilityRay<visibilityModeEnablePom | visibilityModeAccurateHitDistance |
+      visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials |
+      visibilityModeLeanOpaqueHits | visibilityModeViewModelContact>(
       traceSurfaceInteraction,
       lightSample.position, rayMask,
       sampledTransportPortalIndex, geometryFlags.portalSpace, pomOpaqueSurfaceEncountered,
@@ -485,6 +494,14 @@ void integrateDirectPath(
   {
     OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction = opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction);
 
+    // Sample lights at the limb and keep the camera-side position for visibility.
+    const float3 visibilityPosition = primarySurfaceInteraction.position;
+    if (geometryFlags.primarySelectedIntegrationSurface && useViewModelLightPosition(geometryFlags))
+    {
+      primarySurfaceInteraction.position = viewModelLightPosition(
+        visibilityPosition, cameraGetWorldPosition(cb.camera), PrimaryHitDistance[compactedCoordinate]);
+    }
+
     // Select a light for NEE
 
     LightSample lightSample;
@@ -522,7 +539,7 @@ void integrateDirectPath(
 
     if (rtxdiLightSampleValid || risLightSampleValid)
     {
-      applyCloudShadowToLightSample(lightSample, lightIdx, primarySurfaceInteraction.position);
+      applyCloudShadowToLightSample(lightSample, lightIdx, visibilityPosition);
     }
 
     // Evaluate NEE
@@ -535,7 +552,7 @@ void integrateDirectPath(
         diffuseLobeRadiance, specularLobeRadiance, lightHitDistance, hasOpaqueHit, illuminance,
         isValidLightSample, lightSample,
         inverseSelectionPdf, sampledTransportPortalIndex, geometryFlags,
-        primaryRay, primaryMinimalRayInteraction, primarySurfaceInteraction, primaryPackedGeometryTBN,
+        primaryRay, primaryMinimalRayInteraction, primarySurfaceInteraction, visibilityPosition, primaryPackedGeometryTBN,
         opaqueSurfaceMaterialInteraction,
         randomState);
 

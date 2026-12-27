@@ -605,7 +605,7 @@ void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
   uvec2 pixelCoordinate,
   uvec2 compactedCoordinate,
   Ray ray, RayInteraction rayInteraction,
-  Surface surface, SurfaceInteraction surfaceInteraction,
+  Surface surface, SurfaceInteraction surfaceInteraction, vec3 geometricPosition,
   PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction,
   vec3 radiance, vec3 attenuation, vec4 accumulatedRotation,
   uint mediumMaterialIndex, float virtualHitDistance, bool directionAltered,
@@ -765,7 +765,7 @@ void geometryResolverOutputSurface<let PRIMARY_SURFACE : bool>(
   // Raw AOVs use dense coordinates even when the lighting GBuffer is compacted.
   if (PRIMARY_SURFACE && cb.rawAovMask) {
     geometryResolverOutputRawAovs(pixelCoordinate,
-      vec4(surfaceInteraction.position, 1.0f), vec4(surfaceInteraction.textureCoordinates, 0.0f, 1.0f),
+      vec4(geometricPosition, 1.0f), vec4(surfaceInteraction.textureCoordinates, 0.0f, 1.0f),
       vec4(surfaceInteraction.triangleNormal, 1.0f));
   }
 
@@ -878,7 +878,7 @@ void geometryResolverOutputSurfaceDynamic(
   {
     geometryResolverOutputSurface<true>(
       selectedIntegrationSurface, pixelCoordinate, compactedCoordinate,
-      ray, rayInteraction, surface, surfaceInteraction,
+      ray, rayInteraction, surface, surfaceInteraction, surfaceInteraction.position,
       polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
       mediumMaterialIndex, virtualHitDistance, directionAltered,
       virtualMotion, projection,
@@ -888,7 +888,7 @@ void geometryResolverOutputSurfaceDynamic(
   {
     geometryResolverOutputSurface<false>(
       selectedIntegrationSurface, pixelCoordinate, compactedCoordinate,
-      ray, rayInteraction, surface, surfaceInteraction,
+      ray, rayInteraction, surface, surfaceInteraction, surfaceInteraction.position,
       polymorphicSurfaceMaterialInteraction, radiance, attenuation, accumulatedRotation,
       mediumMaterialIndex, virtualHitDistance, directionAltered,
       virtualMotion, projection,
@@ -2405,15 +2405,96 @@ struct PrimaryRayResult
   SurfaceInteraction surfaceInteraction;
   PolymorphicSurfaceMaterialInteraction materialInteraction;
   f16vec3 cameraMediumAttenuation;
+  float foregroundLightingScale;
   bool isRaytracedRenderTarget;
   bool isUnorderedEmissive;
 };
+
+// Only a nearby hit on a straight camera ray can hide a foreground surface.
+bool resolveUe3Foreground(inout RayHitInfo hit, GeometryResolverState state, out float lightingScale)
+{
+  lightingScale = 1.0f;
+  if (cb.ue3ForegroundRayTMax <= 0.0f || !hit.hasHit || state.directionAltered)
+  {
+    return false;
+  }
+
+  const float hitT = state.accumulatedHitDistance + hit.hitDistance;
+  if (hitT > cb.ue3ForegroundRayTMax)
+  {
+    return false;
+  }
+
+  // Resolve a nearer weapon cutout normally and retry on the next segment if the ray continues.
+  if ((hit.customIndex & CUSTOM_INDEX_IS_VIEW_MODEL) != 0 &&
+      (calculateMaterialType(hit) != surfaceMaterialTypeOpaque || !surfaces[calculateSurfaceIndex(hit)].isFullyOpaque))
+  {
+    return false;
+  }
+
+  // Recreate the full-precision camera ray to match its silhouette edges across segments.
+  RayDesc ray = rayToRayDesc(rayCreatePrimaryFromPixel(cb.camera, state.pixelCoordinate));
+  if (state.accumulatedHitDistance > 0.0f)
+  {
+    ray.TMin = calcRayContinueMinDistance(state.accumulatedHitDistance);
+  }
+  ray.TMax = cb.ue3ForegroundRayTMax;
+
+  RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+  query.TraceRayInline(topLevelAS, state.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES,
+                       OBJECT_MASK_UE3_FOREGROUND, ray);
+  while (query.Proceed())
+  {
+  }
+  if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+  {
+    return false;
+  }
+
+  RAY_HIT_INFO_CREATE_RAY_QUERY_COMMITTED(foregroundHit, query)
+
+  // Only a solid world surface between the camera and the limb moves the lighting origin.
+  if (hitT < foregroundHit.hitDistance)
+  {
+    float blockerT = hitT;
+    if ((hit.customIndex & CUSTOM_INDEX_IS_VIEW_MODEL) || calculateMaterialType(hit) != surfaceMaterialTypeOpaque ||
+        !surfaces[calculateSurfaceIndex(hit)].isFullyOpaque)
+    {
+      // An intermediate limb or glass pane can hide a wall behind it.
+      ray.TMin = hitT;
+      ray.TMax = foregroundHit.hitDistance;
+      RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> blockers;
+      blockers.TraceRayInline(topLevelAS, state.insideMedium ? 0 : RAY_FLAG_CULL_BACK_FACING_TRIANGLES,
+                              OBJECT_MASK_OPAQUE, ray);
+      while (blockers.Proceed())
+      {
+      }
+      blockerT = blockers.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? blockers.CommittedRayT() : ray.TMax;
+    }
+
+    if (blockerT < foregroundHit.hitDistance)
+    {
+      // Clear secondary-ray origin bias and the pixel footprint, even at large world coordinates.
+      const float error = calculatePositionError(ray.Origin + blockerT * ray.Direction);
+      const float bias = length(calculateRayOffset(error, ray.Direction));
+      const float clearance = max(4.0f * bias,
+        max(0.001f * cb.metersToWorldUnitScale, blockerT * cb.screenSpacePixelSpreadHalfAngle));
+      lightingScale = max(0.5f * blockerT, blockerT - clearance) / foregroundHit.hitDistance;
+    }
+  }
+
+  // The resolver accumulates segment lengths, while the lighting scale is relative to the camera.
+  foregroundHit.hitDistance -= state.accumulatedHitDistance;
+  hit = foregroundHit;
+  return true;
+}
 
 void resolvePrimarySegment(
   out PrimaryRayResult result, RayHitInfo rayHitInfo,
   inout GeometryResolverState geometryResolverState)
 {
   const uint8_t resolveMode = getGeometryResolveMode();
+  const bool foreground = resolveUe3Foreground(rayHitInfo, geometryResolverState, result.foregroundLightingScale);
   vec3 radianceAttenuation = vec3(1.0f, 1.0f, 1.0f);
   vec3 emissiveRadiance = vec3(0);
 
@@ -2426,7 +2507,9 @@ void resolvePrimarySegment(
   unorderedResolveRay.tMax = rayHitInfo.hasHit ? rayHitInfo.hitDistance * kUnorderedResolveRayLengthening : floatMax;
 
   uint numUnorderedInteractions = 0;
-  uint8_t unorderedRayMask = convertPrimaryRayMaskToUnordered(geometryResolverState.rayMask, OBJECT_MASK_ALL_UNORDERED);
+  uint8_t unorderedRayMask = foreground
+    ? OBJECT_MASK_VIEWMODEL
+    : convertPrimaryRayMaskToUnordered(geometryResolverState.rayMask, OBJECT_MASK_ALL_UNORDERED);
 
   geometryResolverState.decalEncountered = false;
 
@@ -2663,7 +2746,15 @@ void geometryResolverFinish(PrimaryRayResult result, inout GeometryResolverState
   const Ray ray = result.ray;
   const RayInteraction rayInteraction = result.rayInteraction;
   const Surface surface = result.surface;
-  const SurfaceInteraction surfaceInteraction = result.surfaceInteraction;
+  SurfaceInteraction surfaceInteraction = result.surfaceInteraction;
+  if (result.foregroundLightingScale < 1.0f)
+  {
+    // Keep material evaluation and motion on the triangle.
+    // Its shadow terminator correction no longer applies at the displaced lighting position.
+    surfaceInteraction.position = lerp(cameraGetWorldPosition(cb.camera), surfaceInteraction.position, result.foregroundLightingScale);
+    surfaceInteraction.positionError = max(surfaceInteraction.positionError, calculatePositionError(surfaceInteraction.position));
+    surfaceInteraction.shadowTerminatorOffset = 0.0f;
+  }
   PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction = result.materialInteraction;
   const f16vec3 cameraMediumAttenuation = result.cameraMediumAttenuation;
   const bool isRaytracedRenderTarget = result.isRaytracedRenderTarget;
@@ -2936,7 +3027,7 @@ void geometryResolverFinish(PrimaryRayResult result, inout GeometryResolverState
       geometryResolverState.pixelCoordinate,
       geometryResolverState.compactedCoordinate,
       ray, rayInteraction,
-      surface, surfaceInteraction,
+      surface, surfaceInteraction, result.surfaceInteraction.position,
       polymorphicSurfaceMaterialInteraction,
       geometryResolverState.radiance, geometryResolverState.attenuation,
       geometryResolverState.accumulatedRotation, cb.startInMediumMaterialIndex,
@@ -3111,7 +3202,7 @@ void geometryResolverFinish(PrimaryRayResult result, inout GeometryResolverState
       geometryResolverState.pixelCoordinate,
       geometryResolverState.compactedCoordinate,
       ray, rayInteraction,
-      surface, surfaceInteraction,
+      surface, surfaceInteraction, result.surfaceInteraction.position,
       polymorphicSurfaceMaterialInteraction,
       geometryResolverState.radiance, geometryResolverState.attenuation,
       geometryResolverState.accumulatedRotation, cb.startInMediumMaterialIndex,

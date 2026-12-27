@@ -39,7 +39,9 @@ float getSurfaceIlluminance(
   rayMask |= (cb.enableDirectTranslucentShadows) ? OBJECT_MASK_TRANSLUCENT : 0;
   rayMask |= (cb.enableDirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
 
-  VisibilityResult visibility = traceVisibilityRay<visibilityModeEnableTranslucentMaterials | visibilityModeEnableSubsurfaceMaterials>(minimalSurfaceInteraction,
+  VisibilityResult visibility = traceVisibilityRay<visibilityModeEnableTranslucentMaterials |
+    visibilityModeEnableSubsurfaceMaterials | visibilityModeViewModelContact>(
+    minimalSurfaceInteraction,
     lightSample.position, rayMask,
     sampledTransportPortalIndex, portalSpace, false,
     coneRadiusAtSurface, cb.screenSpacePixelSpreadHalfAngle, 
@@ -146,7 +148,9 @@ void main(uint2 GlobalIndex : SV_DispatchThreadID)
       // - Computing current sample: use the current position to avoid self-occlusion.
       // - Computing previous sample: use the previous position if the previous TLAS is available, 
       //   use the current position otherwise - all to avoid self-occlusion.
-      if (usePrevSample && isStaticObject || !usePrevSample && cb.enablePreviousTLAS && !isStaticObject)
+      const bool usePreviousPosition = (usePrevSample && isStaticObject) ||
+        (!usePrevSample && cb.enablePreviousTLAS && !isStaticObject);
+      if (usePreviousPosition)
       {
         minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBuffer(
           selectedPrevPixelPos, PreviousWorldPosition_WorldTriangleNormal);
@@ -161,11 +165,32 @@ void main(uint2 GlobalIndex : SV_DispatchThreadID)
       {
         minimalSurfaceInteraction.positionError = positionError;
 
-        // Reconstruct the light sample
-        RAB_LightSample lightSample = RAB_GetPortalSpaceLightSample(selectedMappedLightIndex,
-        selectedReservoir.uv, selectedReservoir.portalIdx, minimalSurfaceInteraction, !usePrevSample);
-  
         const GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(selectedPixelPos, SharedFlags);
+        const bool useLimbPosition = useViewModelLightPosition(geometryFlags);
+        MinimalSurfaceInteraction lightSurface = minimalSurfaceInteraction;
+        if (useLimbPosition)
+        {
+          // Motion follows the triangle even when the obstruction moves independently.
+          const float3 currentPosition = usePreviousPosition
+            ? CurrentWorldPosition_WorldTriangleNormal[selectedPixelPos].xyz
+            : minimalSurfaceInteraction.position;
+          lightSurface.position = viewModelLightPosition(
+            currentPosition, cameraGetWorldPosition(cb.camera), PrimaryHitDistance[selectedPixelPos]);
+          if (usePreviousPosition)
+          {
+            const float3 previousCamera = cameraGetPreviousWorldPosition(cb.camera);
+            lightSurface.position = viewModelLightPosition(minimalSurfaceInteraction.position, previousCamera,
+              length(lightSurface.position + worldMotion - previousCamera));
+          }
+        }
+
+        RAB_LightSample lightSample = RAB_GetPortalSpaceLightSample(selectedMappedLightIndex,
+          selectedReservoir.uv, selectedReservoir.portalIdx, lightSurface, !usePrevSample);
+        if (useLimbPosition)
+        {
+          minimalSurfaceInteraction.position = viewModelShadowOrigin(minimalSurfaceInteraction.position,
+            lightSurface.position, lightSample.position, !usePrevSample && cb.enablePreviousTLAS);
+        }
 
         // Calculate weighted illuminance for the other (previous or current) surface
         // using the other light sample.

@@ -1017,11 +1017,48 @@ Games hide the view model during scoped zoom through raster tricks that ray trac
 | `rtx.playerModel.autoEnableInPrimarySpaceBodyDistance` | 0 | Show it while the camera is farther than this from the player; 0 disables |
 | `rtx.playerModel.autoEnableInPrimarySpaceDelayFrames` | 0 | Frames the automatic rules must agree before the body appears |
 | `rtx.playerModel.firstPersonMaxDistance` | 0 | In first person, drop player-model instances farther than this; 0 disables |
+| `rtx.playerModel.enablePrimaryShadows` | True | Allow the hidden body to cast shadows on surfaces visible to the camera |
+| `rtx.playerModel.shadowContactFadeMeters` | 0 | Fade the hidden body's shadow over this distance along the shadow ray in meters |
+| `rtx.playerModel.viewModelContactShadows` | False | Blend first-person ground contact into the third-person shadow across the fade distance |
 | `rtx.playerModel.autoDetectHeldEquipment` | True | Treat the world copy of view-model meshes as player model |
 | `rtx.playerModel.heldEquipmentMaxDistance` | 200 | Farthest held-equipment candidate from the camera |
 | `rtx.playerModel.autoDetectMeshSections` | True | Treat the untagged sections of a mostly tagged mesh as player model, and ignore its tags on other meshes |
 | `rtx.viewModel.hideBelowFovDegrees` | 0 | Hide the view model below this vertical FOV; 0 disables |
 | `rtx.viewModel.maxNearPlane` | 0 | Hide the view model while the near plane exceeds this; unreliable when mods rewrite the near plane |
+| `rtx.d3d9.ue3ForegroundDpgIsViewModel` | True | Classify foreground draws as view models in UE3 engine mode |
+| `rtx.viewModel.ue3ForegroundRangeMeters` | 0 | Give solid foreground draws priority within this distance of the camera in meters |
+
+### Depth priority and contact shadows
+
+Mirror's Edge changes depth priority independently for the upper body, including the weapon, and the legs. Walking usually puts the upper body in Foreground and the legs in Intermediate. A coil brings the legs into Foreground. A ledge grab can switch the arms to Intermediate partway through the move. **Keep both halves tagged as first-person geometry** so Remix can identify them even when the entire body draws in Intermediate.
+
+The Mirror's Edge profile enables three settings that default to off in other games.
+
+- **View Model → Foreground Range** is 2.5 m. Opaque Foreground sections within this range draw over the world and Intermediate sections. Intermediate keeps world depth. Set the range to zero to restore ordinary depth testing. This requires view models and UE3 foreground detection.
+- **Player Model → Shadow Contact Fade** is 0.08 m. The hidden body's shadow reaches full strength at this distance along the shadow ray. A longer fade softens intersections with walls but also weakens foot contact. Set the distance to zero to disable both the fade and first-person contact shadows.
+- **Player Model → View Model Contact Shadows** adds short direct shadows from the visible mesh on nearby ground. It requires Primary Shadows, a nonzero fade distance and both player meshes. Turn it off to use only the third-person shadow.
+
+Foreground priority and first-person contact shadows stay off for a hidden view model, an external camera, the free camera or a scene with active ray portals. The fade applies only to opaque surfaces on the hidden body. It leaves reflections intact.
+
+### Foreground lighting
+
+The game draws Intermediate against the world's depth buffer. A full viewport depth clear on that same image starts Foreground. Clears of another full-sized image, such as the first-person self-shadow target, do not count. Remix tracks each section every frame. If a section draws in both groups, Foreground wins for that frame.
+
+In scenes without portals, solid Foreground instances also carry the virtual view model mask. When a camera ray hits something within range, Remix uses that mask to find the nearest solid Foreground hit. A nearer view model cutout resolves normally. If the ray continues, the range and lighting distances still start at the camera.
+
+If a wall or floor hides the limb, Remix places the origin for indirect rays just in front of the obstruction. An intervening pane of glass or Intermediate limb prompts a second check for a solid surface behind it. The original triangle still supplies the material, normals, depth, motion and raw world position.
+
+Direct shading and RTXDI recover the point on the limb from the original hit distance. This keeps the direction, falloff and highlights of a nearby lamp tied to the limb. A shadow ray can start just outside the wall where the path from the limb to the light exits it. Remix accepts that exit only if the segment from the camera-side origin is clear. A front-facing hit, a blocked segment or a missing exit keeps the camera-side origin. At grazing angles the correction fades out between two and three times the distance from that origin to the limb.
+
+ReSTIR GI uses the camera-side origin for indirect light. Temporal reuse follows the limb's motion because the history buffer stores limb depth. Bounced light and shadow edges can still shift during deep intersections, especially near corners and bright surfaces.
+
+Visibility rays count the deepest crossing of the hidden body once. Near the ground, the first-person contribution decreases as the third-person shadow takes over. The two contributions share one shadow, so overlapping poses cannot darken the ground twice. The poses can still differ. Other blockers retain their own shadows.
+
+### Checking depth priority and lighting
+
+- Compare walking, coiling and grabbing a ledge with Foreground Range enabled and set to zero. Only the sections in Foreground should change occlusion. Check the log for the scene depth boundary and the `[RTX-PlayerModel]` foreground message.
+- Freeze a foreground pose under a sphere light and disable secondary bounces. Increase `rtx.viewModel.scale` until the limb crosses the floor. Scale the lamp's radius and offset from the camera by the same factor, keeping its radiance fixed and the lamp above the floor. The lit area should retain its brightness. Moving the lamp below the floor should block its light. Repeat with `rtx.useRTXDI` off.
+- Place a stationary character between the sun and the foot. Hold exposure, sun direction and camera fixed while varying the scale. Compare the shadow edge on the shoe with a second run that hides the floor and keeps the character visible.
 
 ## Per-map settings
 

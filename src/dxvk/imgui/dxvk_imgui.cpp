@@ -2773,6 +2773,9 @@ namespace dxvk {
         RemixGui::Checkbox("Virtual Instances", &RtxOptions::ViewModel::enableVirtualInstancesObject());
         RemixGui::Checkbox("Perspective Correction", &RtxOptions::ViewModel::perspectiveCorrectionObject());
         RemixGui::DragFloat("Scale", &RtxOptions::ViewModel::scaleObject(), 0.01f, 0.01f, 2.0f);
+        if (D3D9Rtx::ue3EngineMode()) {
+          RemixGui::DragFloat("Foreground Range (m)", &InstanceManager::ue3ForegroundRangeMetersObject(), 0.01f, 0.f, 5.f);
+        }
         ImGui::Unindent();
       }
 
@@ -4670,6 +4673,8 @@ namespace dxvk {
     if (RemixGui::CollapsingHeader("Player Model", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
       RemixGui::Checkbox("Primary Shadows", &RtxOptions::PlayerModel::enablePrimaryShadowsObject());
+      RemixGui::DragFloat("Shadow Contact Fade (m)", &InstanceManager::shadowContactFadeMetersObject(), 0.005f, 0.f, 0.5f);
+      RemixGui::Checkbox("View Model Contact Shadows", &InstanceManager::viewModelContactShadowsObject());
       RemixGui::Checkbox("Show in Primary Space", &RtxOptions::PlayerModel::enableInPrimarySpaceObject());
       RemixGui::Checkbox("Auto Show in Primary Space (No View Model)",
                         &RtxOptions::PlayerModel::autoEnableInPrimarySpaceWhenNoViewModelObject());

@@ -34,6 +34,7 @@
 
 #include "../d3d9/d3d9_state.h"
 #include "../../util/util_global_time.h"
+#include "../../util/util_small_vector.h"
 #include "rtx_matrix_helpers.h"
 #include "rtx_skipping_writer.h"
 
@@ -2103,6 +2104,19 @@ namespace dxvk {
       Logger::debug("DxvkRaytrace: Vulkan AS Instance Realloc");
     }
 
+    // Let visibility rays fade the hidden player at contact in the ordered TLAS.
+    // Restore the cached CPU entries after upload so the override cannot outlive the fade.
+    small_vector<VkAccelerationStructureInstanceKHR*, 16> playerShadowInstances;
+    if (instanceManager.calculatePlayerModelShadowContactDistance() > 0.f) {
+      for (auto& instance : m_mergedInstances[Tlas::Opaque]) {
+        if (instance.mask == OBJECT_MASK_PLAYER_MODEL &&
+            !(instance.flags & (VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR | VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR))) {
+          playerShadowInstances.push_back(&instance);
+          instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+        }
+      }
+    }
+
     // Write only the CPU-populated (normal) instance data.  PointInstancer
     // regions are left for the GPU culling shader to fill directly.
     size_t offset = 0;
@@ -2113,6 +2127,10 @@ namespace dxvk {
       }
       // Advance past both normal and PointInstancer regions for this TLAS type
       offset += (m_mergedInstances[t].size() + m_pointInstancerSlotsPerType[t]) * sizeof(VkAccelerationStructureInstanceKHR);
+    }
+
+    for (size_t i = 0; i < playerShadowInstances.size(); ++i) {
+      playerShadowInstances[i]->flags &= ~VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
     }
 
     // Vk billboard buffer
@@ -2435,8 +2453,11 @@ namespace dxvk {
             }
           }
         }
-        // The material table is laid out per surface, so the material index equals the surface index
-        currentSurface.writeGPUData(surfacesGPUData.data(), dataOffset, i, timeUs, i, eyeDataIndex);
+        const bool isOpaquePlayerModel = currentInstance.getVkInstance().mask == OBJECT_MASK_PLAYER_MODEL &&
+          currentInstance.isOpaqueToVisibilityRays();
+
+        // The material table is laid out per surface, so the material index equals the surface index.
+        currentSurface.writeGPUData(surfacesGPUData.data(), dataOffset, i, timeUs, i, eyeDataIndex, isOpaquePlayerModel);
         currentSurface.firstIndex -= m_reorderedSurfacesFirstIndexOffset[i];
       }
 

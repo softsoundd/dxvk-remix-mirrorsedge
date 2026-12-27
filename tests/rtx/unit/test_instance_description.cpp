@@ -22,6 +22,10 @@
 
 #include "../../test_utils.h"
 #include "../../../src/dxvk/rtx_render/rtx_instance_manager.h"
+#include "../../../src/dxvk/shaders/rtx/pass/instance_definitions.h"
+
+#include <array>
+#include <cstring>
 
 namespace dxvk {
 
@@ -55,6 +59,64 @@ namespace dxvk {
       instance.markTracedThroughBillboards();
       instance.setHidden(true);
       require(!instance.isTraced(), "A hidden instance is not traced.");
+    }
+
+    void testViewModelDepthGroups() {
+      RtInstance upper(1, 0);
+      RtInstance lower(2, 1);
+      upper.setFrameLastUpdated(1);
+      lower.setFrameLastUpdated(1);
+      DrawCallState draw;
+      draw.cameraType = CameraType::ViewModel;
+      require(upper.registerCamera(draw), "The upper body needs camera registration.");
+      require(lower.registerCamera(draw), "The lower body needs independent camera registration.");
+      require(!upper.wasDrawnInUe3Foreground() && !lower.wasDrawnInUe3Foreground(), "A view-model tag alone must keep world depth.");
+
+      draw.isUe3ForegroundDpg = true;
+      require(!upper.registerCamera(draw), "A foreground redraw must not register the same camera twice.");
+      upper.setFrameLastUpdated(1);
+      draw.isUe3ForegroundDpg = false;
+      upper.registerCamera(draw);
+      require(upper.wasDrawnInUe3Foreground() && !lower.wasDrawnInUe3Foreground(), "Foreground priority must stick to the redrawn section.");
+
+      upper.setFrameLastUpdated(2);
+      require(upper.registerCamera(draw), "The camera must register again in the next frame.");
+      require(!upper.wasDrawnInUe3Foreground(), "Returning to intermediate must restore world depth immediately.");
+      draw.isUe3ForegroundDpg = true;
+      draw.cameraType = CameraType::Main;
+      upper.registerCamera(draw);
+      require(!upper.wasDrawnInUe3Foreground(), "An external camera must not promote a foreground draw.");
+
+      upper.getVkInstance() = {};
+      upper.getVkInstance().mask = OBJECT_MASK_VIEWMODEL;
+      require(!upper.isViewModelVirtual(), "An intermediate section must not count as a portal copy.");
+      upper.getVkInstance().mask = OBJECT_MASK_VIEWMODEL | OBJECT_MASK_UE3_FOREGROUND;
+      require(!upper.isViewModelVirtual(), "A real foreground section must not count as a portal copy.");
+      upper.getVkInstance().mask = OBJECT_MASK_VIEWMODEL_VIRTUAL;
+      require(upper.isViewModelVirtual(), "The portal-only mask must still identify virtual instances.");
+    }
+
+    void testPlayerShadowSurfaceFlag() {
+      RtSurface surface = {};
+      surface.positionBufferIndex = 0;
+      surface.clipPlane = Vector4(0.f);
+      std::array<unsigned char, kSurfaceGPUSize> packed = {};
+
+      // Surface.data13.z stores the player flag next to the color stream flag.
+      constexpr size_t kTextureFlagsOffset = 13 * 16 + 2 * sizeof(uint32_t);
+      for (const bool isPlayer : { true, false }) {
+        for (const bool useColor : { true, false }) {
+          surface.color0IsTexcoord = useColor;
+          size_t offset = 0;
+          surface.writeGPUData(packed.data(), offset, SIZE_MAX, 0, MATERIAL_INDEX_INVALID, eyeDataIndexInvalid, isPlayer);
+          require(offset == kSurfaceGPUSize, "The player flag must fit in the existing surface layout.");
+
+          uint32_t flags;
+          std::memcpy(&flags, packed.data() + kTextureFlagsOffset, sizeof(flags));
+          require(((flags >> 31) & 1u) == isPlayer, "Only solid player surfaces may receive the shadow fade.");
+          require(((flags >> 30) & 1u) == useColor, "Player shadows must preserve the color stream flag.");
+        }
+      }
     }
 
     bool contains(const std::string& text, const char* pPart) {
@@ -129,6 +191,8 @@ namespace dxvk {
 int main() {
   try {
     dxvk::testBillboardsMakeZeroMaskInstanceTraced();
+    dxvk::testViewModelDepthGroups();
+    dxvk::testPlayerShadowSurfaceFlag();
     dxvk::testInstanceJsonDetailLevels();
     dxvk::testInstanceJsonIndented();
   } catch (const dxvk::DxvkError& error) {

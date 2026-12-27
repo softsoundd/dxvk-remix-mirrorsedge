@@ -80,6 +80,9 @@
                                                // and passed in via a constant buffer
 #define OBJECT_MASK_ALL_VIEWMODEL (OBJECT_MASK_VIEWMODEL | OBJECT_MASK_VIEWMODEL_VIRTUAL)
 
+// Without ray portals, solid foreground draws also use the virtual bit for foreground-only camera queries.
+#define OBJECT_MASK_UE3_FOREGROUND OBJECT_MASK_VIEWMODEL_VIRTUAL
+
 #define OBJECT_MASK_PLAYER_MODEL         (1 << 6) 
 #define OBJECT_MASK_PLAYER_MODEL_VIRTUAL (1 << 7) 
 
