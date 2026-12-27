@@ -233,6 +233,12 @@ struct CloudArgs {
   float upperTruncatedAsymmetry;
 };
 
+// Only the coverage is uniform. The seed and the local cloud type still shape the layer.
+inline bool cloudHasUniformLayer(CloudArgs cloud)
+{
+  return cloud.upperCoverage == 0.0f && cloud.coverageSpread == 0.0f;
+}
+
 inline bool cloudSkyShadowsEnabled(CloudArgs cloud)
 {
   const uint flags = CLOUD_FLAG_FOG_SHADOWS | CLOUD_FLAG_SKY_AERIAL_PERSPECTIVE;

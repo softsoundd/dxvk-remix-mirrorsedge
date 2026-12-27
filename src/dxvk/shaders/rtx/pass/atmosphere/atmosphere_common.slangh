@@ -588,13 +588,17 @@ vec3 integrateAtmosphereStepWithShadow(
 
   const vec3 singleScatter = sunShadowing * (rayleighLight * phaseR + mieLight * phaseM);
 
-  // Every higher scattering order, via the Psi_ms transfer function. Equation 11 applies sigma_s and the
-  // light's illuminance exactly once each, so neither is baked into the LUT.
-  const vec3 up = normalize(samplePos - planetCenter);
-  vec3 rayleighPsi;
-  vec3 aerosolPsi;
-  evalMultipleScatteringPsi(multiscatteringLut, altitude, up, rayDir, sunDir, args, rayleighPsi, aerosolPsi);
-  const vec3 multiScatter = skyVisibility * (rayleighLight * rayleighPsi + mieLight * aerosolPsi);
+  // The Psi_ms table contains every scattering order above the first.
+  // Equation 11 applies the local scattering coefficient and solar illuminance outside the table.
+  vec3 multiScatter = vec3(0.0f);
+  if (any(skyVisibility > vec3(0.0f)))
+  {
+    const vec3 up = normalize(samplePos - planetCenter);
+    vec3 rayleighPsi;
+    vec3 aerosolPsi;
+    evalMultipleScatteringPsi(multiscatteringLut, altitude, up, rayDir, sunDir, args, rayleighPsi, aerosolPsi);
+    multiScatter = skyVisibility * (rayleighLight * rayleighPsi + mieLight * aerosolPsi);
+  }
 
   const vec3 scatteredLight = max(singleScatter * beamVisibility + multiScatter, vec3(0.0f));
 

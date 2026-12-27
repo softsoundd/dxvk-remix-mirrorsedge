@@ -20,6 +20,10 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
+//!variant cloud_screen.comp CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE=0
+//!variant cloud_screen_uniform.comp CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE=1
+//!end-variants
+
 // The cloud layer along every camera ray, at render resolution, after the path tracer: each ray is marched only
 // up to the scene it meets (on mirrors, the mirror), so composite lays the layer over the scene exactly, with no
 // depth test of its own. Glass the sky is seen straight through lets the ray on, and composite lays those clouds
@@ -271,7 +275,11 @@ void writeDebugView(
 void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID) {
   const bool inside = all(threadId < cb.camera.resolution);
   const uint2 pixel = min(threadId, cb.camera.resolution - 1u);
+#if CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE
+  const CloudArgs cloud = cloudUniformLayerArgs();
+#else
   const CloudArgs cloud = CloudCb.cloud;
+#endif
   const AtmosphereArgs atmosphere = CloudCb.atmosphere;
 
   const CameraDirections directions = cameraPixelCoordinateToDirection(cb.camera, ivec2(pixel));

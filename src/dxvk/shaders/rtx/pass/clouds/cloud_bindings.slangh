@@ -21,8 +21,7 @@
 */
 #pragma once
 
-// Inputs of the passes that march the cloud layer (the dome, the screen, the reference). Each pass binds these
-// plus its own outputs; the march and lighting headers read them by name.
+// The screen, glossy reflection, dome and reference passes share these inputs.
 
 #include "rtx/pass/clouds/cloud_binding_indices.h"
 #include "rtx/pass/clouds/cloud_args.h"
@@ -76,3 +75,12 @@ Texture3D<float4> CloudSkyApTransmittance;
 
 layout(binding = CLOUD_BINDING_SKY_SH)
 Texture2D<float4> CloudSkySh;
+
+// Expose the two values guaranteed by cloudHasUniformLayer as constants to the driver.
+CloudArgs cloudUniformLayerArgs()
+{
+  CloudArgs cloud = CloudCb.cloud;
+  cloud.upperCoverage = 0.0f;
+  cloud.coverageSpread = 0.0f;
+  return cloud;
+}

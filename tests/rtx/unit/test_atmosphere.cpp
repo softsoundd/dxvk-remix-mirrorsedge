@@ -21,10 +21,26 @@
 */
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <iterator>
 
-extern "C" void testAtmosphere(void* pVaryingInput, void* pEntryPointParams, void* pGlobalParams);
+#include "atmosphere_cpu.h"
+
+namespace {
+  struct ScatteringLut final : ITexture {
+    bool m_wasRead = false;
+
+    void Load(const int32_t*, void* pData, size_t) override {
+      m_wasRead = true;
+      *static_cast<float4*>(pData) = float4(1.0f);
+    }
+
+    TextureDimensions GetDimensions(int) override { std::exit(EXIT_FAILURE); }
+    void Sample(SamplerState, const float*, void*, size_t) override { std::exit(EXIT_FAILURE); }
+    void SampleLevel(SamplerState, const float*, float, void*, size_t) override { std::exit(EXIT_FAILURE); }
+  };
+}
 
 int main() {
   constexpr const char* kCases[] = {
@@ -62,18 +78,33 @@ int main() {
     "Clip refracted rays from space to the shell and preserve their optical impact parameter",
     "Preserve the straight chord for solar rays from space with refraction disabled",
     "Clip the projected area of a flattened solar disc at the apparent horizon",
+    "Keep extinction when both sun and sky are blocked",
+    "Keep direct sunlight when the sky is blocked",
+    "Keep red sky light when the sun is blocked",
+    "Combine independently tinted sunlight and sky light",
+    "Keep faint sky light transmitted through a single blue channel",
   };
 
   uint32_t results[std::size(kCases)] = {};
+  ScatteringLut blockedSky;
+  ScatteringLut visibleSky;
+  ComputeVaryingInput dispatch = {};
+  dispatch.endGroupID = uint3(1, 1, 1);
   struct {
-    uint32_t startGroup[3];
-    uint32_t endGroup[3];
-  } dispatch = { { 0, 0, 0 }, { 1, 1, 1 } };
-  struct {
-    uint32_t* pData;
-    size_t count;
-  } params = { results, std::size(results) };
+    Texture2D<float4> blockedSky;
+    Texture2D<float4> visibleSky;
+    RWStructuredBuffer<uint32_t> results;
+  } params = { { &blockedSky }, { &visibleSky }, { results, std::size(results) } };
   testAtmosphere(&dispatch, &params, nullptr);
+
+  if (blockedSky.m_wasRead) {
+    std::cerr << "FAILED: The blocked sky triggered a multiple scattering lookup\n";
+    return -1;
+  }
+  if (!visibleSky.m_wasRead) {
+    std::cerr << "FAILED: The visible sky skipped the multiple scattering lookup\n";
+    return -1;
+  }
 
   for (size_t i = 0; i < std::size(kCases); ++i) {
     if (!results[i]) {

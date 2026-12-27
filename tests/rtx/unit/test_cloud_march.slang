@@ -910,4 +910,37 @@ void testCloudMarch(uniform RWStructuredBuffer<uint> results)
   valid = valid && cloudSkyShadowsEnabled(layers);
   layers.shadowStrength = 0.0f;
   results[172] = valid && !cloudSkyShadowsEnabled(layers);
+
+  // A sun path can approach the eye and recede again within one crossing.
+  CloudArgs sunGrid = (CloudArgs)0;
+  sunGrid.cameraPositionKm.xz = origin;
+  sunGrid.horizonBiasStartKm = length(nearLimit - origin);
+  sunGrid.horizonBiasEndKm = length(farLimit - origin);
+  sunGrid.horizonBiasShiftKm = 1.0f;
+  sunGrid.horizonBias = 1.0f;
+  const vec2 oppositeLimit = origin - (nearLimit - origin);
+  const bool faded = cloudSunPathFullyFaded(oppositeLimit, nearLimit, sunGrid);
+  sunGrid.debugView = DEBUG_VIEW_CLOUD_SAMPLE_COUNT;
+  results[173] = faded && cloudSunPathFullyFaded(oppositeLimit, nearLimit, sunGrid);
+  sunGrid.debugView = DEBUG_VIEW_DISABLED;
+  results[174] = !cloudSunPathFullyFaded(middle, nearLimit, sunGrid)
+              && !cloudSunPathFullyFaded(nearLimit, middle, sunGrid);
+  sunGrid.horizonBias = -1.0f;
+  results[175] = !cloudSunPathFullyFaded(origin - (outer - origin), outer, sunGrid);
+  sunGrid.horizonBias = 0.99f;
+  results[176] = !cloudSunPathFullyFaded(origin, nearLimit, sunGrid);
+  sunGrid.horizonBias = 1.0f;
+  sunGrid.horizonBiasShiftKm = 0.0f;
+  results[177] = !cloudSunPathFullyFaded(origin, nearLimit, sunGrid);
+
+  CloudArgs singleLayer = (CloudArgs)0;
+  singleLayer.weatherSeed = 33u;
+  singleLayer.coverage = 0.45f;
+  singleLayer.typeSpread = 0.54f;
+  results[178] = cloudHasUniformLayer(singleLayer);
+  singleLayer.coverageSpread = 1e-6f;
+  results[179] = !cloudHasUniformLayer(singleLayer);
+  singleLayer.coverageSpread = 0.0f;
+  singleLayer.upperCoverage = 1e-6f;
+  results[180] = !cloudHasUniformLayer(singleLayer);
 }

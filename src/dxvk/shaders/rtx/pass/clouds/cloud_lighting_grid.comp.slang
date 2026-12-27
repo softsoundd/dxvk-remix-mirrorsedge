@@ -141,12 +141,22 @@ void lineSection(
 float marchTowardSun(
   vec3 positionKm, vec3 sunDir, vec2 controls, float voxelFootprintKm, float chordKm, CloudArgs cloud, float planetRadiusKm, out float density)
 {
+  const float tExit = cloudSlabExitDistance(positionKm.y, sunDir.y, cloud, planetRadiusKm);
+  const float spanKm = min(tExit, 80.0f);
+  if (tExit > 0.0f && cloudSunPathFullyFaded(positionKm.xz, positionKm.xz + sunDir.xz * spanKm, cloud))
+  {
+    density = 0.0f;
+    return 0.0f;
+  }
+
+  // The ambient and diffusion grids still need the voxel density if the ray has no forward exit.
   CloudLine line = lineBegin(positionKm, controls, voxelFootprintKm, cloud);
   density = line.density;
-  const float tExit = cloudSlabExitDistance(positionKm.y, sunDir.y, cloud, planetRadiusKm);
-  if (tExit <= 0.0f) {
+  if (tExit <= 0.0f)
+  {
     return kCloudOccludedOpticalDepth;
   }
+
   const vec2 fieldXz = cloudFieldXz(positionKm.xz, cloud);
   const float along = dot(vec3(fieldXz.x, positionKm.y, fieldXz.y), sunDir);
 
@@ -166,7 +176,7 @@ float marchTowardSun(
     lineSection(line, positionKm, sunDir, along, min(tExit, 12.0f), 0.6f, controls, false, cloud, planetRadiusKm);
   }
   if (tExit > 12.0f && line.opticalDepth < kCloudOccludedOpticalDepth) {
-    lineSection(line, positionKm, sunDir, along, min(tExit, 80.0f), 8.5f, controls, true, cloud, planetRadiusKm);
+    lineSection(line, positionKm, sunDir, along, spanKm, 8.5f, controls, true, cloud, planetRadiusKm);
   }
   return min(line.opticalDepth, kCloudOccludedOpticalDepth);
 }

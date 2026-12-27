@@ -77,8 +77,8 @@ foreach name, entry : {
   'pom_trace' : 'testPomTrace',
   'ue3_game_tiling' : 'testUe3GameTiling',
 }
-  # The POM test implements the texture interface in Slang's generated CPU prelude.
-  extension = name == 'pom_trace' ? '.h' : '.cpp'
+  # The atmosphere and POM tests implement the texture interface in Slang's generated CPU prelude.
+  extension = name in ['atmosphere', 'pom_trace'] ? '.h' : '.cpp'
   shader = custom_target(name + '_cpu',
     input : 'test_' + name + '.slang',
     output : name + '_cpu' + extension,

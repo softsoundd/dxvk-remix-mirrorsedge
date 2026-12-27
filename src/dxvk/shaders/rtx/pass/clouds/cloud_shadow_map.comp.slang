@@ -71,6 +71,12 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
 
   const float tExit = cloudSlabExitDistance(baseKm.y, sunDir.y, cloud, atmosphere.planetRadius);
   const float span = min(max(tExit, 0.0f), 40.0f);
+  if (cloudSunPathFullyFaded(baseKm.xz, baseKm.xz + sunDir.xz * span, cloud))
+  {
+    shadowMapOutput[texel] = 0.0f;
+    return;
+  }
+
   const int taps = 20;
   const float dt = span / float(taps);
   // Anchored to the field, so the map does not shimmer between bakes.

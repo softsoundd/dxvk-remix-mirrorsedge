@@ -201,6 +201,14 @@ int main() {
     "Map the apparent horizon into the cloud shadow grid",
     "Clamp sky shadow samples at both poles",
     "Require both air shadows and sky aerial perspective to darken the sky",
+    "Skip a sun path across the fully faded disc even in the sample count view",
+    "Keep a sun path that enters or leaves the fully faded disc",
+    "Keep a sun path crossing visible cloud between two faded endpoints",
+    "Keep the sun path at partial horizon bias",
+    "Keep the sun path with the horizon shift disabled",
+    "Allow seeded type variation with uniform coverage",
+    "Use the general shader for any coverage variation",
+    "Use the general shader for any upper layer coverage",
   };
 
   uint32_t results[std::size(kCases)] = {};

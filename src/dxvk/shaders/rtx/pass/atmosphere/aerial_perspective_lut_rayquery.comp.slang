@@ -205,22 +205,27 @@ void main(uint3 threadId : SV_DispatchThreadID) {
       const vec3 samplePos = rayOrigin + rayDir * t;
       const vec3 sampleWorldPosition = args.cameraPosition + rayDirWorld * (t * args.worldUnitsPerKilometer);
 
-      // Atmospheric shadowing of the sun, then the scene's and the cloud layer's.
+      // Even a single transmitted colour channel needs the cloud shadow.
       vec3 sunShadowing = evalSunShadowing(samplePos, args.sunDirection, AtmosphereTransmittanceLut, args);
-      if (any(sunShadowing > vec3(0.0f))) {
+      if (any(sunShadowing > vec3(0.0f)))
+      {
         sunShadowing *= evalSceneVisibility(sampleWorldPosition, sunDirectionWorld, args);
-        if ((cb.cloudArgs.flags & CLOUD_FLAG_FOG_SHADOWS) != 0) {
+        if ((cb.cloudArgs.flags & CLOUD_FLAG_FOG_SHADOWS) != 0 && any(sunShadowing > vec3(0.0f)))
+        {
           sunShadowing *= cloudSunTransmittance(CloudSunGrid, CloudShadowMap, CloudSampler, sampleWorldPosition, cb.cloudArgs, args);
         }
       }
 
-      // One sky direction per step, so the accumulation converges to the sky fraction the step sees, through
-      // the clouds over it.
+      // A wall can block sunlight while leaving the sky visible.
       const vec2 skySample = vec2(
         randomFloat(uint4(threadId, args.aerialPerspectiveFrameIndex * kMaxShadowSteps + i)),
         randomFloat(uint4(threadId.yzx, args.aerialPerspectiveFrameIndex * kMaxShadowSteps + i + 1u)));
       const vec3 skyDirection = sampleSkyDirection(skySample, args);
-      const vec3 skyVisibility = evalSceneVisibility(sampleWorldPosition, skyDirection, args) * evalCloudySkyRatio(skyDirection, args);
+      vec3 skyVisibility = evalSceneVisibility(sampleWorldPosition, skyDirection, args);
+      if (any(skyVisibility > vec3(0.0f)))
+      {
+        skyVisibility *= evalCloudySkyRatio(skyDirection, args);
+      }
 
       vec3 sampleTransmittance;
       const vec3 contribution = transmittance * integrateAtmosphereStep(

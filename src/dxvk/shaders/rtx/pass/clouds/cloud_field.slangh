@@ -214,6 +214,15 @@ float cloudHorizonBiasReduction(vec2 xzKm, CloudArgs cloud) {
   return cloud.horizonBias > 0.0f ? cloud.horizonBias * (1.0f - towardHorizon) : -cloud.horizonBias * towardHorizon;
 }
 
+// A straight sun path stays inside the clear disc if both endpoints lie inside it.
+// With negative bias the clear region surrounds the disc, so the path can cross visible cloud.
+bool cloudSunPathFullyFaded(vec2 startKm, vec2 endKm, CloudArgs cloud)
+{
+  return cloud.horizonBias == 1.0f && cloud.horizonBiasShiftKm > 0.0f
+      && cloudHorizonBiasReduction(startKm, cloud) == 1.0f
+      && cloudHorizonBiasReduction(endKm, cloud) == 1.0f;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Vertical extinction profile. In an adiabatic parcel the liquid water grows linearly with height above the base
 // and the droplet number stays constant, so the extinction grows as height^(2/3) (Brenguier et al. 2000): flat,

@@ -53,7 +53,9 @@
 #include <rtx_shaders/cloud_sky_shadow.h>
 #include <rtx_shaders/cloud_dome.h>
 #include <rtx_shaders/cloud_screen.h>
+#include <rtx_shaders/cloud_screen_uniform.h>
 #include <rtx_shaders/cloud_glossy.h>
+#include <rtx_shaders/cloud_glossy_uniform.h>
 #include <rtx_shaders/cloud_reference.h>
 
 namespace dxvk {
@@ -290,6 +292,11 @@ namespace dxvk {
     };
     PREWARM_SHADER_PIPELINE(CloudScreenShader);
 
+    class CloudScreenUniformShader : public CloudScreenShader {
+      SHADER_SOURCE(CloudScreenUniformShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_screen_uniform)
+    };
+    PREWARM_SHADER_PIPELINE(CloudScreenUniformShader);
+
     class CloudGlossyShader : public ManagedShader {
       SHADER_SOURCE(CloudGlossyShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_glossy)
       BEGIN_PARAMETER()
@@ -307,6 +314,11 @@ namespace dxvk {
       END_PARAMETER()
     };
     PREWARM_SHADER_PIPELINE(CloudGlossyShader);
+
+    class CloudGlossyUniformShader : public CloudGlossyShader {
+      SHADER_SOURCE(CloudGlossyUniformShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_glossy_uniform)
+    };
+    PREWARM_SHADER_PIPELINE(CloudGlossyUniformShader);
 
     class CloudReferenceShader : public ManagedShader {
       SHADER_SOURCE(CloudReferenceShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_reference)
@@ -1797,7 +1809,10 @@ namespace dxvk {
     Rc<DxvkBuffer> raytraceConstants = rtxCtx.getResourceManager().getConstantsBuffer();
     DebugView& debugView = rtxCtx.getCommonObjects()->metaDebugView();
 
-    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CloudScreenShader::getShader());
+    const auto shader = cloudHasUniformLayer(m_args)
+      ? CloudScreenUniformShader::getShader()
+      : CloudScreenShader::getShader();
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, shader);
     bindCloudInputs(ctx, m_constantsBuffer);
     ctx->bindResourceBuffer(CLOUD_BINDING_CAMERA, DxvkBufferSlice(raytraceConstants, 0, raytraceConstants->info().size));
     ctx->bindResourceView(CLOUD_BINDING_BLUE_NOISE, rtxCtx.getResourceManager().getBlueNoiseTexture(ctx), nullptr);
@@ -1867,7 +1882,10 @@ namespace dxvk {
     const uint32_t output = m_glossyHistoryIndex ^ 1u;
     Rc<DxvkBuffer> raytraceConstants = rtxCtx.getResourceManager().getConstantsBuffer();
 
-    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CloudGlossyShader::getShader());
+    const auto shader = cloudHasUniformLayer(m_args)
+      ? CloudGlossyUniformShader::getShader()
+      : CloudGlossyShader::getShader();
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, shader);
     bindCloudInputs(ctx, m_constantsBuffer);
     ctx->bindResourceBuffer(CLOUD_BINDING_CAMERA, DxvkBufferSlice(raytraceConstants, 0, raytraceConstants->info().size));
     ctx->bindResourceView(CLOUD_BINDING_BLUE_NOISE, rtxCtx.getResourceManager().getBlueNoiseTexture(ctx), nullptr);

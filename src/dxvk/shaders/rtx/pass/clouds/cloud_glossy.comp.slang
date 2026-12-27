@@ -20,6 +20,10 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
+//!variant cloud_glossy.comp CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE=0
+//!variant cloud_glossy_uniform.comp CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE=1
+//!end-variants
+
 // The clouds of near-mirror reflections into the sky. The indirect integrator composites them from the dome, whose
 // texels are wider than a narrow lobe and flicker whole as its interleaved refreshes land, and stashes each such
 // ray (stashCloudGlossyRay). A march along the ray replaces the dome's clouds in the pixel's indirect radiance
@@ -214,7 +218,11 @@ void main(uint2 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
   }
   GroupMemoryBarrierWithGroupSync();
 
+#if CLOUD_SINGLE_LAYER_UNIFORM_COVERAGE
+  const CloudArgs cloud = cloudUniformLayerArgs();
+#else
   const CloudArgs cloud = CloudCb.cloud;
+#endif
   const AtmosphereArgs atmosphere = CloudCb.atmosphere;
 
   // A block's first ray marches, and so does any other ray further than the sharing angle from it.

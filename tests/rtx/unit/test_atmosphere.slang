@@ -41,9 +41,30 @@ bool testGeometricHorizon(float altitudeKm)
   return below == 0.0f && above == 1.0f && abs(mu - (horizon + delta)) < 1e-6f;
 }
 
+bool testAerialStep(Texture2D lut, vec3 sun, vec3 sky)
+{
+  // With unit extinction at ground level, a step of log(2) km transmits half the light.
+  // The unit scattering table gives the sky full weight and the phase gives the sun a quarter.
+  AtmosphereArgs args = {};
+  args.planetRadius = kEarthRadiusKm;
+  args.atmosphereThickness = 100.0f;
+  args.rayleighScaleHeight = 8.0f;
+  args.mieScaleHeight = 1.2f;
+  args.mieScattering = vec3(1.0f);
+  args.sunIlluminanceAerosol = vec3(1.0f);
+  args.multiscatteringLutSize = 32;
+
+  vec3 transmittance;
+  const vec3 light = integrateAtmosphereStep(
+    vec3(0.0f), vec3(0.0f, 0.0f, 1.0f), log(2.0f), vec3(1.0f, 0.0f, 0.0f),
+    0.0f, vec3(0.25f), sun, sky, args, lut, transmittance);
+  return all(abs(transmittance - 0.5f) < 1e-6f)
+      && all(abs(light - 0.5f * (0.25f * sun + sky)) < 1e-6f);
+}
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
-void testAtmosphere(uniform RWStructuredBuffer<uint> results)
+void testAtmosphere(uniform Texture2D blockedSky, uniform Texture2D visibleSky, uniform RWStructuredBuffer<uint> results)
 {
   const float kIntervals = 31.0f;
   results[0] = abs(multiscatteringSunCosine(0.0f) + 1.0f) < 1e-6f
@@ -294,4 +315,12 @@ void testAtmosphere(uniform RWStructuredBuffer<uint> results)
   results[33] = SunRefraction::projectedArea(-degree, degree, 0.8f) == 0.0f
              && abs(SunRefraction::projectedArea(0.0f, degree, 0.8f) - 0.4f) < 1e-6f
              && abs(SunRefraction::projectedArea(degree, degree, 0.8f) - 0.8f) < 1e-6f;
+
+  const vec3 blocked = vec3(0.0f);
+  const vec3 red = vec3(0.25f, 0.0f, 0.0f);
+  results[34] = testAerialStep(blockedSky, blocked, blocked);
+  results[35] = testAerialStep(blockedSky, red, blocked);
+  results[36] = testAerialStep(visibleSky, blocked, red);
+  results[37] = testAerialStep(visibleSky, red, vec3(0.0f, 0.5f, 0.75f));
+  results[38] = testAerialStep(visibleSky, blocked, vec3(0.0f, 0.0f, 1e-5f));
 }
