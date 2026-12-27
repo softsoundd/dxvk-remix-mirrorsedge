@@ -116,7 +116,7 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(
       (cb.sssArgs.enableThinOpaque || cb.sssArgs.enableDiffusionProfile) &&
       opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex], true).subsurfaceMaterialIndex != SURFACE_INDEX_INVALID;
 
-    if (!mayBeThinOpaqueSubsurface && !(cb.eyeArgs.enableEyes && surface.isEye))
+    if (!mayBeThinOpaqueSubsurface && !(surfaceEyeShadingEnabled() && surface.isEye))
     {
       const OpaqueSurfaceMaterial opacityMaterial = opaqueSurfaceMaterialCreate(surfaceMaterials[surface.surfaceMaterialIndex], true);
 
@@ -142,7 +142,7 @@ vec3 handleVisibilityVertex<let VisibilityMode : uint>(
   // Without subsurface materials, an opaque hit only needs its opacity, which does not read the interpolated normal.
   // Dropping the normal buffer here skips that work at runtime without a second surface interaction instance.
   if (!(VisibilityMode & visibilityModeEnableSubsurfaceMaterials) &&
-      polymorphicType == surfaceMaterialTypeOpaque && !(cb.eyeArgs.enableEyes && surface.isEye))
+      polymorphicType == surfaceMaterialTypeOpaque && !(surfaceEyeShadingEnabled() && surface.isEye))
   {
     surface.normalBufferIndex = BINDING_INDEX_INVALID;
   }

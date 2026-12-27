@@ -1403,11 +1403,11 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   Surface surface,
   inout SurfaceInteraction surfaceInteraction,
   MinimalRayInteraction minimalRayInteraction,
-  bool enablePom = true)
+  bool enablePom = true,
+  bool skipTransparentShading = false)
 {
-  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction;
-  // Note: need initialize the flags explicitely to get rid of garbage data.
-  opaqueSurfaceMaterialInteraction.flags = 0;
+  // The resolver packs the entire interaction even when a PSR ray only needs opacity.
+  OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction = (OpaqueSurfaceMaterialInteraction)0;
 
   // Note: Does not represent if the thin film is enabled in all cases, such as if the thin film enable override is specified, merely concerned with if
   // it has been directly enabled by the material itself.
@@ -1749,6 +1749,17 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   }
   // NV-DXVK end
   
+#if defined(GBUFFER_DENSE_INLINE) && defined(GBUFFER_PSR)
+  // Keep sampler feedback for rejected layers. If the thresholds overlap, resolveVertex treats the hit as opaque.
+  const float resolvedOpacity = isAlphaBlendDissolveCut ? 0.0f : opacity;
+  if (skipTransparentShading && !surface.isFullyOpaque &&
+      resolvedOpacity < cb.resolveOpaquenessThreshold && resolvedOpacity <= cb.resolveTransparencyThreshold)
+  {
+    opaqueSurfaceMaterialInteraction.opacity = resolvedOpacity;
+    return opaqueSurfaceMaterialInteraction;
+  }
+#endif
+
   // Colour textures sampled through sRGB views are already linear.
   if (!surface.colorTextureIsSrgb)
   {

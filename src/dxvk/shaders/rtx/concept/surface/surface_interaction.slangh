@@ -47,7 +47,7 @@ static const bool SurfaceIgnoreTangents = false;
 [ForceInline]
 bool surfaceEyeShadingEnabled()
 {
-#ifdef GBUFFER_DENSE_INLINE
+#if defined(GBUFFER_DENSE_INLINE) || defined(INDIRECT_STANDARD_SURFACES)
   return false;
 #else
   return cb.eyeArgs.enableEyes;
@@ -57,7 +57,7 @@ bool surfaceEyeShadingEnabled()
 [ForceInline]
 bool surfaceRenderTargetsEnabled()
 {
-#ifdef GBUFFER_DENSE_INLINE
+#if defined(GBUFFER_DENSE_INLINE) || defined(INDIRECT_STANDARD_SURFACES)
   return false;
 #else
   return cb.enableRaytracedRenderTarget;

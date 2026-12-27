@@ -29,6 +29,7 @@
 #include "rtx_restir_gi_rayquery.h"
 #include "rtx_debug_view.h"
 #include "rtx_spatially_hashed_radiance_cache.h"
+#include "../../d3d9/d3d9_rtx.h"
 
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/pass/integrate/integrate_indirect_binding_indices.h"
@@ -200,10 +201,12 @@
 #include <rtx_shaders/integrate_indirect_nrc_neeCache_pom_material_opaque_translucent_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_update_neeCache_material_rayportal_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_update_neeCache_material_opaque_translucent_closestHit_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_update_neeCache_material_standard_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_update_neeCache_pom_material_rayportal_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_update_neeCache_pom_material_opaque_translucent_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_query_neeCache_material_rayportal_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_query_neeCache_material_opaque_translucent_closestHit_wboit.h>
+#include <rtx_shaders/integrate_indirect_sharc_query_neeCache_material_standard_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_query_neeCache_pom_material_rayportal_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_query_neeCache_pom_material_opaque_translucent_closestHit_wboit.h>
 #include <rtx_shaders/integrate_indirect_sharc_combined_material_opaque_translucent_closestHit_wboit.h>
@@ -430,6 +433,11 @@ namespace dxvk {
 
     PREWARM_SHADER_PIPELINE(VisualizeNEEShader);
 
+    // Only the separate SHaRC update and query hit groups have these variants.
+    bool supportsStandardSurfaces(bool useNeeCache, bool includePortals, bool pomEnabled, bool wboitEnabled) {
+      return useNeeCache && !includePortals && !pomEnabled && wboitEnabled;
+    }
+
     Rc<DxvkShader> getIntegrateNEEShader(const bool reSTIRGIActive) {
       if (reSTIRGIActive) {
         return GET_SHADER_VARIANT(VK_SHADER_STAGE_COMPUTE_BIT, IntegrateNEEShader, integrate_nee_restir_gi);
@@ -477,6 +485,12 @@ namespace dxvk {
                         pipelineManager.registerRaytracingShaders(getPipelineShaders(useRayQuery, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, true, false, wboitEnabled));
                         pipelineManager.registerRaytracingShaders(getPipelineShaders(useRayQuery, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, false, true, wboitEnabled));
                         pipelineManager.registerRaytracingShaders(getPipelineShaders(useRayQuery, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, true, true, wboitEnabled));
+                        if (!useRayQuery && supportsStandardSurfaces(useNeeCache, includesPortals, pomEnabled, wboitEnabled)) {
+                          pipelineManager.registerRaytracingShaders(getPipelineShaders(useRayQuery, serEnabled, ommEnabled,
+                            useNeeCache, includesPortals, pomEnabled, nrcEnabled, true, false, wboitEnabled, true));
+                          pipelineManager.registerRaytracingShaders(getPipelineShaders(useRayQuery, serEnabled, ommEnabled,
+                            useNeeCache, includesPortals, pomEnabled, nrcEnabled, false, true, wboitEnabled, true));
+                        }
                       }
                     }
                   }
@@ -504,6 +518,8 @@ namespace dxvk {
       const bool sharcEnabled = isSharcSupported && RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC;
       const bool wboitEnabled = RtxOptions::wboitEnabled();
       const bool sharcCombinedEnabled = sharcEnabled && SpatiallyHashedRadianceCache::SharcOptions::combineUpdateAndQuery();
+      const bool mayUseCamera = RtxOptions::RaytracedRenderTarget::enable() &&
+        (!RtxOptions::raytracedRenderTargetTextures().empty() || D3D9Rtx::autoRaytracedRenderTargetFromFullscreenComposite());
 
       getIntegrateNEEShader(RtxOptions::useReSTIRGI());
 
@@ -530,15 +546,29 @@ namespace dxvk {
               pipelineManager.registerRaytracingShaders(getPipelineShaders(true, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, true, true, wboitEnabled));
             }
             break;
-          case RaytraceMode::TraceRay:
-            pipelineManager.registerRaytracingShaders(getPipelineShaders(false, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, sharcEnabled, false, wboitEnabled));
-            if (sharcEnabled) {
-              pipelineManager.registerRaytracingShaders(getPipelineShaders(false, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, false, true, wboitEnabled));
+          case RaytraceMode::TraceRay: {
+            const auto registerPipelines = [&](bool standardSurfaces) {
+              pipelineManager.registerRaytracingShaders(getPipelineShaders(false, serEnabled, ommEnabled,
+                useNeeCache, includesPortals, pomEnabled, nrcEnabled, sharcEnabled, false, wboitEnabled, standardSurfaces));
+              if (sharcEnabled) {
+                pipelineManager.registerRaytracingShaders(getPipelineShaders(false, serEnabled, ommEnabled,
+                  useNeeCache, includesPortals, pomEnabled, nrcEnabled, false, true, wboitEnabled, standardSurfaces));
+              }
+            };
+
+            // Prewarm both paths when a raytraced render target can appear or disappear as the scene changes.
+            const bool standardSurfaces = sharcEnabled && !RtxOptions::Eye::enable() &&
+              supportsStandardSurfaces(useNeeCache, includesPortals, pomEnabled, wboitEnabled);
+            registerPipelines(standardSurfaces);
+            if (standardSurfaces && mayUseCamera) {
+              registerPipelines(false);
             }
+
             if (sharcCombinedEnabled) {
               pipelineManager.registerRaytracingShaders(getPipelineShaders(false, serEnabled, ommEnabled, useNeeCache, includesPortals, pomEnabled, nrcEnabled, true, true, wboitEnabled));
             }
             break;
+          }
           case RaytraceMode::Count:
             assert(false && "Invalid RaytraceMode in DxvkPathtracerIntegrateIndirect::prewarmShaders");
             break;
@@ -735,10 +765,15 @@ namespace dxvk {
         ctx->bindRaytracingPipelineShaders(getPipelineShaders(true, serEnabled, ommEnabled, neeCacheEnabled, includePortals, pomEnabled, nrcEnabled, sharcUpdateEnabled, sharcQueryEnabled, wboitEnabled));
         ctx->traceRays(rayDims.width, rayDims.height, rayDims.depth);
         break;
-      case RaytraceMode::TraceRay:
-        ctx->bindRaytracingPipelineShaders(getPipelineShaders(false, serEnabled, ommEnabled, neeCacheEnabled, includePortals, pomEnabled, nrcEnabled, sharcUpdateEnabled, sharcQueryEnabled, wboitEnabled));
+      case RaytraceMode::TraceRay: {
+        const auto& args = rtOutput.m_raytraceArgs;
+        const bool allowStandardSurfaces = !args.eyeArgs.enableEyes && !args.enableRaytracedRenderTarget;
+        ctx->bindRaytracingPipelineShaders(getPipelineShaders(false, serEnabled, ommEnabled,
+          neeCacheEnabled, includePortals, pomEnabled, nrcEnabled, sharcUpdateEnabled, sharcQueryEnabled,
+          wboitEnabled, allowStandardSurfaces));
         ctx->traceRays(rayDims.width, rayDims.height, rayDims.depth);
         break;
+      }
       case RaytraceMode::Count:
         assert(false && "Invalid RaytraceMode in DxvkPathtracerIntegrateIndirect::dispatch");
         break;
@@ -846,10 +881,13 @@ namespace dxvk {
     const bool nrcEnabled,
     const bool sharcUpdateEnabled,
     const bool sharcQueryEnabled,
-    const bool wboitEnabled) {
+    const bool wboitEnabled,
+    const bool allowStandardSurfaces) {
 
     // Enabling both SHaRC update and query selects the variant that traces both in one dispatch.
     const bool sharcCombinedEnabled = sharcUpdateEnabled && sharcQueryEnabled;
+    const bool standardSurfaces = allowStandardSurfaces && !useRayQuery && (sharcUpdateEnabled != sharcQueryEnabled) &&
+      supportsStandardSurfaces(useNeeCache, includePortals, pomEnabled, wboitEnabled);
 
     assert(!(nrcEnabled && (sharcUpdateEnabled || sharcQueryEnabled)) && "NRC and SHaRC cannot be enabled at once");
 
@@ -1063,6 +1101,8 @@ namespace dxvk {
             } else {
               if (includePortals) {
                 shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_update_neeCache_material_rayportal_closestHit_wboit), nullptr, nullptr);
+              } else if (standardSurfaces) {
+                shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_update_neeCache_material_standard_closestHit_wboit), nullptr, nullptr);
               } else {
                 shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_update_neeCache_material_opaque_translucent_closestHit_wboit), nullptr, nullptr);
               }
@@ -1093,6 +1133,8 @@ namespace dxvk {
             } else {
               if (includePortals) {
                 shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_neeCache_material_rayportal_closestHit_wboit), nullptr, nullptr);
+              } else if (standardSurfaces) {
+                shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_neeCache_material_standard_closestHit_wboit), nullptr, nullptr);
               } else {
                 shaders.addHitGroup(GET_SHADER_VARIANT(VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, IntegrateIndirectClosestHitShader, integrate_indirect_sharc_query_neeCache_material_opaque_translucent_closestHit_wboit), nullptr, nullptr);
               }
@@ -1449,6 +1491,7 @@ namespace dxvk {
     } else {
       shaders.debugName = s_names.get("Integrate Indirect TraceRay (RGS)", {
         {"ser", serEnabled}, {"omm", ommEnabled}, {"neeCache", useNeeCache}, {"portals", includePortals}, {"pom", pomEnabled},
+        {"standardSurfaces", standardSurfaces},
         {"nrc", nrcEnabled}, {"sharcUpdate", sharcUpdateEnabled}, {"sharcQuery", sharcQueryEnabled}, {"wboit", wboitEnabled}});
     }
 

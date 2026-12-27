@@ -40,6 +40,8 @@ When the active reflection or transmission PSR bounce budget is exhausted at a c
 
 Indirect path tracing evaluates the live image's lighting contribution. The NEE cache does not substitute a constant-color triangle light for a camera surface. Small or distant screens can therefore converge slowly. Camera transport needs room in the indirect bounce budget to evaluate the destination scene.
 
+Separate SHaRC update and query passes can use smaller closest-hit shaders while both eye shading and the render-target camera are inactive. The renderer checks the camera each frame so a camera that starts rendering after shader prewarming still contributes to indirect lighting.
+
 With emission disabled, camera visibility survives multiple specular reflections or refractions, including when reflection PSR is disabled. Diffuse reflection or transmission revokes that visibility exception for the rest of the path, so the camera does not illuminate diffuse receivers.
 
 The raster fallback retains the game's original texture when raytraced render targets are disabled or the camera is unavailable. The GPU material layout remains 64 bytes.
@@ -56,6 +58,7 @@ Full rendering validation additionally requires these scene checks:
 
 - Bind an ordinary alpha mask in slot 0 and a categorized camera target in slot 1 with identical UVs. Author and hot-reload a descriptor override, inspect the exported material identifier, and confirm a raw-hash override still wins. The ordinary mask must continue to affect coverage.
 - Show a camera recursively with NRC enabled and `rtx.pstrMaxBounces = 1`. Exercise both query-only and training-enabled operation. At the limit, the GBuffer must contain a miss and NRC query/training termination data must be initialized, including when aliased buffers previously contained nonzero radiance.
+- Run separate SHaRC update and query passes in TraceRay mode with the NEE cache and WBOIT enabled. Disable eye shading, portals and indirect parallax occlusion mapping. Start with no active camera, then activate an emissive screen. Check that its live image appears in reflections and lights nearby surfaces.
 - Show a non-emissive camera through two mirrors with `rtx.enablePSRR = false` and enough indirect bounces to reach the camera destination. The image must remain visible. A diffuse receiver and a specular-then-diffuse-then-camera path must receive no camera emission.
 
 The GPU helper test does not substitute for these scene checks.

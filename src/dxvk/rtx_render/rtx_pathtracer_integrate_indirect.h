@@ -50,7 +50,10 @@ namespace dxvk {
     static const char* raytraceModeToString(RaytraceMode raytraceMode);
 
   private:
-    static DxvkRaytracingPipelineShaders getPipelineShaders(const bool useRayQuery, const bool serEnabled, const bool ommEnabled, const bool useNeeCache, const bool includePortals, const bool pomEnabled, const bool nrcEnabled, const bool sharcUpdateEnabled, const bool sharcQueryEnabled, const bool wboitEnabled);
+    static DxvkRaytracingPipelineShaders getPipelineShaders(
+      const bool useRayQuery, const bool serEnabled, const bool ommEnabled, const bool useNeeCache,
+      const bool includePortals, const bool pomEnabled, const bool nrcEnabled, const bool sharcUpdateEnabled,
+      const bool sharcQueryEnabled, const bool wboitEnabled, const bool allowStandardSurfaces = false);
     Rc<DxvkShader> getComputeShader(const bool useNeeCache, const bool nrcEnabled, const bool sharcUpdateEnabled, const bool sharcQueryEnabled, const bool wboitEnabled) const;
     void logIntegrateIndirectMode();
     

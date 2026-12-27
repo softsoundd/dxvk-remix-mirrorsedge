@@ -646,7 +646,7 @@ void integratePathVertex(
   }
 
   // NV-DXVK start: Transport live camera radiance without caching the screen's placeholder BRDF.
-  if (cb.enableRaytracedRenderTarget && isRaytracedRenderTarget)
+  if (surfaceRenderTargetsEnabled() && isRaytracedRenderTarget)
   {
     if (pathState.bounceIteration >= pathState.pathMaxBounces)
     {
@@ -804,8 +804,10 @@ void integratePathVertex(
       sampledContinuationThroughput = f16vec3(sampledThroughput);
 
       // NV-DXVK start: Preserve camera visibility only along an entirely specular path.
+#ifndef INDIRECT_STANDARD_SURFACES
       pathState.isSpecularVisibilityPath = cameraVisibilityAfterSample(
         pathState.isSpecularVisibilityPath, materialType, continuationLobe);
+#endif
       // NV-DXVK end
 
       // Stop recording hit geometry when translucent material emitting a scattering ray

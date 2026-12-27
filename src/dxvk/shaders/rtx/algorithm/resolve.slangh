@@ -492,8 +492,17 @@ float resolveVertex<T: IBasePayloadState>(
     }
 #endif
 
+#if defined(GBUFFER_DENSE_INLINE) && defined(GBUFFER_PSR)
+    // Decals, wave motion and the last resolve iteration still need the full material.
+    const bool skipTransparentShading = separateUnorderedApproximations && resolveVertexState.continueResolving &&
+      !resolveVertexState.decalEncountered && !sludgeRidesWaves;
+#else
+    const bool skipTransparentShading = false;
+#endif
+
     OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction =
-      opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction);
+      opaqueSurfaceMaterialInteractionCreate(opaqueSurfaceMaterial, surface, surfaceInteraction, rayInteraction,
+        true, skipTransparentShading);
 
     // Sludge rides the waves of the water simulation.
     if (sludgeRidesWaves)

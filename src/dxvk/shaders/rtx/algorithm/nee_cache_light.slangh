@@ -221,7 +221,7 @@ struct NEECacheUtils
     {
       OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
       // NV-DXVK start: Camera emission is evaluated by indirect ray continuation.
-      if (cb.enableRaytracedRenderTarget &&
+      if (surfaceRenderTargetsEnabled() &&
           (opaqueSurfaceMaterial.flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_RAYTRACED_RENDER_TARGET))
       {
         return lightSample;
