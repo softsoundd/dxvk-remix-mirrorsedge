@@ -28,11 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The 32-bit bridge forwards CreateTextureFromMemory and sends the pixels in parts. It rejects the arguments that the runtime rejects, except for GPU size limits and format support. Only the bridge server logs those failures. (0.7.2)
 - `remixapi_Interface.UpdateTextureFromMemory` applies ordered rectangles to existing memory textures and regenerates affected mips once per entry. The 32-bit bridge forwards the batch in parts. Added `remixapi_TexturePatch`, `remixapi_TextureBatchEntry`, `remixapi_TexturePatchInfo` and `REMIXAPI_STRUCT_TYPE_TEXTURE_PATCH_INFO`. (0.7.3)
 - `remixapi_Interface.GetConfigVariableResolved` reads the effective option value as config text, including through the 32-bit bridge. Added `remixapi_ConfigVariableResolvedInfo`, `remixapi_ConfigVariableResolvedInfo_init`, `REMIXAPI_STRUCT_TYPE_CONFIG_VARIABLE_RESOLVED_INFO` and `REMIXAPI_ERROR_CODE_BUFFER_TOO_SMALL`. See [Reading Option Values](RemixConfig.md#reading-option-values). (0.7.4)
-- `REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS` distorts the mirror-like glass of an instance's opaque material pane by pane, as `rtx.glassPanelTextures` does. See [GlassPanels.md](GlassPanels.md). (0.7.5)
+- `REMIXAPI_INSTANCE_CATEGORY_BIT_GLASS_PANELS` distorts the mirror-like glass of an instance's opaque material pane by pane, as `rtx.glassPanelTextures` does. See [GlassPanels.md](GlassPanels.md). (Mirror's Edge fork 0.7.5)
+- remixapi_LightInfo.flags and remixapi_LightInfoFlagBit (0.7.5). REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_PLAYER_MODEL_SHADOW and REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_VIEW_MODEL_SHADOW stop the player model or the view model from casting shadows from the light. Both still receive its light. Other bits are reserved. The runtime and the 32-bit bridge read the field only from clients built with 0.7.5 or newer, and use 0 otherwise. Dome lights ignore it.
+- `remixapi_WaterDisturbanceInfo` (0.7.6) adds `flags` and `sludgeClearStrength`. Set `REMIXAPI_WATER_DISTURBANCE_BIT_SLUDGE_CLEAR_ENABLED` to control sludge clearing independently of wave depth. With zero flags the disturbance behaves as before.
 
 ### Changed
 - `SetConfigVariable` keeps pre-startup writes, routes `NoSave` options to Derived Settings and waits for menus and option resolution. Values that fail to parse return `REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS`. The 32-bit bridge still forwards writes without returning the runtime's result. (0.7.4)
 - Dome lights and instances with the `Sky` category are drawn into the sky each frame as layers, in the order they were submitted. In a frame with any of them, they replace the sky that a Direct3D 9 game draws. With `rtx.gpuResidentScene`, the `Sky` instances are drawn together right after the first dome. See [RemixSDK.md](RemixSDK.md#resources).
+
+### Migration from the Mirror's Edge fork of 0.7.5
+- Rebuild clients that create lights with the 0.7.6 headers or newer and initialize `remixapi_LightInfo::flags` to zero for default shadows. The fork and upstream both reported 0.7.5, so the runtime and bridge read the fork's former padding as light flags.
 
 ### Migration from 0.6.x
 - Load each texture with `CreateTextureFromFile` before the material or dome light that uses it, and pass the handle where the path was.

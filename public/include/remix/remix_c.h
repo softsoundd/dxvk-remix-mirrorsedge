@@ -75,7 +75,7 @@
 
 #define REMIXAPI_VERSION_MAJOR 0
 #define REMIXAPI_VERSION_MINOR 7
-#define REMIXAPI_VERSION_PATCH 5
+#define REMIXAPI_VERSION_PATCH 6
 
 
 // External
@@ -590,13 +590,20 @@ extern "C" {
   typedef remixapi_ErrorCode(REMIXAPI_PTR* PFN_remixapi_SetWaterSim)(
     const remixapi_WaterSimInfo* info);
 
-  // A round dent pressed into the simulated water plane; spreads out as waves.
+  typedef enum remixapi_WaterDisturbanceFlagBit {
+    // Use sludgeClearStrength instead of deriving clearing from the wave depth.
+    REMIXAPI_WATER_DISTURBANCE_BIT_SLUDGE_CLEAR_ENABLED = 1 << 0,
+  } remixapi_WaterDisturbanceFlagBit;
+  typedef uint32_t remixapi_WaterDisturbanceFlags;
+
   typedef struct remixapi_WaterDisturbanceInfo {
-    remixapi_StructType       sType;
-    void*                     pNext;
-    remixapi_Float3D          position;
-    float                     radius;   // Radius of the dent in game units
-    float                     strength; // Depth of the dent in game units, a negative depth raises the surface
+    remixapi_StructType           sType;
+    void*                         pNext;
+    remixapi_Float3D              position;
+    float                         radius;             // Disturbance radius in game units.
+    float                         strength;           // Signed wave depth in game units. Negative depth raises the surface.
+    remixapi_WaterDisturbanceFlags flags;             // Since 0.7.6. Zero preserves the default behavior. Unknown bits are ignored.
+    float                         sludgeClearStrength; // Nonnegative clearing depth in game units, read only with SLUDGE_CLEAR_ENABLED.
   } remixapi_WaterDisturbanceInfo;
 
   // Queues a disturbance for the water simulation plane.
@@ -949,11 +956,23 @@ extern "C" {
     const float*                    pVolumetricRadianceScale; // "volumetric_radiance_scale"
   } remixapi_LightInfoUSDEXT;
 
+  typedef enum remixapi_LightInfoFlagBit {
+    // The player model does not cast shadows from the light. It still receives the light.
+    REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_PLAYER_MODEL_SHADOW = 1 << 0,
+    // The view model does not cast shadows from the light. It still receives the light.
+    REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_VIEW_MODEL_SHADOW   = 1 << 1,
+    // Other bits are reserved and must be 0. The runtime ignores them.
+  } remixapi_LightInfoFlagBit;
+
+  typedef uint32_t remixapi_LightInfoFlags;
+
   typedef struct remixapi_LightInfo {
     remixapi_StructType             sType;
     void*                           pNext;
     uint64_t                        hash;
     remixapi_Float3D                radiance;
+    // Read only from clients built with API 0.7.5 or newer. Dome lights ignore it.
+    remixapi_LightInfoFlags         flags;
   } remixapi_LightInfo;
 
   typedef remixapi_ErrorCode(REMIXAPI_PTR* PFN_remixapi_CreateLight)(

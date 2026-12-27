@@ -81,13 +81,14 @@ DecodedPolymorphicLight decodePolymorphicLight(MemoryPolymorphicLight memoryPoly
   return decodedPolymorphicLight;
 }
 
-// The Physical Atmosphere's sun, which the cloud layer shadows (flag bit 2, rtx_lights.cpp).
+// RtDistantLight::writeGPUData marks the Physical Atmosphere sun for cloud shadows.
 bool decodedPolymorphicLightIsCloudShadowed(DecodedPolymorphicLight decodedPolymorphicLight)
 {
-  return uint(decodedPolymorphicLight.polymorphicType) == lightTypeDistant && (decodedPolymorphicLight.data3.w & (1u << 2)) != 0u;
+  return uint(decodedPolymorphicLight.polymorphicType) == lightTypeDistant &&
+    (decodedPolymorphicLight.data3.w & lightFlagAtmosphereCloudShadowed) != 0u;
 }
 
-LightSample decodedPolymorphicLightSampleArea(
+LightSample decodedPolymorphicLightSampleShape(
   DecodedPolymorphicLight decodedPolymorphicLight, vec2 sampleCoordinates,
   MinimalSurfaceInteraction viewSurfaceInteraction)
 {
@@ -131,6 +132,16 @@ LightSample decodedPolymorphicLightSampleArea(
     default:
       return (LightSample)0;
   }
+}
+
+LightSample decodedPolymorphicLightSampleArea(
+  DecodedPolymorphicLight decodedPolymorphicLight, vec2 sampleCoordinates,
+  MinimalSurfaceInteraction viewSurfaceInteraction)
+{
+  LightSample lightSample = decodedPolymorphicLightSampleShape(decodedPolymorphicLight, sampleCoordinates, viewSurfaceInteraction);
+  lightSample.shadowExcludedRayMask = (decodedPolymorphicLight.data3.w >> lightFlagShadowExcludedRayMaskOffset) & lightFlagShadowExcludedRayMaskBits;
+
+  return lightSample;
 }
 
 LightSample memoryPolymorphicLightSampleArea(

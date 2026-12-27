@@ -45,7 +45,9 @@ float getSurfaceIlluminance(
     lightSample.position, rayMask,
     sampledTransportPortalIndex, portalSpace, false,
     coneRadiusAtSurface, cb.screenSpacePixelSpreadHalfAngle, 
-    1.0, isViewModel, usePreviousTLAS);
+    1.0, isViewModel, usePreviousTLAS,
+    SURFACE_INDEX_INVALID, vec2(0.0f), false, vec3(0.0f), true, 0..xxxx,
+    !cb.sssArgs.disableThinOpaqueInSecondaryRays, lightSample.shadowExcludedRayMask);
 
   if (visibility.hasOpaqueHit)
     return 0;
@@ -189,7 +191,7 @@ void main(uint2 GlobalIndex : SV_DispatchThreadID)
         if (useLimbPosition)
         {
           minimalSurfaceInteraction.position = viewModelShadowOrigin(minimalSurfaceInteraction.position,
-            lightSurface.position, lightSample.position, !usePrevSample && cb.enablePreviousTLAS);
+            lightSurface.position, lightSample.position, !usePrevSample && cb.enablePreviousTLAS, lightSample.shadowExcludedRayMask);
         }
 
         // Calculate weighted illuminance for the other (previous or current) surface

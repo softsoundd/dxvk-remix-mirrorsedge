@@ -147,8 +147,22 @@ void evalNEEPrimary(
       minimalRayInteraction.coneRadius, viewRay.spreadAngle,
       isThinOpaqueSubsurface, opaqueSurfaceMaterialInteraction.shadingNormal).direction;
 
-    SurfaceMaterialInteractionSplitWeight splitWeight =
-      opaqueSurfaceMaterialInteractionCalcProjectedWeight(opaqueSurfaceMaterialInteraction, minimalRayInteraction, lightDirection);
+    SurfaceMaterialInteractionSplitWeight splitWeight;
+    {
+      // View-model surfaces are lit in the view-model camera's world, see ViewModelArgs.
+      // The shaded surface's own flag decides, as in sssDistanceScale.
+      OpaqueSurfaceMaterialInteraction lobeMaterialInteraction = opaqueSurfaceMaterialInteraction;
+      MinimalRayInteraction lobeRayInteraction = minimalRayInteraction;
+      vec3 lobeLightDirection = lightDirection;
+      if (geometryFlags.isViewModel && surfaces[uint(SharedSurfaceIndex[compactedCoordinate])].isViewModel)
+      {
+        lobeMaterialInteraction.shadingNormal = normalize(mul(opaqueSurfaceMaterialInteraction.shadingNormal, cb.viewModelArgs.viewModelToWorld));
+        lobeRayInteraction.viewDirection = normalize(mul(cb.viewModelArgs.worldToViewModel, minimalRayInteraction.viewDirection));
+        lobeLightDirection = normalize(mul(cb.viewModelArgs.worldToViewModel, lightDirection));
+      }
+
+      splitWeight = opaqueSurfaceMaterialInteractionCalcProjectedWeight(lobeMaterialInteraction, lobeRayInteraction, lobeLightDirection);
+    }
 
     if (cb.shadowTerminatorArgs.soften)
     {
@@ -191,7 +205,7 @@ void evalNEEPrimary(
     if (cb.ue3ForegroundRayTMax > 0.0f && geometryFlags.isViewModel)
     {
       traceSurfaceInteraction.position = viewModelShadowOrigin(
-        visibilityPosition, minimalSurfaceInteraction.position, lightSample.position, false);
+        visibilityPosition, minimalSurfaceInteraction.position, lightSample.position, false, lightSample.shadowExcludedRayMask);
     }
 
     if (needsPomVisibilityInputs)
@@ -210,7 +224,7 @@ void evalNEEPrimary(
       isThinOpaqueSubsurface,
       opaqueSurfaceMaterialInteraction.shadingNormal, true,
       texcoordBounds,
-      allowThinOpaqueSecondaryRays);
+      allowThinOpaqueSecondaryRays, lightSample.shadowExcludedRayMask);
   }
 
   const bool hasNonSssOpaqueHit = visibility.hasOpaqueHit;

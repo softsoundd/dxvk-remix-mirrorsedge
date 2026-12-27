@@ -45,6 +45,7 @@
 #include "../../util/util_math.h"
 #include "../../util/util_remix_api_texture.h"
 #include "../../util/util_remix_api_version.h"
+#include "rtx/pass/instance_definitions.h"
 #include "../../util/util_vector.h"
 #include "../../util/util_pack.h"
 #include "../../util/util_string.h"
@@ -635,7 +636,7 @@ namespace {
       return RtLightShaping{};
     }
 
-    std::optional<RtLight> toRtLight(const remixapi_LightInfo& info) {
+    std::optional<RtLight> toRtLightShape(const remixapi_LightInfo& info) {
       if (auto src = pnext::find<remixapi_LightInfoUSDEXT>(&info)) {
         if (auto lightData = LightData::tryCreate(*src)) {
           return lightData->toRtLight();
@@ -715,6 +716,23 @@ namespace {
       // Note: Return an empty optional if the LightInfo struct does not contain a supported
       // LightInfo extension struct.
       return {};
+    }
+
+    std::optional<RtLight> toRtLight(const remixapi_LightInfo& info) {
+      std::optional<RtLight> rtLight = toRtLightShape(info);
+      if (rtLight.has_value()) {
+        const remixapi_LightInfoFlags flags = remixapi_version::clientLightInfoFlags(info, s_apiVersion);
+
+        uint32_t shadowExcludedRayMask = 0;
+        if (flags & REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_PLAYER_MODEL_SHADOW) {
+          shadowExcludedRayMask |= OBJECT_MASK_ALL_PLAYER_MODEL;
+        }
+        if (flags & REMIXAPI_LIGHT_INFO_FLAG_BIT_NO_VIEW_MODEL_SHADOW) {
+          shadowExcludedRayMask |= OBJECT_MASK_ALL_VIEWMODEL;
+        }
+        rtLight->setShadowExcludedRayMask(shadowExcludedRayMask);
+      }
+      return rtLight;
     }
 
     // --
@@ -1812,14 +1830,24 @@ namespace {
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }
 
-  remixapi_ErrorCode REMIXAPI_CALL remixapi_AddWaterDisturbance(
-    const remixapi_WaterDisturbanceInfo* info) {
+  remixapi_ErrorCode REMIXAPI_CALL remixapi_AddWaterDisturbance(const remixapi_WaterDisturbanceInfo* info) {
     if (!info || info->sType != REMIXAPI_STRUCT_TYPE_WATER_DISTURBANCE_INFO) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
-    // A NaN or infinity in the height field would never decay.
     if (!std::isfinite(info->position.x) || !std::isfinite(info->position.y) || !std::isfinite(info->position.z) ||
         !std::isfinite(info->radius) || !std::isfinite(info->strength)) {
+      return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
+
+    dxvk::WaterDisturbance disturbance = {};
+    disturbance.position = dxvk::Vector3(info->position.x, info->position.y, info->position.z);
+    disturbance.radius = std::max(info->radius, 0.f);
+    disturbance.strength = info->strength;
+    const bool hasFlags = remixapi_version::clientHasWaterDisturbanceFlags(s_apiVersion);
+    disturbance.clearStrength = hasFlags && (info->flags & REMIXAPI_WATER_DISTURBANCE_BIT_SLUDGE_CLEAR_ENABLED)
+      ? info->sludgeClearStrength
+      : std::abs(info->strength);
+    if (!std::isfinite(disturbance.clearStrength) || disturbance.clearStrength < 0.f) {
       return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     }
     dxvk::D3D9DeviceEx* remixDevice = tryAsDxvk();
@@ -1831,8 +1859,8 @@ namespace {
       ONCE(Logger::warn("[RTX] GPU-resident scene does not run the water simulation."));
     }
     std::lock_guard lock { s_mutex };
-    remixDevice->EmitCs([cInfo = *info](dxvk::DxvkContext* ctx) {
-      ctx->getCommonObjects()->metaWaterSim().addDisturbance(cInfo);
+    remixDevice->EmitCs([disturbance](dxvk::DxvkContext* ctx) {
+      ctx->getCommonObjects()->metaWaterSim().addDisturbance(disturbance);
     });
     return REMIXAPI_ERROR_CODE_SUCCESS;
   }

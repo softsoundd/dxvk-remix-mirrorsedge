@@ -51,6 +51,10 @@ constexpr bool isClientVersionCompatible(uint64_t clientVersion, uint64_t runtim
   return REMIXAPI_VERSION_GET_MINOR(clientVersion) <= REMIXAPI_VERSION_GET_MINOR(runtimeVersion);
 }
 
+constexpr bool clientHasWaterDisturbanceFlags(uint64_t clientVersion) {
+  return clientVersion >= REMIXAPI_VERSION_MAKE(0, 7, 6);
+}
+
 // Returns the size in bytes of the interface that a client of the given version allocates.
 // Every version that appends a function pointer adds a branch here.
 // A client newer than the runtime gets the runtime's whole interface, and the functions that the runtime lacks stay null.
@@ -79,6 +83,12 @@ static_assert(offsetof(remixapi_Interface, GetConfigVariableResolved) == 38 * si
 // Writes only the part of the interface that the client's version knows.
 inline void writeClientInterface(const remixapi_Interface& interf, uint64_t clientVersion, remixapi_Interface* pOut) {
   memcpy(pOut, &interf, clientInterfaceSize(clientVersion));
+}
+
+// Returns the light flags that a client of the given version set.
+// Returns 0 for clients older than 0.7.5, whose struct has padding where the field is.
+inline remixapi_LightInfoFlags clientLightInfoFlags(const remixapi_LightInfo& info, uint64_t clientVersion) {
+  return clientVersion >= REMIXAPI_VERSION_MAKE(0, 7, 5) ? info.flags : 0;
 }
 
 }

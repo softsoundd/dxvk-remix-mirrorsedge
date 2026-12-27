@@ -522,6 +522,15 @@ void integratePathVertex(
     // Note: True misses going out into infinity will have no hit in the ray interaction and the continue resolving flag set to false. This is in contrast to misses
     // which may require further resolving which may be needed in cases of skipping specific pieces of geometry while still wishing to continue traversal.
 
+    // A path that misses inside a medium travels through it out to infinity.
+    // The glossy cloud pass replaces part of this sky sample and needs the same attenuation.
+    vec3 skyAttenuation = radianceAttenuation;
+    if (pathState.mediumMaterialIndex != SURFACE_INDEX_INVALID)
+    {
+      skyAttenuation *= translucentSurfaceMaterialEvalInfiniteVolumeTransmittance(
+        translucentSurfaceMaterialCreate(surfaceMaterials[pathState.mediumMaterialIndex]));
+    }
+
     float3 skyRadiance;
 #ifdef ATMOSPHERE_AVAILABLE
     if (cb.skyMode == 1)
@@ -530,7 +539,7 @@ void integratePathVertex(
       // NEE at the previous path vertex, so adding the disc would double count it.
       skyRadiance = sampleSkyViewLutRadiance(AtmosphereSkyViewLut, pathState.direction, cb.atmosphereArgs, cb.isZUp != 0);
       skyRadiance = cloudSkyRadianceOnMiss(skyRadiance, pathState.direction);
-      stashCloudGlossyRay(pathState, radianceAttenuation);
+      stashCloudGlossyRay(pathState, skyAttenuation);
     }
     else
 #endif
@@ -538,8 +547,8 @@ void integratePathVertex(
       // Skybox rasterization mode
       skyRadiance = cb.skyBrightness * SkyProbe.SampleLevel(pathState.direction, 0);
     }
-    
-    emissiveRadiance += skyRadiance * radianceAttenuation;
+
+    emissiveRadiance += skyRadiance * skyAttenuation;
     
 #if ENABLE_NRC
     Nrc::updateNrcOnMiss(

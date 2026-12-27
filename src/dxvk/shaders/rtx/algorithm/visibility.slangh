@@ -403,7 +403,7 @@ float3 viewModelLightPosition(float3 visibilityPosition, float3 cameraPosition, 
 
 // Start at the wall exit along the limb-to-light ray so the shadow follows the limb.
 // See the foreground lighting section in documentation/UE3Compatibility.md.
-float3 viewModelShadowOrigin(float3 visiblePoint, float3 limbPoint, float3 lightPoint, bool previous)
+float3 viewModelShadowOrigin(float3 visiblePoint, float3 limbPoint, float3 lightPoint, bool previous, uint shadowExcludedRayMask)
 {
   if (all(visiblePoint == limbPoint))
   {
@@ -458,18 +458,19 @@ float3 viewModelShadowOrigin(float3 visiblePoint, float3 limbPoint, float3 light
   }
 
   // In a corner or thin wall the exit can be on the wrong side of another surface.
-  // Require an unobstructed segment from the known safe point, including the visible mesh.
+  // Check the segment from the known safe point against geometry that can shadow this light.
+  const uint guardMask = (OBJECT_MASK_ALL_STANDARD | OBJECT_MASK_VIEWMODEL) & ~shadowExcludedRayMask;
   probe.Origin = visiblePoint;
   probe.Direction = shift / shiftLength;
   probe.TMax = shiftLength;
   RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> guard;
   if (previous)
   {
-    guard.TraceRayInline(previousTopLevelAS, RAY_FLAG_NONE, OBJECT_MASK_ALL_STANDARD | OBJECT_MASK_VIEWMODEL, probe);
+    guard.TraceRayInline(previousTopLevelAS, RAY_FLAG_NONE, guardMask, probe);
   }
   else
   {
-    guard.TraceRayInline(topLevelAS, RAY_FLAG_NONE, OBJECT_MASK_ALL_STANDARD | OBJECT_MASK_VIEWMODEL, probe);
+    guard.TraceRayInline(topLevelAS, RAY_FLAG_NONE, guardMask, probe);
   }
   while (guard.Proceed())
   {
@@ -524,8 +525,13 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   bool usePreviousTLAS = false,
   bool clearOpaqueHitAttenuation = true,
   bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays,
-  float receiverUp = 0.0f)
+  float receiverUp = 0.0f, uint shadowExcludedRayMask = 0)
 {
+  // The ground contact ray tests the view model separately from the hidden player.
+  // Apply the light's two exclusions independently even though world rays normally omit the view model.
+  const bool allowViewModelContact = (rayMask & OBJECT_MASK_PLAYER_MODEL) && !(shadowExcludedRayMask & OBJECT_MASK_VIEWMODEL);
+  rayMask &= ~uint8_t(shadowExcludedRayMask);
+
   // Exclude the portals from the ray mask because we have special handling for them.
   rayMask &= ~OBJECT_MASK_PORTAL;
 
@@ -712,7 +718,7 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   if (!result.hasOpaqueHit)
   {
     if ((VisibilityMode & visibilityModeViewModelContact) && cb.enableViewModelContactShadows &&
-        !hasRayOriginatedFromViewModel && (rayMask & OBJECT_MASK_PLAYER_MODEL) && !cb.numActiveRayPortals)
+        !hasRayOriginatedFromViewModel && allowViewModelContact && !cb.numActiveRayPortals)
     {
       // Fully overlapping contacts must also occlude the light during RTXDI sample reuse.
       float contactT;
@@ -763,7 +769,8 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   bool isThinOpaqueSubsurface = false,
   vec3 shadingNormal = vec3(0.0f), bool clearOpaqueHitAttenuation = true,
   float4 texCoordBounds = 0..xxxx,
-  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays)
+  bool allowThinOpaqueSecondaryRays = !cb.sssArgs.disableThinOpaqueInSecondaryRays,
+  uint shadowExcludedRayMask = 0)
 {
   Ray visibilityRay = createVisibilityRay(
     minimalSurfaceInteraction, targetPosition, coneRadius, spreadAngle, isThinOpaqueSubsurface, shadingNormal);
@@ -834,7 +841,8 @@ VisibilityResult traceVisibilityRay<let VisibilityMode : uint>(
   VisibilityResult result = traceVisibilityRay<VisibilityMode>(
     visibilityRay, rayMask, expectedRayPortalIndex, rayOriginPortalSpace,
     hasRayOriginatedFromViewModel, usePreviousTLAS, clearOpaqueHitAttenuation,
-    allowThinOpaqueSecondaryRays, cb.isZUp ? minimalSurfaceInteraction.geometryNormal.z : minimalSurfaceInteraction.geometryNormal.y);
+    allowThinOpaqueSecondaryRays, cb.isZUp ? minimalSurfaceInteraction.geometryNormal.z : minimalSurfaceInteraction.geometryNormal.y,
+    shadowExcludedRayMask);
 
   // We want to calculate the attenuation from the light to the surface - which is why we use targetPosition (light) and neg-direction (light to surface)
   result.attenuation *= calcVolumetricAttenuation(cb.volumeArgs, none, false, result.hitDistance, targetPosition, -visibilityRay.direction);

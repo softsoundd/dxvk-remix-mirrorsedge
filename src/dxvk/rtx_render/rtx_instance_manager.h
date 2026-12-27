@@ -475,6 +475,8 @@ public:
   const std::array<Matrix3, 2>& getEyeShadingToWorld() const { return m_eyeShadingToWorld; }
   const std::array<Matrix3, 2>& getEyeWorldToShading() const { return m_eyeWorldToShading; }
   float getViewModelDistanceScale() const { return m_viewModelDistanceScale; }
+  const Matrix3& getViewModelToWorld() const { return m_viewModelToWorld; }
+  const Matrix3& getWorldToViewModel() const { return m_worldToViewModel; }
   float getUe3ForegroundRayTMax() const { return m_ue3ForegroundRayTMax; }
   float calculatePlayerModelShadowContactDistance() const;
   bool useViewModelContactShadows() const;
@@ -542,6 +544,9 @@ private:
   bool m_hasViewModelEyeCorrection = false;
   // Mean linear scale of this frame's view-model perspective correction (1 without one).
   float m_viewModelDistanceScale = 1.0f;
+  // The linear part of this frame's view-model perspective correction and its inverse (identity without one).
+  Matrix3 m_viewModelToWorld;
+  Matrix3 m_worldToViewModel;
   float m_ue3ForegroundRayTMax = 0.f;
 
   // Previous frame's view-model FOV, for detecting in-progress zoom transitions.

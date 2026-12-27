@@ -1500,7 +1500,7 @@ bool RAB_TraceLightSampleVisibility(RAB_Surface surface, RAB_LightSample lightSa
   if (surface.useViewModelPosition)
   {
     surface.minimalSurfaceInteraction.position = viewModelShadowOrigin(surface.visibilityPosition,
-      surface.minimalSurfaceInteraction.position, samplePos, cb.enablePreviousTLAS && usePreviousTLAS);
+      surface.minimalSurfaceInteraction.position, samplePos, cb.enablePreviousTLAS && usePreviousTLAS, lightSample.shadowExcludedRayMask);
   }
   const VisibilityResult visibility = traceVisibilityRay<visibilityModeEnableSubsurfaceMaterials | visibilityModeViewModelContact>(
     surface.minimalSurfaceInteraction, samplePos,
@@ -1510,7 +1510,8 @@ bool RAB_TraceLightSampleVisibility(RAB_Surface surface, RAB_LightSample lightSa
     cb.enablePreviousTLAS && usePreviousTLAS,
     BINDING_INDEX_INVALID, vec2(0.0f),
     isThinOpaqueSubsurface,
-    surface.opaqueSurfaceMaterialInteraction.shadingNormal);
+    surface.opaqueSurfaceMaterialInteraction.shadingNormal, true, 0..xxxx,
+    !cb.sssArgs.disableThinOpaqueInSecondaryRays, lightSample.shadowExcludedRayMask);
 
   attenuation = visibility.attenuation;
 

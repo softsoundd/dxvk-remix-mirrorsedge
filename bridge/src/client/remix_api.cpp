@@ -41,6 +41,9 @@ namespace remixapi {
 
 namespace {
 
+// The API version that the app passed to remixapi_InitializeLibrary.
+uint64_t s_appApiVersion = 0;
+
 bool isRemixApiVersionCompatible(uint64_t appVersion) {
   constexpr uint64_t kCompiledVersion = REMIXAPI_VERSION_MAKE(
     REMIXAPI_VERSION_MAJOR,
@@ -393,7 +396,10 @@ remixapi_ErrorCode REMIXAPI_CALL remixapi_SceneInstanceRemove(remixapi_SceneInst
 // Sends a light info and its extensions.
 // Each extension is preceded by a true Bool, and a false Bool ends the list.
 void sendLightInfo(ClientMessage& c, const remixapi_LightInfo& info, const char* pCaller) {
-  serializeAndSend<serialize::LightInfo>(c, info);
+  // The server's runtime reads the flags, so an app older than the field must send 0.
+  remixapi_LightInfo sentInfo = info;
+  sentInfo.flags = remixapi_version::clientLightInfoFlags(info, s_appApiVersion);
+  serializeAndSend<serialize::LightInfo>(c, sentInfo);
 
   const void* infoItr = &info;
   while (auto* const pNext = getPNext(infoItr)) {
@@ -832,10 +838,16 @@ remixapi_ErrorCode REMIXAPI_CALL remixapi_AddWaterDisturbance(const remixapi_Wat
     return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
   }
   {
+    const bool hasFlags = remixapi_version::clientHasWaterDisturbanceFlags(s_appApiVersion);
+    const remixapi_WaterDisturbanceFlags flags = hasFlags ? info->flags : 0;
+    const float clearStrength = (flags & REMIXAPI_WATER_DISTURBANCE_BIT_SLUDGE_CLEAR_ENABLED)
+      ? info->sludgeClearStrength : 0.0f;
     ClientMessage c(Commands::RemixApi_AddWaterDisturbance);
     send(c, info->position);
     send(c, info->radius);
     send(c, info->strength);
+    send(c, flags);
+    send(c, clearStrength);
   }
   return REMIXAPI_ERROR_CODE_SUCCESS;
 }
@@ -959,6 +971,7 @@ extern "C" {
     }
 
     remixapi_version::writeClientInterface(interf, info->version, out_result);
+    s_appApiVersion = info->version;
     remixapi::g_bInterfaceInitialized = true;
 
     return REMIXAPI_ERROR_CODE_SUCCESS;

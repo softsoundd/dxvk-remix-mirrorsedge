@@ -1396,6 +1396,33 @@ void opaqueSurfaceMaterialParticleResolve(
   emissiveRadiance = emissiveBlendOverrideInfluence * emissiveColor * opaqueSurfaceMaterial.emissiveIntensity + highlightGlow;
 }
 
+// Baked normal maps and the flow layer can use different texture coordinates and tangent frames.
+void calculateNormalMapTransforms(SurfaceInteraction interaction, bool isViewModel,
+  out f16mat3 tangentToWorld, out f16mat3 worldToTangent)
+{
+  worldToTangent = f16mat3(interaction.geometryTangent, interaction.geometryBitangent, interaction.geometryNormal);
+  tangentToWorld = transpose(worldToTangent);
+  if (isViewModel)
+  {
+    // Apply normal maps in the view-model camera's world, where the tangents are not stretched.
+    const mat3 worldToViewModel = cb.viewModelArgs.worldToViewModel;
+    const vec3 viewModelNormal = normalize(mul(vec3(interaction.geometryNormal), cb.viewModelArgs.viewModelToWorld));
+
+    // Rebuild the perpendicular bitangent while keeping the original handedness.
+    const vec3 viewModelTangent = normalize(mul(worldToViewModel, vec3(interaction.geometryTangent)));
+    const vec3 bitangentDirection = mul(worldToViewModel, vec3(interaction.geometryBitangent));
+    const vec3 viewModelBitangent = cross(viewModelNormal, viewModelTangent);
+    const mat3 worldToViewModelTangent = mat3(
+      viewModelTangent,
+      viewModelBitangent * signNotZero(dot(viewModelBitangent, bitangentDirection)),
+      viewModelNormal);
+
+    // Normals transform by the inverse transpose in both directions.
+    tangentToWorld = f16mat3(mul(transpose(worldToViewModel), transpose(worldToViewModelTangent)));
+    worldToTangent = f16mat3(mul(worldToViewModelTangent, transpose(cb.viewModelArgs.viewModelToWorld)));
+  }
+}
+
 // Note: enablePom can be false for callers that do not need the parallax-displaced texture coordinates, such as visibility rays.
 // A constant false removes the POM code once the shader is optimized.
 OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
@@ -1806,8 +1833,9 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
       tangentNormal = unsignedOctahedralToHemisphereDirection(vec2(normalSample.xy), cb.opaqueMaterialArgs.normalIntensity);
     }
     
-    const f16mat3 tangentToWorld = transpose(f16mat3(
-      normalInteraction.geometryTangent, normalInteraction.geometryBitangent, normalInteraction.geometryNormal));
+    f16mat3 tangentToWorld;
+    f16mat3 worldToTangent;
+    calculateNormalMapTransforms(normalInteraction, surface.isViewModel, tangentToWorld, worldToTangent);
 
     normal = normalize(mul(tangentToWorld, tangentNormal));
     surfaceTangentNormal = tangentNormal;
@@ -1836,10 +1864,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   if (flow.mask > 0.0f)
   {
-    const f16mat3 worldToTangent = f16mat3(surfaceInteraction.geometryTangent, surfaceInteraction.geometryBitangent, surfaceInteraction.geometryNormal);
+    f16mat3 tangentToWorld;
+    f16mat3 worldToTangent;
+    calculateNormalMapTransforms(surfaceInteraction, surface.isViewModel, tangentToWorld, worldToTangent);
     if (normalLoaded && bakeSpace.secondaryUv && (bakeSpace.textures & MASK_LAYER_MATERIAL_BAKE_NORMAL) != 0)
     {
       surfaceTangentNormal = mul(worldToTangent, normal);
+      if (surface.isViewModel)
+      {
+        surfaceTangentNormal = normalize(surfaceTangentNormal);
+      }
     }
     // A blend lerps from the surface's own normal as UE3 lerps from its first normal map, which a Toolkit-authored normal
     // map stands in for.
@@ -1854,7 +1888,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     {
       flowedTangentNormal = normalBlendRNM(surfaceTangentNormal, flow.normal);
     }
-    normal = normalize(mul(transpose(worldToTangent), flowedTangentNormal));
+    normal = normalize(mul(tangentToWorld, flowedTangentNormal));
   }
   
 #if defined(RAY_TRACING_PRIMARY_RAY) && !defined(GBUFFER_DENSE_INLINE)
