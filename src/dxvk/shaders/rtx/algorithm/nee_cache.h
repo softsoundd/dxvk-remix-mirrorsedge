@@ -427,6 +427,11 @@ struct NEECell
     NeeCacheTask.InterlockedAdd(taskAddress + 4, accumulateValueI, originalValue);
   }
 
+  static int calculateSampleIndex(float sampleThreshold)
+  {
+    return int(sampleThreshold * NEE_CACHE_SAMPLES);
+  }
+
   int getSampleAddress(int i)
   {
     return m_offset * NEE_CACHE_SAMPLES + i;
@@ -708,10 +713,8 @@ struct NEECell
   // This is an optimized version of the function "getLightSample()". It uses cached samples instead of generating it on the fly.
   LightSample getCachedLightSample(float randomNumber, vec3 position, float coneRadius, float coneSpreadAngle, out uint triangleID)
   {
-    LightSample lightSampleTriangle;
-    int sampleIdx = randomNumber * NEE_CACHE_SAMPLES;
-    NEESample sample = getSample(sampleIdx);
-    lightSampleTriangle = sample.convertToLightSample();
+    NEESample sample = getSample(calculateSampleIndex(randomNumber));
+    LightSample lightSampleTriangle = sample.convertToLightSample();
     lightSampleTriangle.solidAnglePdf *= NEECacheUtils.calculateLightSamplingSolidAnglePDF(1.0, lightSampleTriangle.position, lightSampleTriangle.normal, position);
     triangleID = sample.triangleID;
     return lightSampleTriangle;

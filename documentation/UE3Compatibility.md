@@ -283,7 +283,7 @@ Path-traced radiance is unbounded where the original renderer clipped at exposed
 | `rtx.tonemap.ue3.neutwoContrast` | 1.0 | Neutwo: power around mid grey on luminance before the curve |
 | `rtx.tonemap.ue3.softClipKnee` | 0.8 | Shoulder: graded value where it starts; identity below |
 | `rtx.tonemap.ue3.softClipWhite` | 3.0 | Shoulder: graded value that reaches display white |
-| `rtx.tonemap.ue3.huePreservation` | 1.0 | 0 = the curve's per-channel hue shifts, 1 = the target hue |
+| `rtx.tonemap.ue3.huePreservation` | 1.0 | At 0, skip hue correction and keep the curve's per-channel result. At 1, use the target hue. Highlight desaturation applies independently. |
 | `rtx.tonemap.ue3.bezoldBruckePerStop` | 1.5 | Degrees of OKLab hue per stop of curve darkening; 0 disables |
 | `rtx.tonemap.ue3.hueReference` | ApprovedLook | Scene = the scene's hue; ApprovedLook = turned toward the clip's hue by the luminance share the clip could not show |
 | `rtx.tonemap.ue3.highlightDesaturation` | 0.0 | Desaturate over-range colours to the chroma the shipped clip left them |

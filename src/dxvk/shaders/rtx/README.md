@@ -295,7 +295,7 @@ Algorithms are generally functions which implement commonly used algorithms for 
 
 - Resolver - Handles logic which occurs on the majority of typical ray casts such as particles (separate unordered approximations), ray portals, decals, and creation of various hit structures.
 - Geometry Resolver - Handles primary rays, view models and [primary surface replacement (PSR)](https://developer.nvidia.com/blog/rendering-perfect-reflections-and-refractions-in-path-traced-games/). When PSR traces both paths, transmission is primary and reflection is secondary. The resolver selects one of them for lighting. Without a split, it selects the primary surface with probability 1.
-- Integrator - Samples lights at the first hit and follows indirect paths through the scene. At secondary hits, the [indirect integrator](algorithm/integrator_indirect.slangh) can weigh a cached emissive triangle against a light sample before tracing a shadow ray. A sample retained across geometry changes can still light the hit without feeding its stale triangle ID back into the cache.
+- Integrator - Samples lights at the first hit and follows indirect paths through the scene. At secondary hits, the [indirect integrator](algorithm/integrator_indirect.slangh) can weigh a cached emissive triangle against a light sample before tracing a shadow ray.
 - Volume Integrator - Froxel radiance cache integration logic, handles next event estimation on froxel grid cells.
 
 #### Primary ray resolution
@@ -303,6 +303,12 @@ Algorithms are generally functions which implement commonly used algorithms for 
 The [geometry resolver](algorithm/geometry_resolver.slangh) accumulates layers in `GeometryResolverState`. Each call to `resolvePrimarySegment` replaces the local `PrimaryRayResult`. RayQuery calls `geometryResolverFinish` after the loop so neighboring pixels finish together even if they crossed different numbers of layers. TraceRay finishes in the closest-hit or miss shader to keep the result out of the ray payload.
 
 In the [compute shader matrix](pass/gbuffer/gbuffer_rayquery.comp.slang), the radiance cache determines what `psr_specialized` means. Without a cache, PSR Prepare reads the first hit from the G-buffer. NRC and SHaRC need the integration surface immediately, so their specialized variants sample PSR inline. [DxvkPathtracerGbuffer::selectPSRMode](../../rtx_render/rtx_pathtracer_gbuffer.cpp) restricts those variants to dense rendering with separate unordered geometry and no portals, eye shading or raytraced camera surfaces. Debug views and first-hit image requests use the debug variant.
+
+#### Cached emissive triangles
+
+The [NEE cache update](pass/nee_cache/update_nee_cache.comp.slang) drops tasks with zero weight before remapping triangle and light IDs. When geometry changes, a cell can lose all its candidates and still retain a usable sample.
+
+With reshuffle resilience enabled, [first-bounce lighting](pass/integrate/integrate_nee.comp.slang) checks the selected slot's PDF before loading the material for a cell without candidates. The lookup reuses the same random draw. Both integrators can use retained samples for lighting, but neither feeds their stale triangle IDs back into the cache.
 
 ### Pass
 

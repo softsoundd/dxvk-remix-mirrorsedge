@@ -142,59 +142,67 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
   // Everything above is addressed by the compacted coordinate, so the pixel coordinate is deferred past both early-outs.
   const uvec2 pixelCoordinate = loadLaunchPixelCoordinate(threadIndex, ActivePixelCoords, cb.sparseRenderingArgs);
 
-  // Note: Re-derive the original primary ray direction.
-  const Ray originalPrimaryRay = rayCreatePrimaryFromPixel(cb.camera, pixelCoordinate);
-
   RAB_RandomSamplerState rtxdiRNG = RAB_InitRandomSampler(pixelCoordinate, cb.frameIdx, 7);
 
-  // Deserialize the Ray
-  GBufferMemoryMinimalRay gBufferMemoryMinimalRay;
-  gBufferMemoryMinimalRay.spreadAngle = float16_t(cb.screenSpacePixelSpreadHalfAngle);
-  const MinimalRay minimalRay = minimalRayCreate(gBufferMemoryMinimalRay);
-  Ray primaryRay;
-  primaryRay.spreadAngle = minimalRay.spreadAngle;
-
-  // Deserialize the Ray Interaction
-  MinimalRayInteraction minimalRayInteraction = minimalRayInteractionReadFromGBuffer(
-    originalPrimaryRay, compactedCoordinate, PrimaryViewDirection, PrimaryConeRadius);
-
-  // Deserialize the Surface Interaction
   MinimalSurfaceInteraction minimalSurfaceInteraction = minimalSurfaceInteractionReadFromGBufferWithError(
     compactedCoordinate, PrimaryWorldPositionWorldTriangleNormal, PrimaryPositionError);
 
-  // Deserialize the Surface Material Interaction
-  PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction = polymorphicSurfaceMaterialInteractionReadFromGBuffer(
-    pixelCoordinate, compactedCoordinate, pixelCoordinate,
-    PrimaryWorldShadingNormal, PrimaryPerceptualRoughness, PrimaryAlbedo, PrimaryBaseReflectivity,
-    SharedMaterialData0, SharedMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, SharedSubsurfaceDiffusionProfileData);
-
-  // Perform next event estimation on cached emissive triangle list
-  // Also add NEE sample to sample reservoir
-  // ToDo - calculate non-Restir GI portion to secondary signal as well
 #if INTEGRATE_NEE_RESTIR_GI
   ReSTIRGI_Reservoir resultReservoir = ReSTIRGI_Reservoir.createEmpty();
 #endif
-  if (cb.neeCacheArgs.enable && cb.neeCacheArgs.enableOnFirstBounce &&
-      polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+
+  NEECell cell = NEECache.getCell(NEECell.s_invalidOffset);
+  if (cb.neeCacheArgs.enableOnFirstBounce)
   {
-    uint jitter = sampleUniformIntRng(rtxdiRNG);
-    NEECell cell = NEECache.getCell(NEECache.pointToOffset(minimalSurfaceInteraction.position, minimalSurfaceInteraction.geometryNormal, jitter));
-    if (cell.isValid())
+    const uint jitter = sampleUniformIntRng(rtxdiRNG);
+    cell = NEECache.getCell(NEECache.pointToOffset(minimalSurfaceInteraction.position, minimalSurfaceInteraction.geometryNormal, jitter));
+  }
+
+  bool hasCandidates = false;
+  bool hasCachedSample = false;
+  float sampleThreshold = 0.0f;
+  if (cell.isValid())
+  {
+    hasCandidates = cell.getCandidateCount() > 0;
+    sampleThreshold = RAB_GetNextRandom(rtxdiRNG);
+
+    // A reshuffled cell can retain a sample after losing its candidates.
+    if (!hasCandidates && cb.neeCacheArgs.enableReshuffleResilience)
     {
-      int candidateCount = cell.getCandidateCount();
-      bool reshuffleResilience = cb.neeCacheArgs.enableReshuffleResilience;
+      const int sampleIdx = NEECell.calculateSampleIndex(sampleThreshold);
+      hasCachedSample = cell.getSample(sampleIdx).pdf > 0.0f;
+    }
+  }
+
+  if (hasCandidates || hasCachedSample)
+  {
+    PolymorphicSurfaceMaterialInteraction polymorphicSurfaceMaterialInteraction = polymorphicSurfaceMaterialInteractionReadFromGBuffer(
+      pixelCoordinate, compactedCoordinate, pixelCoordinate,
+      PrimaryWorldShadingNormal, PrimaryPerceptualRoughness, PrimaryAlbedo, PrimaryBaseReflectivity,
+      SharedMaterialData0, SharedMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, SharedSubsurfaceDiffusionProfileData);
+
+    if (polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+    {
+      const Ray originalPrimaryRay = rayCreatePrimaryFromPixel(cb.camera, pixelCoordinate);
+      MinimalRayInteraction minimalRayInteraction = minimalRayInteractionReadFromGBuffer(
+        originalPrimaryRay, compactedCoordinate, PrimaryViewDirection, PrimaryConeRadius);
+
+      GBufferMemoryMinimalRay gBufferMemoryMinimalRay;
+      gBufferMemoryMinimalRay.spreadAngle = float16_t(cb.screenSpacePixelSpreadHalfAngle);
+      const MinimalRay minimalRay = minimalRayCreate(gBufferMemoryMinimalRay);
+      Ray primaryRay;
+      primaryRay.spreadAngle = minimalRay.spreadAngle;
 
       OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction = opaqueSurfaceMaterialInteractionCreate(polymorphicSurfaceMaterialInteraction);
 
       LightSample lightSample;
-      bool usedCachedSample = false;
       int primitiveIndex = 0;
       NEECandidate candidate;
 
-      if (candidateCount > 0)
+      if (hasCandidates)
       {
         float lightObjectPdf = 0;
-        candidate = cell.sampleCandidate(RAB_GetNextRandom(rtxdiRNG), lightObjectPdf);
+        candidate = cell.sampleCandidate(sampleThreshold, lightObjectPdf);
         primitiveIndex = candidate.getPrimitiveID();
         vec3 uvw = vec3(RAB_GetNextRandom(rtxdiRNG), RAB_GetNextRandom(rtxdiRNG), RAB_GetNextRandom(rtxdiRNG));
         float triangleArea;
@@ -203,17 +211,14 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
           candidate.getSurfaceID(), primitiveIndex, candidate.getRange(), PrimitiveIDPrefixSum, uvw, lightObjectPdf, minimalSurfaceInteraction.position,
           minimalRayInteraction.coneRadius, spreadAngle, triangleArea, true, kFootprintFromRayOriginClamped);
       }
-      else if (reshuffleResilience)
+      else
       {
-        // Fallback: candidates lost or reshuffled (BLAS rebuild changed prim count).
-        // Use cached world-space samples preserved by the update shader.
         uint triangleID;
         float spreadAngle = getLobeAngleFromMaterial(opaqueSurfaceMaterialInteraction);
-        lightSample = cell.getCachedLightSample(RAB_GetNextRandom(rtxdiRNG), minimalSurfaceInteraction.position,
+        lightSample = cell.getCachedLightSample(sampleThreshold, minimalSurfaceInteraction.position,
           minimalRayInteraction.coneRadius, spreadAngle, triangleID);
-        usedCachedSample = true;
-        // Invalidate cached samples whose pdf became zero (e.g. triangle faces away
-        // from the current shading point) to prevent NaN in MIS weight division.
+
+        // The projected area can vanish at this shading point even with a positive stored PDF.
         if (lightSample.solidAnglePdf <= 0)
         {
           lightSample.radiance = 0;
@@ -264,16 +269,15 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
             NrcTrainingQueryReservoir, cb.nrcArgs, nrcTrainingPixelCoordinate);
         }
 
-        // Feed back to NEE cache hash tasks (skip when using cached samples — triangleID may be stale)
-        if ((!usedCachedSample || !reshuffleResilience)
-          && any(diffuseLight + specularLight) > 0
+        // A retained sample can still light this point, but its triangle ID may be stale.
+        if (hasCandidates && any(diffuseLight + specularLight)
           && (hasNrcTrainingPath
               || (pixelCoordinate.x + pixelCoordinate.y) % 4 == 0))
         {
           int prefixTask = NEECacheUtils.convertIDToPrefixSumID(candidate.getSurfaceID(), primitiveIndex, PrimitiveIDPrefixSum);
           if (cb.neeCacheArgs.enableSpatialReuse)
           {
-            jitter = sampleUniformIntRng(rtxdiRNG);
+            const uint jitter = sampleUniformIntRng(rtxdiRNG);
             cell = NEECache.getCell(NEECache.pointToOffset(minimalSurfaceInteraction.position, minimalSurfaceInteraction.geometryNormal, jitter));
           }
           cell.insertSlotTask(prefixTask, diffuseLight + specularLight, false);

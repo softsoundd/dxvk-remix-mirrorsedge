@@ -212,39 +212,47 @@ int finalizeTask(uint batchIndex)
   return validCount;
 }
 
+uint decayTaskWeight(uint weight)
+{
+  const int delta = max(weight * cb.neeCacheArgs.learningRate, 1);
+  return clamp(int(weight) - delta, 0, 1 << 25);
+}
+
 void updateTriangleTask(NEECell cell, uint2 localIndex)
 {
   clearTask(localIndex);
 
   GroupMemoryBarrierWithGroupSync();
 
-  // load old id to shared memory
-  if (cb.neeCacheArgs.clearCache == 0)
+  // Decay the weight first so expired tasks need no triangle or material lookup.
+  if (!cb.neeCacheArgs.clearCache)
   {
-    int taskID = localIndex.x;
-    uint2 value = cell.getSlotTaskValue(taskID);
-    int surfaceID, primitiveID;
-    uint oldRange = (value.x & ~PRIMITIVE_INDEX_MAX_VALUE);
-    value.x = convertToThisFramePrefixSumID(value.x & PRIMITIVE_INDEX_MAX_VALUE, surfaceID, primitiveID);
-    value.x |= oldRange;
-    int delta = max(value.y * cb.neeCacheArgs.learningRate, 1);
-    value.y = clamp(int(value.y) - delta, 0, 1 << 25);
-
-    // Invalidate old entries whose mapped triangle is no longer emissive.
-    if (cb.neeCacheArgs.enableReshuffleResilience && value.x != NEE_CACHE_INVALID_ID)
+    uint2 value = cell.getSlotTaskValue(localIndex.x);
+    value.y = decayTaskWeight(value.y);
+    if (value.y > 0)
     {
-      vec3 triangleCenter, lightIntensity;
-      vec3 triangleNormal;
-      NEECacheUtils.calculateTriangleLightIntensity(surfaceID, primitiveID, triangleCenter, triangleNormal, lightIntensity);
-      if (all(lightIntensity == 0))
+      int surfaceID;
+      int primitiveID;
+      const uint oldRange = value.x & ~PRIMITIVE_INDEX_MAX_VALUE;
+      value.x = convertToThisFramePrefixSumID(value.x & PRIMITIVE_INDEX_MAX_VALUE, surfaceID, primitiveID);
+      value.x |= oldRange;
+
+      if (cb.neeCacheArgs.enableReshuffleResilience && value.x != NEE_CACHE_INVALID_ID)
       {
-        value.x = NEE_CACHE_INVALID_ID;
+        vec3 triangleCenter;
+        vec3 triangleNormal;
+        vec3 lightIntensity;
+        NEECacheUtils.calculateTriangleLightIntensity(surfaceID, primitiveID, triangleCenter, triangleNormal, lightIntensity);
+        if (all(lightIntensity == 0))
+        {
+          value.x = NEE_CACHE_INVALID_ID;
+        }
       }
-    }
 
-    if (value.x != NEE_CACHE_INVALID_ID && value.y > 0)
-    {
-      insertTask(value, localIndex.y);
+      if (value.x != NEE_CACHE_INVALID_ID)
+      {
+        insertTask(value, localIndex.y);
+      }
     }
   }
 
@@ -254,24 +262,25 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
   int existingCount = s_candidateCount[localIndex.y];
   existingCount = min(existingCount, CANDIDATE_LENGTH);
 
-  // insert new task
   for (int i = localIndex.x; i < NEE_CACHE_HASH_TASK_COUNT; i += CANDIDATE_GROUP_SIZE)
   {
     uint2 value = cell.getHashSlotTaskValue(i);
-    if (cb.neeCacheArgs.clearCache != 0 || cell.isLightTask(value))
+    if (cb.neeCacheArgs.clearCache || value.y == 0 || cell.isLightTask(value))
     {
       continue;
     }
     value.x &= PRIMITIVE_INDEX_MAX_VALUE;
-    int surfaceID, primitiveID;
+    int surfaceID;
+    int primitiveID;
     value.x = convertToThisFramePrefixSumID(value.x, surfaceID, primitiveID);
     value.y = min(maxDeltaValue, value.y);
 
-    // Remove non-emissive triangles, these triangles may be in the candidate list because of large mipmap footprint caused by diffuse ray
+    // A diffuse ray's wide mip footprint can make a non-emissive triangle look emissive.
     if (value.x != NEE_CACHE_INVALID_ID)
     {
-      vec3 triangleCenter, lightIntensity;
+      vec3 triangleCenter;
       vec3 triangleNormal;
+      vec3 lightIntensity;
       NEECacheUtils.calculateTriangleLightIntensity(surfaceID, primitiveID, triangleCenter, triangleNormal, lightIntensity);
       if (all(lightIntensity == 0))
       {
@@ -279,9 +288,8 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
       }
     }
 
-    // Search if the given triangle is inside an existing candidate range.
-    // If not, insert it to the candidate list.
-    if (value.x != NEE_CACHE_INVALID_ID && value.y != 0)
+    // Credit the range that contains this triangle or start a new range.
+    if (value.x != NEE_CACHE_INVALID_ID)
     {
       bool found = false;
       for (int j = 0; j < existingCount; ++j)
@@ -302,9 +310,7 @@ void updateTriangleTask(NEECell cell, uint2 localIndex)
         insertTask(value, localIndex.y);
       }
     }
-
   }
-
 
   GroupMemoryBarrierWithGroupSync();
 
@@ -506,21 +512,21 @@ void updateTriangleSample(NEECell cell, uint2 localIndex, uint3 threadIndex)
 
 void updateLightTask(NEECell cell, uint2 localIndex)
 {
-  // Update light candadate
   clearTask(localIndex);
 
   GroupMemoryBarrierWithGroupSync();
 
-  if (cb.neeCacheArgs.clearCache == 0)
+  if (!cb.neeCacheArgs.clearCache)
   {
     uint2 value = cell.getLightSlotTaskValue(localIndex.x);
-    value.x = convertLightIndex(value.x);
-    int delta = max(value.y * cb.neeCacheArgs.learningRate, 1);
-    value.y = clamp(int(value.y) - delta, 0, 1 << 25);
-
-    if (value.x != NEE_CACHE_INVALID_ID && value.y > 0)
+    value.y = decayTaskWeight(value.y);
+    if (value.y > 0)
     {
-      insertTask(value, localIndex.y);
+      value.x = convertLightIndex(value.x);
+      if (value.x != NEE_CACHE_INVALID_ID)
+      {
+        insertTask(value, localIndex.y);
+      }
     }
   }
 
@@ -529,11 +535,10 @@ void updateLightTask(NEECell cell, uint2 localIndex)
   int existingCount = s_candidateCount[localIndex.y];
   existingCount = min(existingCount, CANDIDATE_LENGTH);
 
-  // insert new light task
   for (int i = localIndex.x; i < NEE_CACHE_HASH_TASK_COUNT; i += CANDIDATE_GROUP_SIZE)
   {
     uint2 value = cell.getHashSlotTaskValue(i);
-    if (cb.neeCacheArgs.clearCache != 0 || !cell.isLightTask(value))
+    if (cb.neeCacheArgs.clearCache || value.y == 0 || !cell.isLightTask(value))
     {
       continue;
     }

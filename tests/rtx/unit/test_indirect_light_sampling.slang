@@ -89,4 +89,21 @@ void testIndirectLightSampling(uniform RWStructuredBuffer<uint> results)
   IndirectLightSample empty = IndirectLightSample(lamp, false, kInvalidLightIdx);
   empty.resampleTriangle(triangle, black, black, 197u, true, 0.0f);
   results[10] = !empty.valid && !empty.needsVisibility() && empty.task == NEE_CACHE_INVALID_ID;
+
+  // Each slot includes its lower boundary and ends just before the next one.
+  bool slotsMatch = true;
+  for (int i = 0; i < NEE_CACHE_SAMPLES; ++i)
+  {
+    const float lower = float(i) / NEE_CACHE_SAMPLES;
+    const float upper = float(i + 1) / NEE_CACHE_SAMPLES;
+    const float last = asfloat(asuint(upper) - 1u);
+    slotsMatch = slotsMatch && NEECell.calculateSampleIndex(lower) == i && NEECell.calculateSampleIndex(last) == i;
+  }
+  results[11] = slotsMatch;
+
+  // First-bounce lighting uses the stored PDF to distinguish empty slots from retained samples.
+  results[12] = NEESample.createEmpty().pdf == 0.0f;
+  NeeCache_PackedSample cached = {};
+  cached.lightInfo.z = asuint(1e-8f);
+  results[13] = NEESample.createFromPacked(cached).pdf > 0.0f;
 }

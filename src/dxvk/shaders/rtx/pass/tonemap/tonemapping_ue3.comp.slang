@@ -300,7 +300,11 @@ float3 applyRangeCompression(float3 gradedIn)
     perChannel = neutwo(graded, clip);
   }
 
-  float3 color = lerp(perChannel, restoreHue(graded, perChannel), cb.huePreservation);
+  float3 color = perChannel;
+  if (cb.huePreservation > 0.0f)
+  {
+    color = lerp(perChannel, restoreHue(graded, perChannel), cb.huePreservation);
+  }
 
   // Chroma the shipped clip would have left: saturation of min(graded, 1). Desaturate toward the
   // peak channel (hue-preserving, keeps the curve's brightness) until ours is no higher.

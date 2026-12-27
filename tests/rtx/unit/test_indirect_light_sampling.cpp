@@ -39,6 +39,9 @@ int main() {
     "Skip visibility for a zero PDF",
     "Preserve dim single-channel lighting without a feedback ID",
     "Reject a pair with no weight",
+    "Select the correct cached triangle at both ends of every slot",
+    "Keep an empty cache slot's PDF at zero",
+    "Preserve a small positive PDF in a retained sample",
   };
 
   uint32_t results[std::size(kCases)] = {};
