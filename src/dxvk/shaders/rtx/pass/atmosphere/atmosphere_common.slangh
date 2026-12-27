@@ -31,6 +31,8 @@
 #include "rtx/utility/common.slangh"
 #include "rtx/utility/math.slangh"
 #include "rtx/pass/atmosphere/atmosphere_args.h"
+#include "rtx/pass/atmosphere/atmosphere_aerosol.h"
+#include "rtx/pass/atmosphere/atmosphere_refraction.h"
 
 // Constants
 static const float kAtmosphereEpsilon = 1e-3f;
@@ -119,22 +121,6 @@ float rayleighDensity(float altitude, AtmosphereArgs args) {
   return exponentialDensity(altitude, args.rayleighScaleHeight);
 }
 
-// Aerosol density: the paper's exponential profile, or a well mixed boundary layer of unit density with a
-// smooth top and an exponential tail above it, as in the OPAC aerosol climatology (Hess et al. 1998).
-// atmMieDensity() in rtx_atmosphere.cpp mirrors this and must stay in step with it.
-float mieDensity(float altitude, AtmosphereArgs args) {
-  if (args.mieBoundaryLayerHeight <= 0.0f) {
-    return exponentialDensity(altitude, args.mieScaleHeight);
-  }
-
-  const float aboveTop = altitude - args.mieBoundaryLayerHeight;
-  const float tail = args.mieBoundaryLayerTailScale * exponentialDensity(aboveTop, args.mieScaleHeight);
-  const float transitionWidth = max(args.mieBoundaryLayerTransition, kAtmosphereEpsilon);
-  const float t = smoothstep(-transitionWidth, transitionWidth, aboveTop);
-
-  return lerp(1.0f, tail, t);
-}
-
 // Ozone density profile (paper Section 4): a tent function of total width 2*ozoneLayerWidth centred
 // on ozoneLayerAltitude, i.e. d_o(h) = max(0, 1 - |h - 25| / 15) for Earth.
 float ozoneDensity(float altitude, AtmosphereArgs args) {
@@ -152,16 +138,17 @@ struct AtmosphereMedium {
 
 AtmosphereMedium sampleAtmosphereMedium(float altitude, AtmosphereArgs args) {
   const float densityR = rayleighDensity(altitude, args);
-  const float densityM = mieDensity(altitude, args);
+  const AerosolProfile::Weights aerosol = AerosolProfile::evaluate(altitude, args.mieScaleHeight,
+    args.mieBoundaryLayerHeight, args.mieBoundaryLayerTransition, args.mieBoundaryLayerTailScale, args.mieHumidityInvHeight);
   const float densityO3 = ozoneDensity(altitude, args);
 
   AtmosphereMedium medium;
   medium.rayleighScattering = args.rayleighScattering * densityR;
-  medium.mieScattering = args.mieScattering * densityM;
+  medium.mieScattering = args.mieScattering * aerosol.density + args.mieScatteringChange * aerosol.humidity;
   medium.scattering = medium.rayleighScattering + medium.mieScattering;
   // Rayleigh is treated as pure scattering; Mie and ozone contribute absorption (paper Table 1).
   medium.extinction = medium.scattering
-                    + args.mieAbsorption * densityM
+                    + args.mieAbsorption * aerosol.density + args.mieAbsorptionChange * aerosol.humidity
                     + args.ozoneAbsorption * densityO3;
 
   return medium;
@@ -172,7 +159,8 @@ bool intersectSphere(vec3 origin, vec3 direction, vec3 center, float radius, out
   vec3 oc = origin - center;
   float a = dot(direction, direction);
   float b = 2.0f * dot(oc, direction);
-  float c = dot(oc, oc) - radius * radius;
+  // Preserve the small eye-height term when the eye is close to a planet-sized sphere.
+  float c = dot(origin, origin - 2.0f * center) + (dot(center, center) - radius * radius);
   float discriminant = b * b - 4.0f * a * c;
 
   // Nearly tangent rays can produce a slightly negative discriminant and must still hit.
@@ -204,36 +192,42 @@ bool intersectSphere(vec3 origin, vec3 direction, vec3 center, float radius, out
   return true;
 }
 
-// Nearest non-negative intersection distance, or -1 when the sphere is behind or missed.
-float intersectSphereNearest(vec3 origin, vec3 direction, vec3 center, float radius) {
-  float t0;
-  float t1;
-  if (!intersectSphere(origin, direction, center, radius, t0, t1)) {
-    return -1.0f;
-  }
-
-  if (t1 < 0.0f) {
-    return -1.0f;
-  }
-
-  return t0 < 0.0f ? t1 : t0;
-}
-
 // Planet centre for a Y-up frame whose origin sits on the ground.
 vec3 getPlanetCenter(AtmosphereArgs args) {
   return vec3(0.0f, -args.planetRadius, 0.0f);
 }
 
-// Shadowing of the atmosphere by the planet itself, the Vis term of Equation 4. Without this the
-// atmosphere stays lit from below the horizon and the Earth's shadow cast into the air at sunset
-// (paper Figure 9, bottom) cannot appear.
-float evalPlanetShadow(vec3 samplePos, vec3 sunDir, AtmosphereArgs args) {
-  // Nudge the test sphere down slightly so samples sitting exactly on the ground are not
-  // self shadowed by floating point error.
-  const float shadowRadius = args.planetRadius * (1.0f - 1e-5f);
-  return intersectSphereNearest(samplePos, sunDir, getPlanetCenter(args), shadowRadius) >= 0.0f
-    ? 0.0f
-    : 1.0f;
+// Returns the visible fraction of a uniform solar disc and the zenith cosine at its visible centroid.
+// A zero radius tests one resolved ray through the disc.
+float atmosphereSunVisibility(float altitude, float sunZenithCosAngle, float planetRadius, float sunRadius, out float visibleCosine)
+{
+  visibleCosine = sunZenithCosAngle;
+  if (sunZenithCosAngle >= sunRadius)
+  {
+    return 1.0f;
+  }
+
+  // Factor the squared distance to the tangent point to retain precision near sea level.
+  const float inverseRadius = 1.0f / (planetRadius + altitude);
+  const float horizon = -sqrt(altitude * (2.0f * planetRadius + altitude)) * inverseRadius;
+  const float halfWidth = sunRadius * planetRadius * inverseRadius;
+  const float height = sunZenithCosAngle - horizon;
+  if (height >= halfWidth)
+  {
+    return 1.0f;
+  }
+  if (height <= -halfWidth)
+  {
+    return 0.0f;
+  }
+
+  // Integrate a circular segment cut by the local horizon in units of the solar radius.
+  const float x = clamp(height / halfWidth, -1.0f, 1.0f);
+  const float y = sqrt(1.0f - x * x);
+  const float area = acos(-x) + x * y;
+  const float offset = min(1.0f, (2.0f / 3.0f) * y * y * y / max(area, 1e-7f));
+  visibleCosine = max(horizon, sunZenithCosAngle + halfWidth * offset);
+  return saturate(area / kPi);
 }
 
 // Bruneton's half texel aware remap, so the LUT edges land exactly on the parameter range bounds.
@@ -249,7 +243,8 @@ float textureCoordToUnitRange(float u, uint textureSize) {
 
 // Manual bilinear fetch with clamped addressing. The ray tracing passes have no sampler bound for
 // the atmosphere LUTs, so all LUT reads go through Load to keep the bake and runtime paths identical.
-vec3 sampleLut2DBilinearClamp(Texture2D lut, vec2 uv, int width, int height) {
+vec4 sampleLut2DBilinearClamp(Texture2D lut, vec2 uv, int width, int height)
+{
   // Clamped before the floor so an edge sample blends with its own texel, not its neighbour.
   const vec2 dims = vec2(width, height);
   const vec2 coord = clamp(saturate(uv) * dims - 0.5f, vec2(0.0f), dims - 1.0f);
@@ -261,64 +256,73 @@ vec3 sampleLut2DBilinearClamp(Texture2D lut, vec2 uv, int width, int height) {
   const int y0 = int(coordFloor.y);
   const int y1 = min(y0 + 1, height - 1);
 
-  const vec3 t00 = lut.Load(int3(x0, y0, 0)).rgb;
-  const vec3 t10 = lut.Load(int3(x1, y0, 0)).rgb;
-  const vec3 t01 = lut.Load(int3(x0, y1, 0)).rgb;
-  const vec3 t11 = lut.Load(int3(x1, y1, 0)).rgb;
+  const vec4 t00 = lut.Load(int3(x0, y0, 0));
+  const vec4 t10 = lut.Load(int3(x1, y0, 0));
+  const vec4 t01 = lut.Load(int3(x0, y1, 0));
+  const vec4 t11 = lut.Load(int3(x1, y1, 0));
 
   return mix(mix(t00, t10, filterWeight.x), mix(t01, t11, filterWeight.x), filterWeight.y);
 }
 
+// Extend the far end of the distance axis below the geometric tangent by the
+// angular radius plus the bending on both sides of a grazing ray. Shifting the
+// cosine instead would collapse shallow inward rays onto d = 0 at the shell top.
+float transmittanceMaxDistance(float r, float rho, float H, AtmosphereArgs args)
+{
+  if (args.airRefractivity <= 0.0f)
+  {
+    return rho + H;
+  }
+
+  const float extra = r * (args.sunAngularRadius + 110.0f * args.airRefractivity);
+  return rho + extra + sqrt(H * H + extra * (2.0f * rho + extra));
+}
+
 // Parameterization from Section 4 of Bruneton and Neyret [BN08], as referenced by paper Section 5.2.
 // Outputs the view zenith angle cosine and the altitude in km.
-void uvToTransmittanceLutParams(vec2 uv, AtmosphereArgs args, out float viewZenithCosAngle, out float altitude) {
+void uvToTransmittanceLutParams(vec2 uv, AtmosphereArgs args, out float viewZenithCosAngle, out float altitude)
+{
   const float xMu = textureCoordToUnitRange(uv.x, args.transmittanceLutWidth);
   const float xR = textureCoordToUnitRange(uv.y, args.transmittanceLutHeight);
 
   // Distance to the horizon, from which the altitude follows.
-  float H = sqrt(max(0.0f, args.atmosphereRadius * args.atmosphereRadius - args.planetRadius * args.planetRadius));
-  float rho = H * xR;
-  altitude = sqrt(rho * rho + args.planetRadius * args.planetRadius) - args.planetRadius;
+  const float H = sqrt(args.atmosphereThickness * (args.atmosphereRadius + args.planetRadius));
+  const float rho = H * xR;
+  altitude = rho * rho / (sqrt(rho * rho + args.planetRadius * args.planetRadius) + args.planetRadius);
 
   // Distance to the atmosphere top boundary, and the view zenith angle that produces it.
-  float r = altitude + args.planetRadius;
-  float dMin = args.atmosphereRadius - r;
-  float dMax = rho + H;
-  float d = dMin + xMu * (dMax - dMin);
-
-  if (d == 0.0f) {
-    viewZenithCosAngle = 1.0f;
-  } else {
-    viewZenithCosAngle = (H * H - rho * rho - d * d) / (2.0f * r * d);
-    viewZenithCosAngle = clamp(viewZenithCosAngle, -1.0f, 1.0f);
-  }
+  const float r = altitude + args.planetRadius;
+  const float dMin = max(0.0f, args.atmosphereThickness - altitude);
+  const float dMax = transmittanceMaxDistance(r, rho, H, args);
+  const float d = dMin + xMu * (dMax - dMin);
+  viewZenithCosAngle = d == 0.0f ? 1.0f : clamp((dMin * (args.atmosphereRadius + r) - d * d) / (2.0f * r * d), -1.0f, 1.0f);
 }
 
-vec2 transmittanceLutParamsToUv(float altitude, float viewZenithCosAngle, AtmosphereArgs args) {
-  float H = sqrt(max(0.0f, args.atmosphereRadius * args.atmosphereRadius - args.planetRadius * args.planetRadius));
-  float rho = sqrt(max(0.0f, altitude * altitude + 2.0f * args.planetRadius * altitude));
+vec2 transmittanceLutParamsToUv(float altitude, float viewZenithCosAngle, AtmosphereArgs args)
+{
+  const float H = sqrt(args.atmosphereThickness * (args.atmosphereRadius + args.planetRadius));
+  const float rho = sqrt(max(0.0f, altitude * altitude + 2.0f * args.planetRadius * altitude));
+  const float r = altitude + args.planetRadius;
+  const float dMin = max(0.0f, args.atmosphereThickness - altitude);
+  const float dMax = transmittanceMaxDistance(r, rho, H, args);
+  const float b = r * viewZenithCosAngle;
+  const float d = sqrt(b * b + dMin * (args.atmosphereRadius + r)) - b;
 
-  float r = altitude + args.planetRadius;
-  float mu = clamp(viewZenithCosAngle, -1.0f, 1.0f);
-  float d = max(0.0f, -r * mu + sqrt(max(0.0f, r * r * (mu * mu - 1.0f) + args.atmosphereRadius * args.atmosphereRadius)));
-
-  float dMin = max(0.0f, args.atmosphereRadius - r);
-  float dMax = rho + H;
-
-  float xMu = (d - dMin) / max(dMax - dMin, 1e-6f);
-  float xR = rho / max(H, 1e-6f);
+  const float xMu = (d - dMin) / max(dMax - dMin, 1e-6f);
+  const float xR = rho / max(H, 1e-6f);
 
   return vec2(
     unitRangeToTextureCoord(xMu, args.transmittanceLutWidth),
     unitRangeToTextureCoord(xR, args.transmittanceLutHeight));
 }
 
-// Transmittance from an altitude along a view zenith angle to the atmosphere's top boundary. This
-// ignores the planet, so callers that need the sun's visibility must combine it with evalPlanetShadow.
-vec3 sampleTransmittanceLut(Texture2D transmittanceLut, float altitude, float viewZenithCosAngle, AtmosphereArgs args) {
+// RGB carries the point-ray transmittance. Alpha supplies the projected visible
+// area for unresolved sunlight, omitted when drawing individual rays of the disc.
+vec4 sampleTransmittanceLut(Texture2D transmittanceLut, float altitude, float viewZenithCosAngle, AtmosphereArgs args)
+{
   const vec2 uv = transmittanceLutParamsToUv(altitude, viewZenithCosAngle, args);
   return max(sampleLut2DBilinearClamp(
-    transmittanceLut, uv, int(args.transmittanceLutWidth), int(args.transmittanceLutHeight)), vec3(0.0f));
+    transmittanceLut, uv, int(args.transmittanceLutWidth), int(args.transmittanceLutHeight)), vec4(0.0f));
 }
 
 // Psi_ms of Equation 10: the transfer function (sr^-1) that converts a directional light's illuminance
@@ -335,12 +339,51 @@ float multiscatteringLutVToAltitude(float v, AtmosphereArgs args) {
   return v * v * args.atmosphereThickness;
 }
 
+// Each pair maps a solar zenith cosine to a normalised column in the 32-column atlas.
+// Give twilight fourteen intervals around zero and keep the daylight spacing above 9.3 degrees.
+static const vec2 kSunNight = vec2(-11.0f / 31.0f, 1.0f / 31.0f);
+static const vec2 kSunTwilightStart = vec2(-5.0f / 31.0f, 4.0f / 31.0f);
+static const vec2 kSunTwilightEnd = vec2(5.0f / 31.0f, 18.0f / 31.0f);
+
+float atmosphereMapInterval(float x, vec2 a, vec2 b)
+{
+  return lerp(a.y, b.y, (x - a.x) / (b.x - a.x));
+}
+
+float multiscatteringSunU(float mu)
+{
+  if (mu >= kSunTwilightEnd.x)
+  {
+    return saturate(0.5f * (mu + 1.0f));
+  }
+  if (mu >= kSunTwilightStart.x)
+  {
+    return atmosphereMapInterval(mu, kSunTwilightStart, kSunTwilightEnd);
+  }
+  return mu >= kSunNight.x
+    ? atmosphereMapInterval(mu, kSunNight, kSunTwilightStart)
+    : atmosphereMapInterval(max(mu, -1.0f), vec2(-1.0f, 0.0f), kSunNight);
+}
+
+float multiscatteringSunCosine(float u)
+{
+  if (u >= kSunTwilightEnd.y)
+  {
+    return 2.0f * u - 1.0f;
+  }
+  if (u >= kSunTwilightStart.y)
+  {
+    return atmosphereMapInterval(u, kSunTwilightStart.yx, kSunTwilightEnd.yx);
+  }
+  return u >= kSunNight.y
+    ? atmosphereMapInterval(u, kSunNight.yx, kSunTwilightStart.yx)
+    : atmosphereMapInterval(u, vec2(0.0f, -1.0f), kSunNight.yx);
+}
+
 // Texel coordinates within a tile, texel centres on the parameter range bounds.
 vec2 multiscatteringTileCoordinate(float altitude, float sunZenithCosAngle, AtmosphereArgs args) {
   const float last = float(args.multiscatteringLutSize) - 1.0f;
-  return vec2(
-    saturate((clamp(sunZenithCosAngle, -1.0f, 1.0f) + 1.0f) * 0.5f) * last,
-    multiscatteringLutAltitudeToV(altitude, args) * last);
+  return vec2(multiscatteringSunU(sunZenithCosAngle), multiscatteringLutAltitudeToV(altitude, args)) * last;
 }
 
 vec4 loadMultiscatteringTile(Texture2D multiscatteringLut, int2 tile, vec2 coordinate, AtmosphereArgs args) {
@@ -379,12 +422,12 @@ void evalMultipleScatteringPsi(
   out vec3 rayleighPsi,
   out vec3 aerosolPsi)
 {
-  const float sunZenithCosAngle = clamp(dot(up, sunDir), -1.0f, 1.0f);
+  const float sunZenithCosAngle = clamp(dot(up, sunDir) - up.y * args.sunCosineOffset, -1.0f, 1.0f);
   const vec2 coordinate = multiscatteringTileCoordinate(altitude, sunZenithCosAngle, args);
 
   // Local frame of the bake: vertical, horizontal toward the sun and across. A sun at the zenith leaves the
   // field symmetric about the vertical, so any horizontal axis serves.
-  vec3 towardSun = sunDir - up * sunZenithCosAngle;
+  vec3 towardSun = sunDir - up * dot(up, sunDir);
   const float towardSunLength = length(towardSun);
   if (towardSunLength > 1e-4f) {
     towardSun /= towardSunLength;
@@ -429,17 +472,27 @@ void evalMultipleScatteringPsi(
 
 // Transmittance from a point in the atmosphere to the sun, combining the atmospheric shadowing term
 // with the planet's own shadow. This is the S term of Equation 4.
-vec3 evalSunShadowing(vec3 samplePos, vec3 sunDir, Texture2D transmittanceLut, AtmosphereArgs args) {
-  if (evalPlanetShadow(samplePos, sunDir, args) <= 0.0f) {
-    return vec3(0.0f);
-  }
-
+vec3 evalSunShadowing(vec3 samplePos, vec3 sunDir, Texture2D transmittanceLut, AtmosphereArgs args)
+{
   const vec3 toSample = samplePos - getPlanetCenter(args);
   const float radius = max(length(toSample), kAtmosphereEpsilon);
-  const float sunZenithCosAngle = dot(toSample / radius, sunDir);
-
-  return sampleTransmittanceLut(
-    transmittanceLut, max(radius - args.planetRadius, 0.0f), sunZenithCosAngle, args);
+  const float altitude = max(0.0f, (dot(samplePos, samplePos) + 2.0f * args.planetRadius * samplePos.y) / (radius + args.planetRadius));
+  // The LUT is indexed by geometric elevation. It accounts for refraction at the
+  // sample's own altitude, even in clouds that still see the sun after local sunset.
+  const vec3 up = toSample / radius;
+  const float mu = dot(up, sunDir) - up.y * args.sunCosineOffset;
+  if (args.airRefractivity > 0.0f)
+  {
+    const vec4 beam = sampleTransmittanceLut(transmittanceLut, altitude, mu, args);
+    return beam.rgb * beam.a;
+  }
+  float visibleCosine;
+  const float visibility = atmosphereSunVisibility(altitude, mu, args.planetRadius, args.sunAngularRadius, visibleCosine);
+  if (visibility <= 0.0f)
+  {
+    return vec3(0.0f);
+  }
+  return visibility * sampleTransmittanceLut(transmittanceLut, altitude, visibleCosine, args).rgb;
 }
 
 // Distributes numSamples along [t0, t1] with a power curve so steps start short near the ray origin,
@@ -506,8 +559,9 @@ bool clipAtmosphereMarch(
 // rayDir is the march direction, away from the viewer. sunShadowing is S(x, l) of Equation 4 times any further
 // visibility the caller applies, and skyVisibility scales the multiple scattering, which stands for the sky
 // light reaching the step. The running transmittance to the step is left to the caller;
-// outSampleTransmittance is the step's own.
-vec3 integrateAtmosphereStep(
+// outSampleTransmittance is the step's own. A cloud can block the direct source without
+// removing diffuse sky light. Return the missing radiance for the background sky.
+vec3 integrateAtmosphereStepWithShadow(
   vec3 samplePos,
   vec3 rayDir,
   float dt,
@@ -518,8 +572,11 @@ vec3 integrateAtmosphereStep(
   vec3 skyVisibility,
   AtmosphereArgs args,
   Texture2D multiscatteringLut,
+  float beamVisibility,
+  out vec3 blockedLight,
   out vec3 outSampleTransmittance
-) {
+)
+{
   const vec3 planetCenter = getPlanetCenter(args);
   const float altitude = clamp(length(samplePos - planetCenter) - args.planetRadius, 0.0f, args.atmosphereThickness);
   const AtmosphereMedium medium = sampleAtmosphereMedium(altitude, args);
@@ -539,12 +596,24 @@ vec3 integrateAtmosphereStep(
   evalMultipleScatteringPsi(multiscatteringLut, altitude, up, rayDir, sunDir, args, rayleighPsi, aerosolPsi);
   const vec3 multiScatter = skyVisibility * (rayleighLight * rayleighPsi + mieLight * aerosolPsi);
 
-  const vec3 scatteredLight = max(singleScatter + multiScatter, vec3(0.0f));
+  const vec3 scatteredLight = max(singleScatter * beamVisibility + multiScatter, vec3(0.0f));
 
   outSampleTransmittance = clamp(exp(-medium.extinction * dt), vec3(0.0f), vec3(1.0f));
   const vec3 clampedExtinction = max(medium.extinction, vec3(1e-7f));
 
+  blockedLight = (singleScatter - singleScatter * outSampleTransmittance) * (1.0f - beamVisibility) / clampedExtinction;
   return (scatteredLight - scatteredLight * outSampleTransmittance) / clampedExtinction;
+}
+
+vec3 integrateAtmosphereStep(
+  vec3 samplePos, vec3 rayDir, float dt, vec3 sunDir, float phaseR, vec3 phaseM,
+  vec3 sunShadowing, vec3 skyVisibility, AtmosphereArgs args, Texture2D multiscatteringLut,
+  out vec3 outSampleTransmittance
+)
+{
+  vec3 unused;
+  return integrateAtmosphereStepWithShadow(samplePos, rayDir, dt, sunDir, phaseR, phaseM, sunShadowing,
+    skyVisibility, args, multiscatteringLut, 1.0f, unused, outSampleTransmittance);
 }
 
 // Evaluate atmosphere radiance along a ray, including every scattering order (Equation 11).
@@ -564,8 +633,10 @@ vec3 evalAtmosphereRadianceSegment(
   int numSamples,
   float maxDistance,
   float startDistance,
-  out vec3 outTransmittance
-) {
+  out vec3 outTransmittance,
+  float phaseCosine = -2.0f
+)
+{
   outTransmittance = vec3(1.0f);
 
   AtmosphereMarchSegment segment;
@@ -580,7 +651,9 @@ vec3 evalAtmosphereRadianceSegment(
   vec3 L = vec3(0.0f);
   vec3 transmittance = vec3(1.0f);
   
-  const float cosTheta = dot(rayDir, sunDir);
+  // A full sky column may trace a different elevation to place the refracted horizon.
+  // Its forward scattering peak still follows the apparent disc.
+  const float cosTheta = phaseCosine >= -1.0f ? phaseCosine : dot(rayDir, sunDir);
   const float phaseR = rayleighPhase(cosTheta, args.rayleighPhaseGamma);
   const vec3 phaseM = miePhase(cosTheta, args, aerosolPhaseLut);
   
@@ -619,17 +692,23 @@ vec3 evalAtmosphereRadianceSegment(
   // Diffuse response of the virtual planet ground, the L_o term of Equation 1. Only for the full
   // atmospheric column: this stands in for distant terrain below the horizon when shading the sky,
   // whereas a bounded march is integrating toward real scene geometry that already supplies it.
-  if (maxDistance <= 0.0f && segment.hitsGround) {
+  if (maxDistance <= 0.0f && segment.hitsGround && args.groundAlbedo > 0.0f)
+  {
     const vec3 planetCenter = getPlanetCenter(args);
     const vec3 groundPos = rayOrigin + rayDir * segment.t1;
     const vec3 groundNormal = normalize(groundPos - planetCenter);
     const float NdotL = dot(groundNormal, sunDir);
 
-    if (NdotL > 0.0f) {
-      // Direct sunlight on the ground, hence the disc's spectral weights.
+    // The bake integrates diffuse sky irradiance per unit solar illuminance at ground level.
+    const vec2 coordinate = multiscatteringTileCoordinate(0.0f, NdotL - groundNormal.y * args.sunCosineOffset, args);
+    const vec3 sky = loadMultiscatteringTile(multiscatteringLut, int2(ATMOSPHERE_MS_GROUND_TILE, 0), coordinate, args).rgb;
+    vec3 irradiance = args.sunIlluminance * sky;
+    if (NdotL > 0.0f)
+    {
       const vec3 sunShadowing = evalSunShadowing(groundPos, sunDir, transmittanceLut, args);
-      L += transmittance * args.sunDiscIlluminance * sunShadowing * NdotL * (args.groundAlbedo / kPi);
+      irradiance += args.sunDiscIlluminance * sunShadowing * NdotL;
     }
+    L += transmittance * irradiance * (args.groundAlbedo / kPi);
   }
 
   outTransmittance = transmittance;
@@ -652,12 +731,14 @@ vec3 evalAtmosphereRadiance(
   Texture2D transmittanceLut,
   Texture2D multiscatteringLut,
   Texture2D aerosolPhaseLut,
-  int numSamples
-) {
+  int numSamples,
+  float phaseCosine
+)
+{
   vec3 unusedTransmittance;
   return evalAtmosphereRadianceSegment(
     rayOrigin, rayDir, sunDir, args, transmittanceLut, multiscatteringLut, aerosolPhaseLut,
-    numSamples, 0.0f, 0.0f, unusedTransmittance);
+    numSamples, 0.0f, 0.0f, unusedTransmittance, phaseCosine);
 }
 
 // Transmittance from an altitude (km above the ground) to the sun, including the planet's shadow.
@@ -667,38 +748,80 @@ vec3 getTransmittanceToSunAtAltitude(float altitudeKm, Texture2D transmittanceLu
   return evalSunShadowing(samplePos, args.sunDirection, transmittanceLut, args);
 }
 
+// For a camera outside the air, start the resolved solar ray at the shell entry.
+// The CPU sun uses the same optical chord. The LUT needs its geometric direction.
+float sunCosineAtAtmosphereEntry(float apparentCosine, AtmosphereArgs args)
+{
+  const float radius = args.planetRadius;
+  const float eye = SunRefraction::opticalHeight(radius, args.viewAltitude, args.airRefractivity);
+  const float top = SunRefraction::opticalHeight(radius, args.atmosphereThickness, args.airRefractivity);
+  const float b = (radius + eye) * apparentCosine;
+  const float discriminant = b * b - (eye - top) * (2.0f * radius + eye + top);
+  if (b >= 0.0f || discriminant <= 0.0f)
+  {
+    return 1.0f;
+  }
+
+  const float entry = -sqrt(discriminant) / (radius + top);
+  if (args.airRefractivity <= 0.0f)
+  {
+    return entry;
+  }
+
+  const float elevation = asin(clamp(entry, -1.0f, 0.0f));
+  return sin(elevation - SunRefraction::bending(radius, top, elevation, args.airRefractivity));
+}
+
 // Radiance of the sun disc, composited apart from the sky-view LUT, which cannot resolve its 0.545 degree
 // size (Section 5.3). L = E / (pi * sin^2(theta)), the convention distantLightSampleArea() uses, so a
 // mirrored sun and a rough highlight match. Clamped because a true sun overflows the fp16 radiance
 // buffers, which are neither denoised nor firefly filtered; rough surfaces take the distant light instead.
 static const float kMaxSunDiscRadiance = 16384.0f;
 
-vec3 evalSunDisk(vec3 viewDir, Texture2D transmittanceLut, AtmosphereArgs args, bool isZUp = false) {
-  if (!args.sunDiscEnabled) {
+vec3 evalSunDisk(vec3 viewDir, Texture2D transmittanceLut, AtmosphereArgs args, bool isZUp = false)
+{
+  if (!args.sunDiscEnabled || args.sunAngularRadius <= 0.0f)
+  {
     return vec3(0.0f);
   }
 
   const vec3 viewDirYUp = normalize(isZUp ? vec3(viewDir.x, viewDir.z, viewDir.y) : viewDir);
 
-  const float cosAngle = dot(viewDirYUp, args.sunDirection);
-  const float sunCosRadius = cos(args.sunAngularRadius);
+  // The chord retains angular detail near the centre of a small disc.
+  const vec3 delta = viewDirYUp - args.sunDirection;
+  const float chordSquared = dot(delta, delta);
+  const float limbChordSquared = 4.0f * square(sin(0.5f * args.sunAngularRadius));
+  if (chordSquared > limbChordSquared || viewDirYUp.y < args.horizonCosine)
+  {
+    return vec3(0.0f);
+  }
 
-  if (cosAngle < sunCosRadius) {
+  // Stretch the vertical tangent back into the circular solar frame. Refraction
+  // reduces the projected area, preserving radiance within the compressed image.
+  const float invScale = rcp(max(args.sunVerticalScale, 1e-4f));
+  const float vertical = delta.y * rsqrt(max(1.0f - square(args.sunDirection.y), 1e-6f));
+  const float discDistance = chordSquared + square(vertical) * (square(invScale) - 1.0f);
+  if (discDistance > limbChordSquared)
+  {
     return vec3(0.0f);
   }
 
   // Limb darkening (Hestroffer and Magnan 1998): I(mu) / I(1) = mu^alpha, mu = sqrt(1 - r^2) for the
   // normalised disc radius r. The disc mean of mu^alpha is 2 / (alpha + 2); dividing by it keeps the
   // disc's total illuminance independent of the exponent.
-  const float normalizedRadius = saturate(acos(clamp(cosAngle, -1.0f, 1.0f)) / max(args.sunAngularRadius, 1e-6f));
-  const float mu = sqrt(max(1.0f - normalizedRadius * normalizedRadius, 0.0f));
+  const float mu = sqrt(saturate(1.0f - discDistance / max(limbChordSquared, 1e-12f)));
   const vec3 alpha = max(args.sunLimbDarkeningExponent, vec3(0.0f));
   const vec3 limbDarkening = pow(vec3(max(mu, 1e-4f)), alpha) * (alpha + 2.0f) * 0.5f;
 
   // Looking along the view ray rather than straight up, so the disc reddens correctly near the
   // horizon and disappears once the planet occludes it.
-  const vec3 viewPos = vec3(0.0f, max(args.viewAltitude, kPlanetRadiusOffset), 0.0f);
-  const vec3 transmittance = evalSunShadowing(viewPos, viewDirYUp, transmittanceLut, args);
+  float geometricMu = args.sunDirection.y - args.sunCosineOffset + delta.y * invScale;
+  if (args.viewAltitude > args.atmosphereThickness)
+  {
+    geometricMu = sunCosineAtAtmosphereEntry(viewDirYUp.y, args);
+  }
+  const float altitude = clamp(args.viewAltitude, kPlanetRadiusOffset, args.atmosphereThickness);
+  const vec3 transmittance = sampleTransmittanceLut(transmittanceLut, altitude, geometricMu, args).rgb;
 
   const float solidAngle = kPi * square(max(sin(args.sunAngularRadius), 1e-6f));
 
@@ -707,17 +830,21 @@ vec3 evalSunDisk(vec3 viewDir, Texture2D transmittanceLut, AtmosphereArgs args, 
   return min(radiance, vec3(kMaxSunDiscRadiance));
 }
 
-// Latitude uses the paper's Section 5.3 compression, which concentrates texels toward the horizon
-// where the sky varies fastest. These two must stay exact inverses or the horizon will shear.
-float skyViewLutElevationToV(float elevation) {
-  // v = 0.5 + 0.5 * sign(l) * sqrt(|l| / (pi/2))
-  const float normalized = saturate(abs(elevation) / (0.5f * kPi));
-  return 0.5f + 0.5f * sign(elevation) * sqrt(normalized);
+// Centre the compressed rows on the apparent limb. Splitting the sky and ground
+// at a texel boundary keeps the edge aligned with the disc at every altitude.
+// The cloud direction textures retain their own horizontal reference.
+float skyViewLutElevationToV(float elevation, float horizon = 0.0f)
+{
+  const float delta = elevation - horizon;
+  const float side = sign(delta);
+  const float span = 0.5f * kPi - side * horizon;
+  return 0.5f + 0.5f * side * sqrt(saturate(abs(delta) / span));
 }
 
-float skyViewLutVToElevation(float v) {
+float skyViewLutVToElevation(float v, float horizon = 0.0f)
+{
   const float centered = 2.0f * clamp(v, 0.0f, 1.0f) - 1.0f;
-  return sign(centered) * centered * centered * (0.5f * kPi);
+  return horizon + centered * centered * (sign(centered) * (0.5f * kPi) - horizon);
 }
 
 // Sky radiance on miss rays, without the sun disc so paths that sampled the sun through next event
@@ -739,7 +866,7 @@ vec3 sampleSkyViewLutRadiance(
     azimuth += 2.0f * kPi;
   }
 
-  const vec2 uv = vec2(azimuth / (2.0f * kPi), skyViewLutElevationToV(elevation));
+  const vec2 uv = vec2(azimuth / (2.0f * kPi), skyViewLutElevationToV(elevation, asin(args.horizonCosine)));
 
   const int width = int(args.skyViewLutWidth);
   const int height = int(args.skyViewLutHeight);
@@ -831,6 +958,8 @@ AtmosphereArgs aerialPerspectiveMediumArgs(AtmosphereArgs args) {
   const float scale = max(args.aerialPerspectiveAerosolScale, 0.0f);
   args.mieScattering *= scale;
   args.mieAbsorption *= scale;
+  args.mieScatteringChange *= scale;
+  args.mieAbsorptionChange *= scale;
   return args;
 }
 

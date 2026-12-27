@@ -1,0 +1,40 @@
+/*
+* Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/clouds/cloud_common.slangh"
+
+// Filtering the fraction lost preserves the fine detail of the solar aureole.
+// The clear sky includes any virtual ground or air beyond the march.
+vec3 cloudSkyShadowFraction(vec3 sky, vec3 inScatter, vec3 blocked)
+{
+  const vec3 total = max(sky, inScatter + blocked);
+  return saturate(blocked / max(total, vec3(1e-7f)));
+}
+
+// Both tables wrap azimuth. Only the sky view centres elevation on the apparent horizon.
+vec2 cloudSkyShadowUv(vec2 uv, float horizonCosine)
+{
+  const float elevation = skyViewLutVToElevation(uv.y, asin(clamp(horizonCosine, -1.0f, 1.0f)));
+  const float v = cloudClampToTexelCentres(skyViewLutElevationToV(elevation), float(CLOUD_SKY_AP_LUT_HEIGHT));
+  return vec2(uv.x, v);
+}

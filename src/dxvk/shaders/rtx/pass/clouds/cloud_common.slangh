@@ -525,8 +525,7 @@ void cloudShBasis(vec3 d, out float basis[CLOUD_SKY_SH_COEFFICIENTS]) {
   basis[8] = 0.546274f * (d.x * d.x - d.z * d.z);
 }
 
-// UV of a Y-up direction in the sky-view LUT's parameterisation (absolute azimuth, horizon compressed
-// elevation), shared by every cloud direction LUT.
+// Cloud direction tables centre elevation on the horizontal at every altitude.
 vec2 cloudDirectionToSkyUv(vec3 dirYUp) {
   const float elevation = asin(clamp(dirYUp.y, -1.0f, 1.0f));
   float azimuth = atan2(dirYUp.z, dirYUp.x);

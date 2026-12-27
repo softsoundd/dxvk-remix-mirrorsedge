@@ -190,12 +190,14 @@ int2 atlasTexel(int2 tile, uint2 texel, AtmosphereArgs args) {
 [shader("compute")]
 [numthreads(THREAD_COUNT, 1, 1)]
 void main(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
-  const AtmosphereArgs args = atmosphereArgs;
+  AtmosphereArgs args = atmosphereArgs;
+  // The synthetic sun for each column is already in the geometric frame.
+  args.sunCosineOffset = 0.0f;
   const uint passIndex = bakeArgs.passIndex;
   // Parameterization matching multiscatteringTileCoordinate().
   const uint2 texel = groupId.xy;
   const vec2 uv = (vec2(texel) + 0.5f) / float(args.multiscatteringLutSize);
-  const float sunZenithCosAngle = textureCoordToUnitRange(uv.x, args.multiscatteringLutSize) * 2.0f - 1.0f;
+  const float sunZenithCosAngle = multiscatteringSunCosine(textureCoordToUnitRange(uv.x, args.multiscatteringLutSize));
   const float altitude = multiscatteringLutVToAltitude(textureCoordToUnitRange(uv.y, args.multiscatteringLutSize), args);
   const vec3 samplePos = vec3(0.0f, clamp(altitude, kPlanetRadiusOffset, args.atmosphereThickness), 0.0f);
   const float sunZenithSinAngle = sqrt(max(0.0f, 1.0f - sunZenithCosAngle * sunZenithCosAngle));
@@ -236,6 +238,7 @@ void main(uint3 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
       irradiance += gSkyIrradiance[i];
     }
     gGroundIrradiance = irradiance * (2.0f * kDirectionSolidAngle);
+    multiscatteringOutput[atlasTexel(int2(ATMOSPHERE_MS_GROUND_TILE, 0), texel, args)] = float4(gGroundIrradiance, 1.0f);
   }
   GroupMemoryBarrierWithGroupSync();
 

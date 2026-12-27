@@ -194,6 +194,13 @@ int main() {
     "Keep shadows on tall clouds as the sun crosses the horizontal",
     "Fade each half of the disc at its own distance to the deck",
     "Exclude upper clouds beyond the planet's limb",
+    "Keep the same foreground air as distant cloud coverage changes",
+    "Subtract blocked sunlight without darkening light beyond the air column",
+    "Keep an empty or unshadowed sky unchanged",
+    "Retain diffuse light when the sky and air marches differ",
+    "Map the apparent horizon into the cloud shadow grid",
+    "Clamp sky shadow samples at both poles",
+    "Require both air shadows and sky aerial perspective to darken the sky",
   };
 
   uint32_t results[std::size(kCases)] = {};

@@ -22,6 +22,7 @@
 #pragma once
 
 #include "rtx_types.h"
+#include "rtx/pass/atmosphere/atmosphere_args.h"
 #include "rtx/pass/volume_args.h"
 #include "rtx/utility/shader_types.h"
 #include "rtx_resources.h"
@@ -345,7 +346,8 @@ namespace dxvk {
     RtxGlobalVolumetrics(DxvkDevice* device);
     ~RtxGlobalVolumetrics() = default;
 
-    VolumeArgs getVolumeArgs(CameraManager const& cameraManager, FogState const& fogState, bool enablePortalVolumes) const;
+    VolumeArgs getVolumeArgs(CameraManager const& cameraManager, FogState const& fogState,
+                             AtmosphereArgs const& atmosphereArgs, bool enablePortalVolumes) const;
 
     void dispatch(class RtxContext* ctx, const Resources::RaytracingOutput& rtOutput, uint32_t numActiveFroxelVolumes);
 

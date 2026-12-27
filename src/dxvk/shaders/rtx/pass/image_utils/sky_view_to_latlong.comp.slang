@@ -60,6 +60,7 @@ void main(uint2 idx : SV_DispatchThreadID)
   AtmosphereArgs args = {};
   args.skyViewLutWidth = cb.skyViewLutWidth;
   args.skyViewLutHeight = cb.skyViewLutHeight;
+  args.horizonCosine = SkyViewLut.Load(int3(0, 0, 0)).a;
 
   LatLong[idx] = sampleSkyViewLutRadiance(SkyViewLut, dir, args, cb.isZUp);
 }

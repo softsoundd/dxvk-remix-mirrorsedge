@@ -23,6 +23,7 @@
 
 #include "rtx_resources.h"
 #include "rtx_common_object.h"
+#include "rtx_option.h"
 #include "rtx/pass/atmosphere/atmosphere_args.h"
 
 namespace dxvk {
@@ -43,20 +44,31 @@ public:
   explicit RtxAtmosphere(DxvkDevice* device);
   ~RtxAtmosphere();
 
+  RTX_OPTION("rtx.atmosphere", bool, sunRefraction, true,
+    "Bend incoming sunlight through the atmosphere. This raises and vertically compresses the sun near the horizon, "
+    "delaying sunset. Disable to use straight rays and the geometric horizon.");
+  RTX_OPTION_ARGS("rtx.atmosphere", float, boundaryLayerHumidityChange, 0.0f,
+    "Change in relative humidity from the ground to the boundary layer top in percentage points. Positive "
+    "values thicken haze near the top and negative values concentrate it near the ground. The top humidity "
+    "is limited to 0-99%. Applies only to OPAC aerosol types.",
+    args.minValue = -99.0f, args.maxValue = 99.0f);
+
+  static float boundaryLayerTopHumidity();
+
   /**
    * \brief Initialize atmosphere resources
    */
   void initialize(Rc<DxvkContext> ctx);
 
   /**
-   * \brief Compute atmospheric LUTs if needed
+   * \brief Refresh the atmosphere LUTs and return whether the medium changed.
    *
    * The transmittance and multiscattering LUTs depend on the medium alone and the sky-view LUT also on the
    * sun and the viewpoint, so each is rebaked when its inputs change. The sky-view hemisphere mean is derived
    * from the sky-view LUT at the same time. The aerial perspective volume is rebuilt every frame by
    * dispatchAerialPerspective() instead, once the primary hits it is bounded by exist.
    */
-  void computeLuts(Rc<DxvkContext> ctx, const AtmosphereArgs& args);
+  bool computeLuts(Rc<DxvkContext> ctx, AtmosphereArgs& args);
 
   /**
    * \brief Build this frame's aerial perspective volume, unshadowed or ray traced per the options.
@@ -113,23 +125,14 @@ public:
   /**
    * \brief Build atmosphere parameters from current RtxOptions (no GPU state).
    *
-   * The aerial perspective camera fields are left zeroed; fillAerialPerspectiveArgs supplies them
-   * once a camera is available.
+   * Uses the configured altitude when no camera is available.
    */
-  static AtmosphereArgs buildAtmosphereArgsFromOptions();
+  static AtmosphereArgs buildAtmosphereArgsFromOptions(const class RtCamera* camera = nullptr);
 
   /**
-   * \brief Fill in the per-frame camera fields: the frustum basis of the aerial perspective volume,
-   * the camera following altitude and the previous frame's basis for the volume's history.
+   * \brief Fill the current and previous frustum bases for the aerial perspective volume.
    */
-  void fillAerialPerspectiveArgs(AtmosphereArgs& args, const class RtCamera& camera) const;
-
-  /**
-   * \brief Get current atmosphere parameters
-   */
-  AtmosphereArgs getAtmosphereArgs() const {
-    return buildAtmosphereArgsFromOptions();
-  }
+  void fillAerialPerspectiveArgs(AtmosphereArgs& args, const RtCamera& camera) const;
 
   /**
    * \brief Koschmieder visibility (km) implied by the ground level extinction of the given parameters.
@@ -141,12 +144,6 @@ public:
    * Zero unless the Visibility model's Custom type is active with aerosolLowSunBlend enabled.
    */
   static float computeAerosolLowSunBlend();
-
-  /**
-   * \brief Whether the previous ray traced aerial perspective volume may be reprojected this frame.
-   * computeLuts() can clear this after fillAerialPerspectiveArgs() ran, so callers re-read it.
-   */
-  bool isAerialPerspectiveHistoryValid() const { return m_aerialPerspectiveHistoryValid; }
 
   /**
    * \brief Isotropic sky ambient estimate for volumetric multi-scatter fill.
@@ -212,8 +209,7 @@ private:
   static constexpr float kRayleighScaleHeight = 8.0f;
   static constexpr float kMieScaleHeight = 1.2f;
 
-  // Only the leading, camera independent portion of AtmosphereArgs invalidates the baked LUTs. The
-  // aerial perspective fields that follow change every frame and have their own dispatch.
+  // Only the leading fields, including the quantised eye altitude, invalidate the sky bake.
   static constexpr size_t kBakeInvariantArgsSize = offsetof(AtmosphereArgs, aerialPerspectiveLutSize);
 
   Resources::Resource m_transmittanceLut;
@@ -237,7 +233,7 @@ private:
 
   Rc<DxvkBuffer> m_constantsBuffer;
 
-  AtmosphereArgs m_cachedArgs;
+  AtmosphereArgs m_cachedArgs = {};
   bool m_initialized = false;
   bool m_lutsNeedRecompute = true;
 

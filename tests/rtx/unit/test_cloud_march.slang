@@ -21,6 +21,7 @@
 */
 
 #include "rtx/pass/clouds/cloud_lighting.slangh"
+#include "rtx/pass/clouds/cloud_sky_shadow.slangh"
 #include "rtx/pass/clouds/cloud_placement.slangh"
 #include "rtx/pass/clouds/cloud_transport.slangh"
 #include "rtx/utility/debug_view_indices.h"
@@ -871,4 +872,42 @@ void testCloudMarch(uniform RWStructuredBuffer<uint> results)
   layers.maxMarchKm = 1000.0f;
   const vec3 belowLimb = normalize(vec3(1.0f, -0.05f, 0.0f));
   results[165] = all(cloudUpperDepths(tower, belowLimb, layers, radiusKm, sunRadius) == vec2(0.0f));
+
+  // When no light gets through the air to the eye, a cloud beyond it must
+  // disappear into that same air at every coverage, including its last pixel.
+  const vec3 litAir = vec3(0.7f, 0.5f, 0.4f);
+  const vec3 blocked = vec3(0.8f, 0.3f, 0.1f);
+  const vec3 clearSky = litAir + blocked;
+  const vec3 skyBehind = clearSky * (1.0f - cloudSkyShadowFraction(clearSky, litAir, blocked));
+  bool continuous = true;
+  for (int i = 0; i <= 8; ++i)
+  {
+    const float transmission = float(i) / 8.0f;
+    const vec4 layer = vec4(litAir * (1.0f - transmission), transmission);
+    continuous = continuous && all(abs(cloudCompositeOverSky(layer, skyBehind) - litAir) < vec3(1e-6f));
+  }
+  results[166] = continuous;
+  const vec3 beyond = vec3(0.25f, 0.5f, 0.75f);
+  const vec3 loss = cloudSkyShadowFraction(clearSky + beyond, litAir, blocked);
+  results[167] = all(abs((clearSky + beyond) * (1.0f - loss) - (litAir + beyond)) < vec3(1e-6f));
+  results[168] = all(cloudSkyShadowFraction(vec3(0.0f), vec3(0.0f), vec3(0.0f)) == vec3(0.0f))
+              && all(cloudSkyShadowFraction(clearSky, clearSky, vec3(0.0f)) == vec3(0.0f));
+  const vec3 dimLoss = cloudSkyShadowFraction(0.5f * clearSky, litAir, blocked);
+  results[169] = all(abs(dimLoss - blocked / clearSky) < vec3(1e-6f));
+  const vec2 limbUv = cloudSkyShadowUv(vec2(0.75f, 0.5f), -0.01f);
+  results[170] = limbUv.x == 0.75f && abs(limbUv.y - skyViewLutElevationToV(asin(-0.01f))) < 1e-6f;
+  const float halfTexel = 0.5f / float(CLOUD_SKY_AP_LUT_HEIGHT);
+  results[171] = cloudSkyShadowUv(vec2(0.0f), -0.01f).y == halfTexel
+              && cloudSkyShadowUv(vec2(1.0f), -0.01f).y == 1.0f - halfTexel;
+
+  layers.enabled = 1u;
+  layers.shadowStrength = 1.0f;
+  layers.flags = CLOUD_FLAG_FOG_SHADOWS;
+  bool valid = !cloudSkyShadowsEnabled(layers);
+  layers.flags = CLOUD_FLAG_SKY_AERIAL_PERSPECTIVE;
+  valid = valid && !cloudSkyShadowsEnabled(layers);
+  layers.flags |= CLOUD_FLAG_FOG_SHADOWS;
+  valid = valid && cloudSkyShadowsEnabled(layers);
+  layers.shadowStrength = 0.0f;
+  results[172] = valid && !cloudSkyShadowsEnabled(layers);
 }

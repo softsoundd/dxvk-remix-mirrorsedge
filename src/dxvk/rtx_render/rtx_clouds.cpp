@@ -50,6 +50,7 @@
 #include <rtx_shaders/cloud_shadow_map.h>
 #include <rtx_shaders/cloud_sky_sh.h>
 #include <rtx_shaders/cloud_sky_ap.h>
+#include <rtx_shaders/cloud_sky_shadow.h>
 #include <rtx_shaders/cloud_dome.h>
 #include <rtx_shaders/cloud_screen.h>
 #include <rtx_shaders/cloud_glossy.h>
@@ -228,11 +229,24 @@ namespace dxvk {
         TEXTURE2D(CLOUD_BINDING_TRANSMITTANCE_LUT)
         TEXTURE2D(CLOUD_BINDING_MULTISCATTERING_LUT)
         TEXTURE2D(CLOUD_BINDING_AEROSOL_PHASE_LUT)
+        TEXTURE2D(CLOUD_BINDING_SKY_VIEW_LUT)
         RW_TEXTURE3D(CLOUD_BINDING_BAKE_OUTPUT)
         RW_TEXTURE3D(CLOUD_BINDING_BAKE_OUTPUT2)
+        RW_TEXTURE2D(CLOUD_BINDING_SKY_SHADOW)
       END_PARAMETER()
     };
     PREWARM_SHADER_PIPELINE(CloudSkyApShader);
+
+    class CloudSkyShadowShader : public ManagedShader {
+      SHADER_SOURCE(CloudSkyShadowShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_sky_shadow)
+      BEGIN_PARAMETER()
+        SAMPLER(CLOUD_BINDING_VOLUME_SAMPLER)
+        TEXTURE2D(CLOUD_BINDING_SKY_VIEW_LUT)
+        TEXTURE2D(CLOUD_BINDING_SKY_SHADOW)
+        RW_TEXTURE2D(CLOUD_BINDING_BAKE_OUTPUT)
+      END_PARAMETER()
+    };
+    PREWARM_SHADER_PIPELINE(CloudSkyShadowShader);
 
     class CloudDomeShader : public ManagedShader {
       SHADER_SOURCE(CloudDomeShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_dome)
@@ -349,7 +363,7 @@ namespace dxvk {
       return hash;
     }
 
-    // The atmosphere's camera independent leading fields, the ones its own LUTs rebake on.
+    // Match the atmosphere's sky bake, including the quantised eye altitude.
     uint64_t hashAtmosphere(const AtmosphereArgs& atmosphere, uint64_t hash) {
       return hashBytes(&atmosphere, offsetof(AtmosphereArgs, aerialPerspectiveLutSize), hash);
     }
@@ -678,6 +692,7 @@ namespace dxvk {
     const VkExtent3D skyApExtent = { CLOUD_SKY_AP_LUT_WIDTH, CLOUD_SKY_AP_LUT_HEIGHT, CLOUD_SKY_AP_LUT_DEPTH };
     m_skyApInScatter = create3D("Cloud Sky Aerial Perspective In-Scatter", skyApExtent, VK_FORMAT_R16G16B16A16_SFLOAT, 1);
     m_skyApTransmittance = create3D("Cloud Sky Aerial Perspective Transmittance", skyApExtent, VK_FORMAT_R16G16B16A16_SFLOAT, 1);
+    m_skyShadow = create2D("Cloud Sky Shadow", VkExtent3D { skyApExtent.width, skyApExtent.height, 1 }, VK_FORMAT_R16G16B16A16_SFLOAT);
 
     static_assert(CLOUD_RETURN_MAP_SIZE >= CLOUD_SKY_SH_COEFFICIENTS);
     m_skySh = create2D("Cloud Sky Harmonics", VkExtent3D { CLOUD_RETURN_MAP_SIZE, 2 * CLOUD_SKY_SH_ALTITUDES + CLOUD_RETURN_MAP_SIZE, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
@@ -772,7 +787,8 @@ namespace dxvk {
     for (Resources::Resource* resource : {
            &m_placementMap, &m_detailNoise, &m_nvdfOccupancy, &m_nvdfSeeds[0], &m_nvdfSeeds[1], &m_nvdfSdf[0], &m_nvdfSdf[1],
            &m_sunGrid, &m_ambientGrid, &m_sunGridFar, &m_ambientGridFar, &m_diffusionCells[0], &m_diffusionCells[1],
-           &m_diffusionFluence[0], &m_diffusionFluence[1], &m_skyApInScatter, &m_skyApTransmittance, &m_skySh, &m_skyShParts,
+           &m_diffusionFluence[0], &m_diffusionFluence[1], &m_skyApInScatter, &m_skyApTransmittance, &m_skyShadow,
+           &m_shadowedSkyView, &m_skySh, &m_skyShParts,
            &m_phaseLut, &m_phaseCdf, &m_shadowMap, &m_dome[0], &m_dome[1], &m_layer[0], &m_layer[1], &m_layerAge[0],
            &m_layerAge[1], &m_compositeLayer, &m_reflection[0], &m_reflection[1], &m_glossyRay,
            &m_glossyHistory[0], &m_glossyHistory[1] }) {
@@ -1070,7 +1086,8 @@ namespace dxvk {
   }
 
   CloudArgs RtxClouds::update(
-    RtxContext& rtxCtx, const AtmosphereArgs& atmosphere, const RtCamera& camera, const VkExtent3D& renderExtent, uint32_t debugView)
+    RtxContext& rtxCtx, const AtmosphereArgs& atmosphere, bool mediumChanged, const RtCamera& camera,
+    const VkExtent3D& renderExtent, uint32_t debugView)
   {
     Rc<DxvkContext> ctx = &rtxCtx;
     m_screenRanThisFrame = false;
@@ -1155,10 +1172,16 @@ namespace dxvk {
     if (primary != hadPrimary || dot(sun, m_lastSunDirection) < std::cos(2.0f * kCloudPi / 180.0f)) {
       m_gridsNeedFullBake = true;
     }
+    // The custom aerosol can change continuously as the sun moves.
+    const bool animatedHaze = sun.y != m_lastSunDirection.y && RtxOptions::aerosolLowSunBlend() &&
+      RtxOptions::aerosolModel() == AtmosphereAerosolModel::Visibility && RtxOptions::aerosolType() == AtmosphereAerosolType::Custom;
     m_lastSunDirection = sun;
     const bool upperChanged = args.upperBaseKm != m_args.upperBaseKm || args.upperCoverage != m_args.upperCoverage ||
       args.upperOpticalDepth != m_args.upperOpticalDepth || (args.upperCoverage > 0.0f && args.weatherSeed != m_args.weatherSeed);
-    if (m_gridsNeedFullBake || upperChanged || quality() != m_lastQuality || camera.isCameraCut()) {
+    const uint32_t airFlags = CLOUD_FLAG_FOG_SHADOWS | CLOUD_FLAG_SKY_AERIAL_PERSPECTIVE;
+    const bool airChanged = (mediumChanged && !animatedHaze) || ((args.flags ^ m_args.flags) & airFlags) ||
+      args.shadowStrength != m_args.shadowStrength || args.apStartDistanceKm != m_args.apStartDistanceKm;
+    if (m_gridsNeedFullBake || upperChanged || airChanged || quality() != m_lastQuality || camera.isCameraCut()) {
       m_screenHistoryValid = false;
       m_glossyHistoryValid = false;
       m_domeHistoryValid = false;
@@ -1197,11 +1220,8 @@ namespace dxvk {
     };
     const uint64_t inputsKey = keyOf(args);
 
-    // The aerosol scale changes the air in front of clouds. The world grids can keep their contents.
-    const float aerosolScale = atmosphere.aerialPerspectiveAerosolScale;
-    const uint64_t skyInputsKey = hashBytes(&aerosolScale, sizeof(aerosolScale), inputsKey);
-    const bool inputsChanged = skyInputsKey != m_lastInputsKey;
-    m_lastInputsKey = skyInputsKey;
+    const bool inputsChanged = inputsKey != m_lastInputsKey;
+    m_lastInputsKey = inputsKey;
 
     if (reference()) {
       // A reference path keeps the air it saw at its first collision until it finishes.
@@ -1333,6 +1353,12 @@ namespace dxvk {
         bakeSkyAp(ctx, kSkyApInterleave, m_frameIndex % kSkyApInterleave);
         ++m_skyApPhasesBaked;
         skyApWritten = true;
+      }
+      if (!cloudSkyShadowsEnabled(args)) {
+        m_shadowedSkyView.reset();
+      } else if (skyApWritten) {
+        barrier(ctx);
+        applySkyShadow(ctx);
       }
     }
     barrier(ctx);
@@ -1694,12 +1720,36 @@ namespace dxvk {
     ctx->bindResourceView(CLOUD_BINDING_TRANSMITTANCE_LUT, rtx->getAtmosphereTransmittanceLutView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_MULTISCATTERING_LUT, rtx->getAtmosphereMultiscatteringLutView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_AEROSOL_PHASE_LUT, rtx->getAtmosphereAerosolPhaseLutView(), nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, rtx->getAtmosphereSkyViewLutView(), nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SKY_SHADOW, m_skyShadow.view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, m_skyApInScatter.view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT2, m_skyApTransmittance.view, nullptr);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_skyApInScatter.image);
     ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_skyApTransmittance.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_skyShadow.image);
     const uint32_t columns = (CLOUD_SKY_AP_LUT_WIDTH + period - 1) / period;
     const VkExtent3D groups = util::computeBlockCount(VkExtent3D { columns, CLOUD_SKY_AP_LUT_HEIGHT, 1 }, VkExtent3D { 8, 8, 1 });
+    ctx->dispatch(groups.width, groups.height, groups.depth);
+  }
+
+  void RtxClouds::applySkyShadow(Rc<DxvkContext> ctx) {
+    const auto clearSky = static_cast<RtxContext*>(ctx.ptr())->getAtmosphereSkyViewLutView();
+    const VkExtent3D extent = clearSky->image()->info().extent;
+    if (!m_shadowedSkyView.isValid()) {
+      m_shadowedSkyView = Resources::createImageResource(ctx, "Cloud Shadowed Sky View", extent,
+        VK_FORMAT_R16G16B16A16_SFLOAT, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0, VK_IMAGE_USAGE_STORAGE_BIT,
+        VkClearColorValue {}, 1);
+    }
+
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CloudSkyShadowShader::getShader());
+    ctx->bindResourceSampler(CLOUD_BINDING_VOLUME_SAMPLER, getVolumeSampler(ctx));
+    ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, clearSky, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SKY_SHADOW, m_skyShadow.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, m_shadowedSkyView.view, nullptr);
+    ctx->getCommandList()->trackResource<DxvkAccess::Read>(clearSky->image());
+    ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_skyShadow.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_shadowedSkyView.image);
+    const VkExtent3D groups = util::computeBlockCount(extent, VkExtent3D { 16, 16, 1 });
     ctx->dispatch(groups.width, groups.height, groups.depth);
   }
 
@@ -1822,7 +1872,7 @@ namespace dxvk {
     ctx->bindResourceBuffer(CLOUD_BINDING_CAMERA, DxvkBufferSlice(raytraceConstants, 0, raytraceConstants->info().size));
     ctx->bindResourceView(CLOUD_BINDING_BLUE_NOISE, rtxCtx.getResourceManager().getBlueNoiseTexture(ctx), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_DOME_LUT, m_dome[m_domeIndex].view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, rtxCtx.getAtmosphereSkyViewLutView(), nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, rtxCtx.getSkyBackgroundView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_RAY, m_glossyRay.view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_INDIRECT_RADIANCE, rtOutput.m_downscaled.indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
     bindSparseRenderingPixelMaps(ctx, rtOutput);

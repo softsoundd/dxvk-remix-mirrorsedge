@@ -91,7 +91,8 @@ public:
    * Returns arguments with enabled = 0 when the clouds are off.
    */
   CloudArgs update(
-    RtxContext& ctx, const AtmosphereArgs& atmosphere, const RtCamera& camera, const VkExtent3D& renderExtent, uint32_t debugView);
+    RtxContext& ctx, const AtmosphereArgs& atmosphere, bool mediumChanged, const RtCamera& camera,
+    const VkExtent3D& renderExtent, uint32_t debugView);
 
   /**
    * \brief The cloud layer along every camera ray, bounded by the scene. Needs the G-buffer and the ray tracing
@@ -110,6 +111,9 @@ public:
   Rc<DxvkImageView> getSunGridView() const { return m_sunGrid.view; }
   Rc<DxvkImageView> getDomeView() const { return m_dome[m_domeIndex].view; }
   Rc<DxvkImageView> getShadowMapView() const { return m_shadowMap.view; }
+  // Returns the sky with cloud shadows in the air.
+  // Returns null when the clear sky should be used.
+  Rc<DxvkImageView> getShadowedSkyView() const { return m_shadowedSkyView.view; }
   // This frame's layer for composite (the reference's mean in reference mode), or nullptr when the screen march
   // did not run.
   Rc<DxvkImageView> getLayerView() const {
@@ -269,8 +273,10 @@ public:
   // Coupling with the scene and the atmosphere
   RTX_OPTION("rtx.clouds", bool, sunShadows, true, "Cloud shadows on the scene: the atmosphere's sun is attenuated by the layer.");
   RTX_OPTION("rtx.clouds", float, shadowStrength, 1.0f, "Blend of the cloud shadows on the scene and the air. 1 = physical.");
-  RTX_OPTION("rtx.clouds", bool, airShadows, true, "Cloud shadows in the air: the aerial perspective and fog beneath a broken deck.");
-  RTX_OPTION("rtx.clouds", bool, skyAerialPerspective, true, "Composite the clouds through the air in front of them (the sky aerial perspective LUT).");
+  RTX_OPTION("rtx.clouds", bool, airShadows, true,
+    "Cast cloud shadows into fog and distant haze. With skyAerialPerspective enabled, these shadows also appear in gaps between clouds.");
+  RTX_OPTION("rtx.clouds", bool, skyAerialPerspective, true,
+    "Show the haze between the camera and the clouds. With airShadows enabled, the same shadows fall across the surrounding sky.");
   RTX_OPTION("rtx.clouds", bool, reflectionDome, true, "Clouds in sky reflections and indirect sky light, from a dome rendered from the camera.");
   RTX_OPTION("rtx.clouds", bool, mirrorReflectionMarch, true, "March the clouds per pixel along mirrors' and glass's first reflections into the sky, and past glass the sky is seen straight through, instead of reading the dome.");
   RTX_OPTION("rtx.clouds", bool, glossyReflectionMarch, true, "March the clouds per pixel along near-mirrors' reflections into the sky (surfaces a little too rough for PSR, such as polished floors and curtain walls), instead of reading the dome. Costs a march for each such pixel.");
@@ -397,6 +403,7 @@ private:
   // Reuses the clear sky harmonics when only the illumination below the clouds changes.
   void bakeSkySh(Rc<DxvkContext> ctx, bool groundOnly, bool layered);
   void bakeSkyAp(Rc<DxvkContext> ctx, uint32_t period, uint32_t phase);
+  void applySkyShadow(Rc<DxvkContext> ctx);
   void bakeDome(Rc<DxvkContext> ctx, uint32_t interleave);
   void dispatchReference(RtxContext& ctx, const Resources::RaytracingOutput& rtOutput);
   void readReferenceStatistics(uint32_t frameId);
@@ -431,6 +438,8 @@ private:
   uint32_t m_farDiffusionCatchUpSweeps = 0;
   Resources::Resource m_skyApInScatter;
   Resources::Resource m_skyApTransmittance;
+  Resources::Resource m_skyShadow;
+  Resources::Resource m_shadowedSkyView;
   Resources::Resource m_skySh;
   // The sky's harmonics and the ground's under unit light, which m_skySh combines.
   Resources::Resource m_skyShParts;

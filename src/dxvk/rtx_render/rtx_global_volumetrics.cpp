@@ -583,7 +583,8 @@ namespace dxvk {
     return approximateDensity < fogDensityThrehold;
   }
 
-  VolumeArgs RtxGlobalVolumetrics::getVolumeArgs(CameraManager const& cameraManager, FogState const& fogState, bool enablePortalVolumes) const {
+  VolumeArgs RtxGlobalVolumetrics::getVolumeArgs(CameraManager const& cameraManager, FogState const& fogState,
+                                               AtmosphereArgs const& atmosphereArgs, bool enablePortalVolumes) const {
     // Calculate the volumetric parameters from options and the fixed function fog state
 
     // Note: Volumetric transmittance color option is in gamma space, so must be converted to linear for usage in the volumetric system.
@@ -672,8 +673,7 @@ namespace dxvk {
     if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere
         && multiScatterResidualScale() > 0.0f
         && atmosphereVolumeAmbientScale() <= 0.0f) {
-      const Vector3 skyHint = RtxAtmosphere::estimateVolumeAmbientRadiance(
-        RtxAtmosphere::buildAtmosphereArgsFromOptions());
+      const Vector3 skyHint = RtxAtmosphere::estimateVolumeAmbientRadiance(atmosphereArgs);
       const Vector3 albedo = singleScatteringAlbedo();
       const float avgA = (albedo.x + albedo.y + albedo.z) * (1.0f / 3.0f);
       const float msFactor = avgA / std::max(1.0f - 0.9f * avgA, 1e-3f);
@@ -757,8 +757,7 @@ namespace dxvk {
     Vector3 sunsetTint(1.0f, 1.0f, 1.0f);
     float sunsetBlend = 0.0f;
     if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere && inheritAtmosphereLightingColor()) {
-      RtxAtmosphere::estimateVolumeSunsetWarmTint(
-        RtxAtmosphere::buildAtmosphereArgsFromOptions(), sunsetTint, sunsetBlend);
+      RtxAtmosphere::estimateVolumeSunsetWarmTint(atmosphereArgs, sunsetTint, sunsetBlend);
       sunsetBlend = std::min(sunsetBlend, 1.0f);
     }
     volumeArgs.fogSunsetColorBlend = sunsetBlend;

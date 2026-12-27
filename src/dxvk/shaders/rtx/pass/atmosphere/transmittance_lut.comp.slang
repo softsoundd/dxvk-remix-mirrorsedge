@@ -31,70 +31,61 @@ ConstantBuffer<AtmosphereArgs> atmosphereArgs;
 layout(binding = 1, rgba16f)
 RWTexture2D<float4> transmittanceLutOutput;
 
-// Transmittance from (altitude, viewZenithCosAngle) to the top of the atmosphere. The planet is ignored on
-// purpose: rays through the ground are integrated with the density clamped at ground level, so bilinear
-// filtering near the horizon does not bleed zeros. Planet occlusion is evalPlanetShadow.
-vec3 computeTransmittance(float altitude, float viewZenithCosAngle, AtmosphereArgs args) {
+// The table is indexed by geometric solar direction. Trace the corresponding curved
+// ray once here, so a scattering step still needs just one filtered lookup.
+vec4 computeTransmittance(float altitude, float mu, AtmosphereArgs args)
+{
   altitude = clamp(altitude, 0.0f, args.atmosphereThickness);
-  viewZenithCosAngle = clamp(viewZenithCosAngle, -1.0f, 1.0f);
+  const float radius = args.planetRadius;
+  const float refractivity = args.airRefractivity;
+  float projectedArea = 1.0f;
+  if (refractivity > 0.0f)
+  {
+    const SunRefraction::Disc disc = SunRefraction::refractDisc(
+      radius, altitude, refractivity, asin(clamp(mu, -1.0f, 1.0f)), args.sunAngularRadius);
 
-  const vec3 planetCenter = getPlanetCenter(args);
-  const vec3 rayOrigin = vec3(0.0f, altitude, 0.0f);
-
-  // Construct ray direction from cosine of zenith angle
-  const float sinZenith = sqrt(max(0.0f, 1.0f - viewZenithCosAngle * viewZenithCosAngle));
-  const vec3 rayDir = normalize(vec3(sinZenith, viewZenithCosAngle, 0.0f));
-
-  // Intersect with top of atmosphere
-  float t0;
-  float t1;
-  if (!intersectSphere(rayOrigin, rayDir, planetCenter, args.atmosphereRadius, t0, t1)) {
-    return vec3(1.0f);  // No atmosphere intersection
+    // Resolved disc pixels use RGB directly, so keep it continuous across the tangent.
+    projectedArea = SunRefraction::projectedArea(disc.elevation - disc.horizon, args.sunAngularRadius, disc.verticalScale);
+    mu = sin(max(disc.elevation, disc.horizon));
   }
 
-  const float tStart = max(0.0f, t0);
-  const float tEnd = t1;
-  if (tEnd <= tStart) {
-    return vec3(1.0f);
-  }
-
-  // Segments are shorter near the ray origin where the medium is densest.
-  const int numSamples = 40;
-  const float span = tEnd - tStart;
-  const float invSamples = 1.0f / float(numSamples);
-
+  // March the optical chord. Its signed coordinate starts negative when looking
+  // down, and the tangent is crossed without splitting the integration interval.
+  const float eye = SunRefraction::opticalHeight(radius, altitude, refractivity);
+  const float top = SunRefraction::opticalHeight(radius, args.atmosphereThickness, refractivity);
+  const float m = radius + eye;
+  const float start = m * mu;
+  const float span = sqrt(max(0.0f, start * start + (top - eye) * (m + radius + top))) - start;
+  const AerosolProfile::SolarMarch march = AerosolProfile::solarMarch(radius, eye, start, span, args.mieLayerOpticalTop);
   vec3 opticalDepth = vec3(0.0f);
   float segmentStart = 0.0f;
-
-  for (int i = 0; i < numSamples; ++i) {
-    const float segmentEnd = atmosphereStepFraction(float(i + 1) * invSamples);
-    const float dt = (segmentEnd - segmentStart) * span;
-    const float sampleT = tStart + (segmentStart + (segmentEnd - segmentStart) * 0.5f) * span;
+  int layerIndex = 0;
+  for (int i = 0; i < AerosolProfile::kSolarSteps + march.extraSteps; ++i)
+  {
+    const AerosolProfile::SolarStep step = AerosolProfile::nextStep(march, i, layerIndex);
+    layerIndex += step.layerStep;
+    const float segmentEnd = step.end;
+    const float du = (segmentEnd - segmentStart) * span;
+    const float t = (segmentStart + segmentEnd) * 0.5f * span;
     segmentStart = segmentEnd;
 
-    if (dt <= 0.0f) {
-      continue;
-    }
-
-    const vec3 samplePos = rayOrigin + rayDir * sampleT;
-    const float sampleAltitude = clamp(
-      length(samplePos - planetCenter) - args.planetRadius, 0.0f, args.atmosphereThickness);
-
-    opticalDepth += sampleAtmosphereMedium(sampleAltitude, args).extinction * dt;
+    const float delta = t * (2.0f * start + t);
+    const float height = eye + delta / (sqrt(m * m + delta) + m);
+    const SunRefraction::Sample point = SunRefraction::sampleChord(radius, height, refractivity);
+    opticalDepth += sampleAtmosphereMedium(point.altitude, args).extinction * (du * point.distanceScale);
   }
 
-  // Clamp optical depth to prevent numerical issues
-  opticalDepth = min(opticalDepth, vec3(1e3f));
-
-  return clamp(exp(-opticalDepth), vec3(0.0f), vec3(1.0f));
+  return vec4(exp(-min(opticalDepth, vec3(1e3f))), saturate(projectedArea));
 }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void main(uint2 threadId : SV_DispatchThreadID) {
+void main(uint2 threadId : SV_DispatchThreadID)
+{
   AtmosphereArgs args = atmosphereArgs;
 
-  if (threadId.x >= args.transmittanceLutWidth || threadId.y >= args.transmittanceLutHeight) {
+  if (threadId.x >= args.transmittanceLutWidth || threadId.y >= args.transmittanceLutHeight)
+  {
     return;
   }
 
@@ -104,6 +95,5 @@ void main(uint2 threadId : SV_DispatchThreadID) {
   float altitude;
   uvToTransmittanceLutParams(uv, args, viewZenithCosAngle, altitude);
 
-  vec3 transmittance = computeTransmittance(altitude, viewZenithCosAngle, args);
-  transmittanceLutOutput[threadId] = float4(transmittance, 1.0f);
+  transmittanceLutOutput[threadId] = computeTransmittance(altitude, viewZenithCosAngle, args);
 }

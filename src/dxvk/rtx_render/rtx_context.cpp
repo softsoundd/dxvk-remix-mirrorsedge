@@ -425,6 +425,15 @@ namespace dxvk {
     return lut.isValid() ? lut.view : nullptr;
   }
 
+  Rc<DxvkImageView> RtxContext::getSkyBackgroundView() const {
+    if (m_clouds) {
+      if (auto sky = m_clouds->getShadowedSkyView(); sky != nullptr) {
+        return sky;
+      }
+    }
+    return getAtmosphereSkyViewLutView();
+  }
+
   Rc<DxvkImageView> RtxContext::getAtmosphereSkyViewLutView() const {
     if (!m_atmosphere) {
       return nullptr;
@@ -848,12 +857,14 @@ namespace dxvk {
       m_submitContainsInjectRtx = true;
       m_cachedReflexFrameId = cachedReflexFrameId;
 
-      // Sync PA sun before prepareSceneData so Volume ReSTIR / NEE see it this frame.
+      // The light manager uploads the sun during scene preparation, before the sky LUTs are baked.
+      AtmosphereArgs atmosphereArgs = {};
       if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere) {
         if (!m_atmosphere) {
           m_atmosphere = std::make_unique<RtxAtmosphere>(m_device.ptr());
         }
-        m_atmosphere->syncDistantSunLight(*this, m_atmosphere->getAtmosphereArgs());
+        atmosphereArgs = RtxAtmosphere::buildAtmosphereArgsFromOptions(&getSceneManager().getCamera());
+        m_atmosphere->syncDistantSunLight(*this, atmosphereArgs);
       } else if (m_atmosphere) {
         m_atmosphere->dropDistantSunLight();
       }
@@ -881,7 +892,7 @@ namespace dxvk {
         getCommonObjects()->getTextureManager().prepareSamplerFeedback(this);
 
         // Generate ray tracing constant buffer
-        updateRaytraceArgsConstantBuffer(rtOutput, downscaledExtent, outputExtent);
+        updateRaytraceArgsConstantBuffer(rtOutput, downscaledExtent, outputExtent, atmosphereArgs);
 
         // Volumetric Lighting
         dispatchVolumetrics(rtOutput);
@@ -1500,7 +1511,8 @@ namespace dxvk {
   }
 
   void RtxContext::updateRaytraceArgsConstantBuffer(Resources::RaytracingOutput& rtOutput,
-                                                    const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent) {
+                                                    const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent,
+                                                    const AtmosphereArgs& atmosphereArgs) {
     ScopedCpuProfileZone();
     // Prepare shader arguments
     RaytraceArgs &constants = rtOutput.m_raytraceArgs;
@@ -1833,7 +1845,7 @@ namespace dxvk {
     constants.roughnessDemodulationOffset = m_common->metaDemodulate().demodulateRoughnessOffset();
     
     const RtxGlobalVolumetrics& globalVolumetrics = getCommonObjects()->metaGlobalVolumetrics();
-    constants.volumeArgs = globalVolumetrics.getVolumeArgs(cameraManager, getSceneManager().getFogState(), enablePortalVolumes);
+    constants.volumeArgs = globalVolumetrics.getVolumeArgs(cameraManager, getSceneManager().getFogState(), atmosphereArgs, enablePortalVolumes);
     constants.startInMediumMaterialIndex = getSceneManager().getStartInMediumMaterialIndex();
     OpaqueMaterialOptions::fillShaderParams(constants.opaqueMaterialArgs);
     TranslucentMaterialOptions::fillShaderParams(constants.translucentMaterialArgs);
@@ -1861,12 +1873,13 @@ namespace dxvk {
     constants.resolveOpaquenessThreshold = RtxOptions::resolveOpaquenessThreshold();
     constants.resolveStochasticAlphaBlendThreshold = m_common->metaComposite().stochasticAlphaBlendOpacityThreshold();
 
+    const SkyMode currentSkyMode = RtxOptions::skyMode();
     constants.skyBrightness = RtxOptions::skyBrightness();
-    constants.skyMode = static_cast<uint32_t>(RtxOptions::skyMode());
+    constants.skyMode = static_cast<uint32_t>(currentSkyMode);
 
     // Detect sky mode changes and clear rasterized sky targets when switching to physical atmosphere.
-    SkyMode currentSkyMode = RtxOptions::skyMode();
-    if (currentSkyMode != m_lastSkyMode) {
+    const bool skyModeChanged = currentSkyMode != m_lastSkyMode;
+    if (skyModeChanged) {
       if (currentSkyMode == SkyMode::PhysicalAtmosphere) {
         auto skyProbe = getResourceManager().getSkyProbe(this, m_skyColorFormat);
         auto skyMatte = getResourceManager().getSkyMatte(this, m_skyRtColorFormat);
@@ -1884,37 +1897,27 @@ namespace dxvk {
         if (skyMatte.view != nullptr) {
           DxvkContext::clearRenderTarget(skyMatte.view, VK_IMAGE_ASPECT_COLOR_BIT, clearValue);
         }
-      } else if (m_atmosphere) {
-        m_atmosphere->dropDistantSunLight();
       }
 
       m_lastSkyMode = currentSkyMode;
     }
 
-    // Update atmosphere parameters and LUTs in physical atmosphere mode.
-    if (RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere) {
-      if (!m_atmosphere) {
-        m_atmosphere = std::make_unique<RtxAtmosphere>(m_device.ptr());
-      }
-
+    bool mediumChanged = false;
+    const RtCamera& mainCamera = cameraManager.getMainCamera();
+    if (currentSkyMode == SkyMode::PhysicalAtmosphere) {
       m_atmosphere->initialize(this);
 
-      constants.atmosphereArgs = RtxAtmosphere::buildAtmosphereArgsFromOptions();
-      // The aerial perspective volume is fitted to the camera, so its basis has to be supplied
-      // before the LUTs are baked.
-      m_atmosphere->fillAerialPerspectiveArgs(constants.atmosphereArgs, cameraManager.getMainCamera());
+      // Scene preparation can correct the camera history after a portal crossing.
+      constants.atmosphereArgs = atmosphereArgs;
+      m_atmosphere->fillAerialPerspectiveArgs(constants.atmosphereArgs, mainCamera);
       constants.atmosphereArgs.aerialPerspectiveMissLinearViewZ = constants.primaryDirectNrd.missLinearViewZ;
 
-      m_atmosphere->computeLuts(this, constants.atmosphereArgs);
-      // A rebake or resize above drops the ray traced volume's history.
-      constants.atmosphereArgs.aerialPerspectiveHistoryValid = m_atmosphere->isAerialPerspectiveHistoryValid() ? 1u : 0u;
-      m_atmosphere->syncDistantSunLight(*this, constants.atmosphereArgs);
+      mediumChanged = m_atmosphere->computeLuts(this, constants.atmosphereArgs);
     }
 
     // The cloud layer's bakes read the atmosphere's LUTs, so they follow them.
-    constants.cloudArgs = m_clouds->update(*this, constants.atmosphereArgs, cameraManager.getMainCamera(), downscaledExtent, constants.debugView);
-    if (m_clouds->getHistoryReset()) {
-      // Shadow shafts can persist after a cloud layer disappears.
+    constants.cloudArgs = m_clouds->update(*this, constants.atmosphereArgs, mediumChanged, mainCamera, downscaledExtent, constants.debugView);
+    if (skyModeChanged || mainCamera.isCameraCut() || m_resetHistory || m_clouds->getHistoryReset()) {
       constants.atmosphereArgs.aerialPerspectiveHistoryValid = 0u;
     }
 
@@ -2061,7 +2064,7 @@ namespace dxvk {
 
     auto transmittanceLut = m_atmosphere->getTransmittanceLut();
     auto multiscatteringLut = m_atmosphere->getMultiscatteringLut();
-    auto skyViewLut = m_atmosphere->getSkyViewLut();
+    auto skyViewLut = getSkyBackgroundView();
 
     if (transmittanceLut.isValid()) {
       bindResourceView(BINDING_ATMOSPHERE_TRANSMITTANCE_LUT, transmittanceLut.view, nullptr);
@@ -2071,8 +2074,8 @@ namespace dxvk {
       bindResourceView(BINDING_ATMOSPHERE_MULTISCATTERING_LUT, multiscatteringLut.view, nullptr);
     }
 
-    if (skyViewLut.isValid()) {
-      bindResourceView(BINDING_ATMOSPHERE_SKY_VIEW_LUT, skyViewLut.view, nullptr);
+    if (skyViewLut != nullptr) {
+      bindResourceView(BINDING_ATMOSPHERE_SKY_VIEW_LUT, skyViewLut, nullptr);
     }
 
     auto aerosolPhaseLut = m_atmosphere->getAerosolPhaseLut();

@@ -32,6 +32,7 @@
 #include "dxvk_device.h"
 #include "dxvk_scoped_annotation.h"
 #include "rtx_render/rtx_shader_manager.h"
+#include "rtx/pass/atmosphere/atmosphere_refraction.h"
 #include "rtx/pass/sun_probe/sun_probe.h"
 
 #include <rtx_shaders/sun_probe.h>
@@ -158,14 +159,14 @@ namespace dxvk {
     m_state.pixel = Vector2((ndc.x * 0.5f + 0.5f) * width, (0.5f - ndc.y * 0.5f) * height);
     m_state.ndcAspect = Vector2(ndc.x * m_state.aspectRatio, ndc.y);
 
-    // A rectilinear projection stretches the disc by 1 / cos across the view and 1 / cos^2 along it. The image probe
-    // samples a circle of the narrower radius, and keeps its annulus clear of the wider one.
+    // Bloom, flare and the image probe use an equal-area circle. Keep the annulus clear
+    // of the uncompressed diameter, including the projection's 1 / cos^2 radial stretch.
     const float cosOffAxis = std::clamp(dot(camera.getDirection(), sunDirection), 1e-3f, 1.0f);
     const float pixelsPerTangent = 0.5f * height / std::max(m_state.tanHalfFovY, 1e-6f);
     m_state.cosOffAxis = cosOffAxis;
-    m_state.angularRadius = args.sunAngularRadius;
-    m_state.discRadiusPixels = std::tan(args.sunAngularRadius) * pixelsPerTangent / cosOffAxis;
-    m_annulusInnerRadiusPixels = 1.3f * m_state.discRadiusPixels / cosOffAxis;
+    m_state.angularRadius = args.sunAngularRadius * std::sqrt(args.sunVerticalScale);
+    m_state.discRadiusPixels = std::tan(m_state.angularRadius) * pixelsPerTangent / cosOffAxis;
+    m_annulusInnerRadiusPixels = 1.3f * std::tan(args.sunAngularRadius) * pixelsPerTangent / (cosOffAxis * cosOffAxis);
 
     const float margin = m_state.discRadiusPixels;
     m_state.onScreen =
@@ -175,9 +176,12 @@ namespace dxvk {
       ? overlap(m_state.pixel.x, m_state.discRadiusPixels, width) * overlap(m_state.pixel.y, m_state.discRadiusPixels, height)
       : 0.0f;
 
-    // The illuminance the rendered disc carries: evalSunDisk's limb darkened radiance, clamped, over the disc.
+    // The total illuminance already excludes the hidden part of the disc.
+    // Only the visible area can contribute radiance up to the renderer's clamp.
     const float sinRadius = std::max(std::sin(args.sunAngularRadius), 1e-6f);
-    const float discSolidAngle = kPi * sinRadius * sinRadius;
+    const float clearance = std::asin(std::clamp(args.sunDirection.y, -1.0f, 1.0f)) - std::asin(args.horizonCosine);
+    const float area = SunRefraction::projectedArea(clearance, args.sunAngularRadius, args.sunVerticalScale);
+    const float discSolidAngle = kPi * sinRadius * sinRadius * std::max(area, 1e-7f);
     const float limb[3] = { args.sunLimbDarkeningExponent.x, args.sunLimbDarkeningExponent.y, args.sunLimbDarkeningExponent.z };
     const float total[3] = { illuminance.x, illuminance.y, illuminance.z };
     float rendered[3] = {};
@@ -243,10 +247,12 @@ namespace dxvk {
   void RtxSunProbe::dispatchRayTraced(RtxContext& ctx, const Resources::RaytracingOutput& rtOutput) {
     const RtCamera& camera = ctx.getSceneManager().getCamera();
     const Vector3 direction = normalize(m_sunDirection);
-    const Vector3 helper = std::abs(direction.y) < 0.9f ? Vector3(0.0f, 1.0f, 0.0f) : Vector3(1.0f, 0.0f, 0.0f);
+    const AtmosphereArgs& atmosphere = rtOutput.m_raytraceArgs.atmosphereArgs;
+    const Vector3 worldUp = atmosphere.isZUp ? Vector3(0.0f, 0.0f, 1.0f) : Vector3(0.0f, 1.0f, 0.0f);
+    const Vector3 helper = std::abs(dot(direction, worldUp)) < 0.9f ? worldUp : Vector3(1.0f, 0.0f, 0.0f);
     const Vector3 right = normalize(cross(helper, direction));
     const Vector3 up = cross(direction, right);
-    const float tanRadius = std::tan(m_state.angularRadius);
+    const float tanRadius = std::tan(atmosphere.sunAngularRadius);
     const float metersToWorld = RtxOptions::getMeterToWorldUnitScale();
 
     SunVisibilityArgs args = {};
@@ -255,7 +261,7 @@ namespace dxvk {
     args.sunDirection = direction;
     args.tMax = kRayLengthMeters * metersToWorld;
     args.discRight = right * tanRadius;
-    args.discUp = up * tanRadius;
+    args.discUp = up * (tanRadius * atmosphere.sunVerticalScale);
     args.limbDarkeningExponent = m_state.limbDarkeningExponent;
     args.flags = SUN_VISIBILITY_FLAG_CLOUDS | SUN_VISIBILITY_FLAG_FOG;
 
@@ -273,7 +279,7 @@ namespace dxvk {
     const VkExtent3D extent = color.image->info().extent;
 
     const float sinRadius = std::max(std::sin(atmosphereArgs.sunAngularRadius), 1e-6f);
-    const float discSolidAngle = kPi * sinRadius * sinRadius;
+    const float discSolidAngle = kPi * sinRadius * sinRadius * atmosphereArgs.sunVerticalScale;
     const Vector3 limb = m_state.limbDarkeningExponent;
 
     SunProbeArgs args = {};

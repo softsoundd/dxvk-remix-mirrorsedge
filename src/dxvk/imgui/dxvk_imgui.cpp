@@ -2378,6 +2378,9 @@ namespace dxvk {
       Vector3 mieScattering;       // km^-1, Manual aerosol model
       Vector3 mieAbsorption;       // km^-1, Manual aerosol model
       float mieAnisotropy;
+      float boundaryLayerHumidityChange = 0.0f;
+      float boundaryLayerTransitionKm = 0.25f;
+      float freeTroposphereAerosolFraction = 0.15f;
     };
 
     // Hillaire's Table 1 Earth, with the Mie absorption its implementation uses (see the option's note).
@@ -2411,6 +2414,13 @@ namespace dxvk {
         AtmosphereCoefficientMode::Manual, kEarthRayleigh, kEarthOzone, 25.0f, 15.0f,
         AtmosphereAerosolModel::Visibility, true, 8.0f, AtmosphereAerosolType::Urban, 80.0f, 1.0f,
         kEarthMieScattering, kEarthMieAbsorption, 0.8f },
+      { "City Inversion",
+        "A shallow layer of continental haze trapped beneath a 350 m inversion. Humidity rises from 70% at\n"
+        "sea level to 90% near the top, with 18 km ground visibility and clearer air above the layer.",
+        kEarthRadiusKm, 100.0f, 0.3f, kSunWhite,
+        AtmosphereCoefficientMode::Manual, kEarthRayleigh, kEarthOzone, 25.0f, 15.0f,
+        AtmosphereAerosolModel::Visibility, true, 18.0f, AtmosphereAerosolType::ContinentalAverage, 70.0f, 0.35f,
+        kEarthMieScattering, kEarthMieAbsorption, 0.8f, 20.0f, 0.1f, 0.05f },
       { "Mars",
         "A thin carbon dioxide atmosphere (Rayleigh scattering about 2% of Earth's) under suspended iron oxide\n"
         "dust that absorbs toward the blue, giving the butterscotch sky, and a sun 43% as strong as Earth's.\n"
@@ -2453,8 +2463,9 @@ namespace dxvk {
       RtxOptions::aerosolRelativeHumidityObject().setImmediately(preset.relativeHumidityPercent);
       RtxOptions::aerosolMiePhaseObject().setImmediately(true);
       RtxOptions::boundaryLayerHeightKmObject().setImmediately(preset.boundaryLayerHeightKm);
-      RtxOptions::boundaryLayerTransitionKmObject().setImmediately(0.25f);
-      RtxOptions::freeTroposphereAerosolFractionObject().setImmediately(0.15f);
+      RtxAtmosphere::boundaryLayerHumidityChangeObject().setImmediately(preset.boundaryLayerHumidityChange);
+      RtxOptions::boundaryLayerTransitionKmObject().setImmediately(preset.boundaryLayerTransitionKm);
+      RtxOptions::freeTroposphereAerosolFractionObject().setImmediately(preset.freeTroposphereAerosolFraction);
       RtxOptions::mieScatteringObject().setImmediately(preset.mieScattering);
       RtxOptions::mieAbsorptionObject().setImmediately(preset.mieAbsorption);
       RtxOptions::mieAnisotropyObject().setImmediately(preset.mieAnisotropy);
@@ -2820,7 +2831,10 @@ namespace dxvk {
           RemixGui::SetTooltipToLastWidgetOnHover("Strength of Sun");
 
           RemixGui::DragFloat("Sun Elevation", &RtxOptions::sunElevationObject(), 0.01f, -90.0f, 90.0f, "%.2f deg", sliderFlags);
-          RemixGui::SetTooltipToLastWidgetOnHover("Sun angle from horizon");
+          RemixGui::SetTooltipToLastWidgetOnHover("Geometric elevation above the horizontal in degrees, before atmospheric refraction.");
+
+          RemixGui::Checkbox("Sun Refraction", &RtxAtmosphere::sunRefractionObject());
+          RemixGui::SetTooltipToLastWidgetOnHover("Bend sunlight through the atmosphere. The low sun appears higher and flatter and sets later.\nDisable to use straight rays and the geometric horizon.");
 
           RemixGui::DragFloat("Sun Rotation", &RtxOptions::sunRotationObject(), 0.01f, 0.0f, 360.0f, "%.1f deg", sliderFlags);
           RemixGui::SetTooltipToLastWidgetOnHover("Rotation of sun around zenith");
@@ -2879,7 +2893,7 @@ namespace dxvk {
           }
 
           atmosphereAerosolModelCombo.getKey(&RtxOptions::aerosolModelObject());
-          RemixGui::SetTooltipToLastWidgetOnHover("Manual: ground level Mie coefficients from Advanced Atmosphere Parameters, thinning out exponentially with height.\nAerosol Type: a real world aerosol type sets how much haze there typically is, its colour, absorption and phase,\nand it sits in a well mixed boundary layer. This is what makes distant city blocks actually haze over.");
+          RemixGui::SetTooltipToLastWidgetOnHover("Manual uses ground level Mie coefficients from Advanced Atmosphere Parameters with an exponential falloff.\nAerosol Type uses a boundary layer with adjustable height and humidity, and a real world aerosol mixture\nto set the amount of haze, its colour, absorption and phase.");
 
           if (RtxOptions::aerosolModel() == AtmosphereAerosolModel::Visibility) {
             ImGui::Indent();
@@ -2890,7 +2904,13 @@ namespace dxvk {
             if (RtxOptions::aerosolType() != AtmosphereAerosolType::Custom) {
               ImGui::Indent();
               RemixGui::DragFloat("Relative Humidity", &RtxOptions::aerosolRelativeHumidityObject(), 0.5f, 0.0f, 99.0f, "%.0f %%", sliderFlags);
-              RemixGui::SetTooltipToLastWidgetOnHover("Humidity the haze particles sit in. Water soluble particles swell as it rises, which thickens the haze\n(unless the visibility is overridden), brightens it, whitens its colour and pulls its scattering forward.");
+              RemixGui::SetTooltipToLastWidgetOnHover("Ground level humidity. Water soluble particles swell as it rises, which thickens the haze\n(unless the visibility is overridden), brightens it, whitens its colour and pulls its scattering forward.");
+
+              RemixGui::DragFloat("Humidity Change with Height", &RtxAtmosphere::boundaryLayerHumidityChangeObject(), 0.5f, -99.0f, 99.0f, "%+.1f pp", sliderFlags);
+              RemixGui::SetTooltipToLastWidgetOnHover("Change in relative humidity from the ground to the layer top in percentage points.\nPositive values thicken haze near the top. Negative values keep it closer to the ground.\nZero keeps the humidity uniform. Ground visibility stays the same.");
+              if (RtxAtmosphere::boundaryLayerHumidityChange() != 0.0f) {
+                ImGui::Text("Humidity at layer top %.1f %%", RtxAtmosphere::boundaryLayerTopHumidity());
+              }
 
               RemixGui::Checkbox("Override Visibility", &RtxOptions::visibilityOverrideObject());
               RemixGui::SetTooltipToLastWidgetOnHover("Set the amount of haze from a visibility instead of the aerosol type's typical concentration.");
@@ -2944,10 +2964,11 @@ namespace dxvk {
             }
 
             RemixGui::DragFloat("Boundary Layer Height", &RtxOptions::boundaryLayerHeightKmObject(), 0.01f, 0.05f, 5.0f, "%.2f km", sliderFlags);
-            RemixGui::SetTooltipToLastWidgetOnHover("Height of the well mixed layer that holds the aerosol at constant density. 1-2 km on a sunny day; a thin\nlayer under an inversion is a few hundred meters.");
+            RemixGui::SetTooltipToLastWidgetOnHover("Height of the aerosol layer above sea level. Typically 1-2 km on a sunny day or a few hundred meters\nunder a low inversion. Compare with the camera altitude to see whether you are inside the haze.");
             RemixGui::DragFloat("Boundary Layer Top Softness", &RtxOptions::boundaryLayerTransitionKmObject(), 0.01f, 0.01f, 2.0f, "%.2f km", sliderFlags);
+            RemixGui::SetTooltipToLastWidgetOnHover("Half-width of the transition into clearer air. Limited to the layer height to preserve ground visibility.");
             RemixGui::DragFloat("Free Troposphere Fraction", &RtxOptions::freeTroposphereAerosolFractionObject(), 0.01f, 0.0f, 1.0f, "%.2f", sliderFlags);
-            RemixGui::SetTooltipToLastWidgetOnHover("Aerosol concentration just above the boundary layer relative to inside it, decaying exponentially above.");
+            RemixGui::SetTooltipToLastWidgetOnHover("Aerosol concentration just above the boundary layer relative to the ground, decaying exponentially above.");
             ImGui::Unindent();
           }
 

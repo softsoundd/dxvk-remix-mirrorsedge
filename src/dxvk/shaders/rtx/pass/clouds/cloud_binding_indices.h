@@ -107,3 +107,6 @@
 // The glossy pass reads its history from a frame ago and writes this frame's.
 #define CLOUD_BINDING_GLOSSY_HISTORY             56
 #define CLOUD_BINDING_GLOSSY_HISTORY_OUTPUT      57
+
+// Fraction of sky radiance lost to cloud shadows in the air along each direction.
+#define CLOUD_BINDING_SKY_SHADOW                 58

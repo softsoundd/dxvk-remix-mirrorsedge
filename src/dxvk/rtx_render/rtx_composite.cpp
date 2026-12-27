@@ -444,7 +444,7 @@ namespace dxvk {
     const Rc<DxvkImageView> cloudLayer = ctx->getClouds().getLayerView();
     ctx->bindResourceView(COMPOSITE_CLOUD_LAYER_INPUT, cloudLayer, nullptr);
     ctx->bindResourceView(COMPOSITE_CLOUD_REFLECTION_INPUT, ctx->getClouds().getReflectionView(), nullptr);
-    ctx->bindResourceView(COMPOSITE_ATMOSPHERE_SKY_VIEW_INPUT, ctx->getAtmosphereSkyViewLutView(), nullptr);
+    ctx->bindResourceView(COMPOSITE_ATMOSPHERE_SKY_VIEW_INPUT, ctx->getSkyBackgroundView(), nullptr);
 
     compositeArgs.camera = sceneManager.getCamera().getShaderConstants();
     compositeArgs.frameIdx = frameIdx;

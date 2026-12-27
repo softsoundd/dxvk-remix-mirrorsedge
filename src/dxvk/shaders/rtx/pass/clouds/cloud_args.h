@@ -50,8 +50,7 @@
 // density).
 #define CLOUD_SUN_GRID_MIP_COUNT 4
 
-// Aerial perspective between the camera and any distance along any direction: the sky-view LUT's
-// parameterisation with logarithmically spaced distance slices.
+// Cloud aerial perspective uses the dome's directions and logarithmic distance slices.
 #define CLOUD_SKY_AP_LUT_WIDTH 128
 #define CLOUD_SKY_AP_LUT_HEIGHT 64
 #define CLOUD_SKY_AP_LUT_DEPTH 48
@@ -233,6 +232,12 @@ struct CloudArgs {
   float upperRiseStepKm;
   float upperTruncatedAsymmetry;
 };
+
+inline bool cloudSkyShadowsEnabled(CloudArgs cloud)
+{
+  const uint flags = CLOUD_FLAG_FOG_SHADOWS | CLOUD_FLAG_SKY_AERIAL_PERSPECTIVE;
+  return cloud.enabled && (cloud.flags & flags) == flags && cloud.shadowStrength > 0.0f;
+}
 
 // A pinned field can still contain shapes when live coverage drops to zero.
 inline bool cloudPrimaryEmpty(CloudArgs cloud)

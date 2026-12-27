@@ -28,7 +28,7 @@
 // broken deck) where the sun grid or the far field shadow map covers it.
 
 #include "rtx/pass/clouds/cloud_binding_indices.h"
-#include "rtx/pass/clouds/cloud_common.slangh"
+#include "rtx/pass/clouds/cloud_sky_shadow.slangh"
 
 layout(binding = CLOUD_BINDING_CONSTANTS)
 ConstantBuffer<CloudConstants> constants;
@@ -51,6 +51,12 @@ Texture2D multiscatteringLut;
 layout(binding = CLOUD_BINDING_AEROSOL_PHASE_LUT)
 Texture2D aerosolPhaseLut;
 
+layout(binding = CLOUD_BINDING_SKY_VIEW_LUT)
+Texture2D clearSky;
+
+layout(binding = CLOUD_BINDING_SKY_SHADOW, rgba16f)
+RWTexture2D<float4> skyShadowOutput;
+
 layout(binding = CLOUD_BINDING_BAKE_OUTPUT, rgba16f)
 RWTexture3D<float4> inScatterOutput;
 
@@ -71,7 +77,6 @@ void main(uint3 threadId : SV_DispatchThreadID) {
 
   const CloudArgs cloud = constants.cloud;
   const AtmosphereArgs atmosphere = constants.atmosphere;
-  const AtmosphereArgs medium = aerialPerspectiveMediumArgs(atmosphere);
 
   const vec2 uv = (vec2(lutTexel) + 0.5f) / vec2(CLOUD_SKY_AP_LUT_WIDTH, CLOUD_SKY_AP_LUT_HEIGHT);
   const vec3 direction = cloudSkyUvToDirection(uv);
@@ -84,9 +89,10 @@ void main(uint3 threadId : SV_DispatchThreadID) {
   const float cosTheta = dot(direction, sunDir);
   const float phaseR = rayleighPhase(cosTheta, atmosphere.rayleighPhaseGamma);
   const vec3 phaseM = miePhase(cosTheta, atmosphere, aerosolPhaseLut);
-  const bool cloudShadows = cloud.enabled && (cloud.flags & CLOUD_FLAG_FOG_SHADOWS) != 0;
+  const bool cloudShadows = cloudSkyShadowsEnabled(cloud);
 
   vec3 inScatter = vec3(0.0f);
+  vec3 blocked = vec3(0.0f);
   vec3 transmittance = vec3(1.0f);
   float t = marchable ? segment.t0 : 0.0f;
 
@@ -99,8 +105,9 @@ void main(uint3 threadId : SV_DispatchThreadID) {
       for (int i = 0; i < steps; ++i) {
         const float ts = t + (float(i) + 0.5f) * dt;
         const vec3 samplePosition = origin + direction * ts;
-        vec3 sunShadowing = evalSunShadowing(samplePosition, sunDir, transmittanceLut, atmosphere);
+        const vec3 sunShadowing = evalSunShadowing(samplePosition, sunDir, transmittanceLut, atmosphere);
 
+        float beamVisibility = 1.0f;
         if (cloudShadows && any(sunShadowing > vec3(0.0f))) {
           const vec3 positionKm = vec3(
             cloud.cameraPositionKm.x + direction.x * ts,
@@ -108,14 +115,18 @@ void main(uint3 threadId : SV_DispatchThreadID) {
             cloud.cameraPositionKm.z + direction.z * ts);
           const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDir,
             cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius, false, atmosphere.sunAngularRadius);
-          sunShadowing *= lerp(1.0f, beam, saturate(cloud.shadowStrength));
+          beamVisibility = lerp(1.0f, beam, saturate(cloud.shadowStrength));
         }
 
         vec3 stepTransmittance;
-        const vec3 contribution = transmittance * integrateAtmosphereStep(
-          samplePosition, direction, dt, sunDir, phaseR, phaseM, sunShadowing, vec3(1.0f), medium, multiscatteringLut, stepTransmittance);
-        if (all(isfinite(contribution))) {
+        vec3 stepBlocked;
+        const vec3 contribution = transmittance * integrateAtmosphereStepWithShadow(
+          samplePosition, direction, dt, sunDir, phaseR, phaseM, sunShadowing, vec3(1.0f), atmosphere,
+          multiscatteringLut, beamVisibility, stepBlocked, stepTransmittance);
+        if (all(isfinite(contribution)) && all(isfinite(stepBlocked)))
+        {
           inScatter += contribution;
+          blocked += transmittance * stepBlocked;
         }
         transmittance *= stepTransmittance;
       }
@@ -125,5 +136,11 @@ void main(uint3 threadId : SV_DispatchThreadID) {
     const uint3 texel = uint3(lutTexel, slice);
     inScatterOutput[texel] = vec4(inScatter, 0.0f);
     transmittanceOutput[texel] = vec4(transmittance, 0.0f);
+  }
+
+  if (cloudShadows)
+  {
+    const vec3 sky = sampleSkyViewLutRadiance(clearSky, direction, atmosphere, false);
+    skyShadowOutput[lutTexel] = vec4(cloudSkyShadowFraction(sky, inScatter, blocked), 0.0f);
   }
 }

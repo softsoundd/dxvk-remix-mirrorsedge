@@ -34,6 +34,8 @@
 #include "../../util/util_color.h"
 #include "rtx/pass/common_binding_indices.h"
 #include "rtx/pass/atmosphere/aerial_perspective_binding_indices.h"
+#include "rtx/pass/atmosphere/atmosphere_aerosol.h"
+#include "rtx/pass/atmosphere/atmosphere_refraction.h"
 #include <rtx_shaders/transmittance_lut.h>
 #include <rtx_shaders/multiscattering_lut.h>
 #include <rtx_shaders/sky_view_lut.h>
@@ -141,6 +143,7 @@ namespace dxvk {
         TEXTURE3D(AERIAL_PERSPECTIVE_BINDING_PREV_LUT_INPUT)
         TEXTURE2D(AERIAL_PERSPECTIVE_BINDING_TILE_DEPTH_INPUT)
         TEXTURE2D(AERIAL_PERSPECTIVE_BINDING_PREV_TILE_DEPTH_INPUT)
+        TEXTURE2D(AERIAL_PERSPECTIVE_BINDING_CLEAR_SKY_INPUT)
         RW_TEXTURE3D(AERIAL_PERSPECTIVE_BINDING_LUT_OUTPUT)
       END_PARAMETER()
     };
@@ -176,101 +179,113 @@ namespace dxvk {
       return std::exp(-std::max(altitudeKm, 0.0f) / std::max(scaleHeight, 1e-3f));
     }
 
-    // CPU counterpart of mieDensity() in atmosphere_common.slangh.
-    float atmMieDensity(const AtmosphereArgs& a, float altitudeKm) {
-      if (a.mieBoundaryLayerHeight <= 0.0f) {
-        return atmExponentialDensity(altitudeKm, a.mieScaleHeight);
-      }
+    // Match the sky-view camera's minimum altitude in atmosphere_common.slangh.
+    constexpr float kPlanetRadiusOffset = 0.01f;
 
-      const float aboveTop = altitudeKm - a.mieBoundaryLayerHeight;
-      const float tail = a.mieBoundaryLayerTailScale * atmExponentialDensity(aboveTop, a.mieScaleHeight);
-      const float transitionWidth = std::max(a.mieBoundaryLayerTransition, 1e-3f);
-      const float t = atmSmoothstep(-transitionWidth, transitionWidth, aboveTop);
-
-      return 1.0f + (tail - 1.0f) * t;
-    }
-
-    // Ray-sphere roots for a unit length direction, sorted. Returns false when the ray misses.
-    bool atmIntersectSphere(
-      const Vector3& origin, const Vector3& direction, const Vector3& center, float radius,
-      float& outNear, float& outFar) {
-      const Vector3 oc = origin - center;
-      const float b = 2.0f * dot(oc, direction);
-      const float c = dot(oc, oc) - radius * radius;
-      const float discriminant = b * b - 4.0f * c;
-
-      if (discriminant < 0.0f) {
-        return false;
-      }
-
-      const float sqrtDiscriminant = std::sqrt(discriminant);
-      outNear = (-b - sqrtDiscriminant) * 0.5f;
-      outFar = (-b + sqrtDiscriminant) * 0.5f;
-
-      return true;
-    }
-
-    // CPU counterpart of the transmittance LUT bake (transmittance_lut.comp.slang), so the CPU-side
-    // sun light and the GPU sky agree. Zero once the planet occludes the sun. dirYUp must be unit length.
-    Vector3 atmTransmittanceYUp(const AtmosphereArgs& a, const Vector3& dirYUp, float altitudeKm = 0.0f) {
-      const Vector3 planetCenter(0.0f, -a.planetRadius, 0.0f);
-      const Vector3 origin(0.0f, std::max(altitudeKm, 0.0f), 0.0f);
-
-      float tNear, tFar;
-
-      // Any intersection ahead of the origin means the sun is below the local horizon. The radius is
-      // nudged inward so a sample sitting exactly on the ground is not self shadowed.
-      if (atmIntersectSphere(origin, dirYUp, planetCenter, a.planetRadius * (1.0f - 1e-5f), tNear, tFar)
-          && tFar >= 0.0f) {
-        return Vector3(0.0f, 0.0f, 0.0f);
-      }
-
-      // March to the top of the atmosphere along the sun direction.
-      if (!atmIntersectSphere(origin, dirYUp, planetCenter, a.atmosphereRadius, tNear, tFar) || tFar <= 0.0f) {
+    // Matches the transmittance bake for rays that clear the planet.
+    Vector3 atmTransmittance(const AtmosphereArgs& a, float altitudeKm, float zenithCosine) {
+      const float eye = SunRefraction::opticalHeight(a.planetRadius, altitudeKm, a.airRefractivity);
+      const float top = SunRefraction::opticalHeight(a.planetRadius, a.atmosphereThickness, a.airRefractivity);
+      const float radius = a.planetRadius + eye;
+      const float b = radius * zenithCosine;
+      const float c = (eye - top) * (radius + a.planetRadius + top);
+      const float discriminant = b * b - c;
+      if (discriminant <= 0.0f) {
         return Vector3(1.0f, 1.0f, 1.0f);
       }
 
-      const float tEnd = tFar;
+      const float root = std::sqrt(discriminant);
+      const float tStart = std::max(0.0f, -b - root);
+      const float span = -b + root - tStart;
+      if (span <= 0.0f) {
+        return Vector3(1.0f, 1.0f, 1.0f);
+      }
 
-      // Matches the shader's power distributed steps: short near the origin where the air is densest.
-      constexpr int kSteps = 40;
-      constexpr float kStepExponent = 2.0f;
-      Vector3 opticalDepth(0.0f, 0.0f, 0.0f);
+      // For an observer outside the atmosphere the march starts at the upper shell.
+      const auto march = AerosolProfile::solarMarch(a.planetRadius, tStart > 0.0f ? top : eye,
+        b + tStart, span, a.mieLayerOpticalTop);
+      const vec3 mieExtinction = a.mieScattering + a.mieAbsorption;
+      const vec3 mieExtinctionChange = a.mieScatteringChange + a.mieAbsorptionChange;
+      vec3 opticalDepth(0.0f, 0.0f, 0.0f);
       float segmentStart = 0.0f;
+      int layerIndex = 0;
 
-      for (int i = 0; i < kSteps; ++i) {
-        const float segmentEnd = std::pow(float(i + 1) / float(kSteps), kStepExponent);
-        const float dt = (segmentEnd - segmentStart) * tEnd;
-        const float t = (segmentStart + (segmentEnd - segmentStart) * 0.5f) * tEnd;
+      for (int i = 0; i < AerosolProfile::kSolarSteps + march.extraSteps; ++i) {
+        const auto step = AerosolProfile::nextStep(march, i, layerIndex);
+        layerIndex += step.layerStep;
+        const float segmentEnd = step.end;
+        const float du = (segmentEnd - segmentStart) * span;
+        const float t = tStart + (segmentStart + (segmentEnd - segmentStart) * 0.5f) * span;
         segmentStart = segmentEnd;
 
-        if (dt <= 0.0f) {
+        if (du <= 0.0f) {
           continue;
         }
 
-        const Vector3 samplePos = origin + dirYUp * t;
-        const float h = std::min(
-          std::max(length(samplePos - planetCenter) - a.planetRadius, 0.0f), a.atmosphereThickness);
+        // Rationalise the change in altitude to preserve shallow rays near the horizon.
+        const float delta = t * (2.0f * b + t);
+        const float height = eye + delta / (std::sqrt(radius * radius + delta) + radius);
+        const auto sample = SunRefraction::sampleChord(a.planetRadius, height, a.airRefractivity);
+        const float h = std::min(sample.altitude, a.atmosphereThickness);
+        const float dt = du * sample.distanceScale;
 
         const float densityR = atmExponentialDensity(h, a.rayleighScaleHeight);
-        const float densityM = atmMieDensity(a, h);
+        const auto aerosol = AerosolProfile::evaluate(h, a.mieScaleHeight, a.mieBoundaryLayerHeight,
+          a.mieBoundaryLayerTransition, a.mieBoundaryLayerTailScale, a.mieHumidityInvHeight);
         const float densityO3 = atmOzoneDensity(a, h);
 
-        opticalDepth.x += (a.rayleighScattering.x * densityR
-                        + (a.mieScattering.x + a.mieAbsorption.x) * densityM
-                        + a.ozoneAbsorption.x * densityO3) * dt;
-        opticalDepth.y += (a.rayleighScattering.y * densityR
-                        + (a.mieScattering.y + a.mieAbsorption.y) * densityM
-                        + a.ozoneAbsorption.y * densityO3) * dt;
-        opticalDepth.z += (a.rayleighScattering.z * densityR
-                        + (a.mieScattering.z + a.mieAbsorption.z) * densityM
-                        + a.ozoneAbsorption.z * densityO3) * dt;
+        const vec3 extinction = a.rayleighScattering * densityR + mieExtinction * aerosol.density
+                              + mieExtinctionChange * aerosol.humidity + a.ozoneAbsorption * densityO3;
+        opticalDepth = opticalDepth + extinction * dt;
       }
 
       return Vector3(
         std::exp(-std::min(opticalDepth.x, 1e3f)),
         std::exp(-std::min(opticalDepth.y, 1e3f)),
         std::exp(-std::min(opticalDepth.z, 1e3f)));
+    }
+
+    Vector3 atmSunTransmittance(const AtmosphereArgs& a) {
+      const float altitudeKm = std::max(a.viewAltitude, kPlanetRadiusOffset);
+      const float elevation = std::asin(std::clamp(a.sunDirection.y, -1.0f, 1.0f));
+      const float clearance = elevation - std::asin(a.horizonCosine);
+      const float radius = std::max(a.sunAngularRadius, 0.0f) * a.sunVerticalScale;
+      if (clearance <= -radius) {
+        return Vector3(0.0f, 0.0f, 0.0f);
+      }
+      if (clearance >= 2.0f * radius) {
+        return atmTransmittance(a, altitudeKm, a.sunDirection.y) * a.sunVerticalScale;
+      }
+
+      // Integrate horizontal strips from the top of the disc to the planet's limb.
+      // With y = cos(angle), the strip width and dy each contribute a sine.
+      // Limb darkening adds the channel's exponent to this power.
+      const auto weight = [&](float angle) {
+        const float s = std::sin(angle);
+        return Vector3(
+          std::pow(s, 2.0f + a.sunLimbDarkeningExponent.x),
+          std::pow(s, 2.0f + a.sunLimbDarkeningExponent.y),
+          std::pow(s, 2.0f + a.sunLimbDarkeningExponent.z));
+      };
+
+      // Collapse the samples onto the centre once the entire disc clears the limb.
+      const float visibleArc = std::acos(std::clamp(-clearance / radius, -1.0f, 1.0f));
+      const float hiddenArc = kAtmPi - visibleArc;
+      const float sampleRadius = radius * (1.0f - atmSmoothstep(radius, 2.0f * radius, clearance));
+      constexpr int kStrips = 6;
+      Vector3 visible(0.0f, 0.0f, 0.0f);
+      Vector3 full(0.0f, 0.0f, 0.0f);
+      for (int i = 0; i < kStrips; ++i) {
+        const float u = (float(i) + 0.5f) / float(kStrips);
+        const float angle = u * visibleArc;
+        const float zenithCosine = std::sin(elevation + sampleRadius * std::cos(angle));
+        const Vector3 strip = weight(angle) * visibleArc;
+        visible += strip * atmTransmittance(a, altitudeKm, zenithCosine);
+
+        // Mirror the hidden cap to use the same quadrature on both sides of the horizon.
+        full += strip + weight(u * hiddenArc) * hiddenArc;
+      }
+      return (visible / full) * a.sunVerticalScale;
     }
 
     // The OPAC tables follow the enum order; Custom is the one type without an entry.
@@ -528,19 +543,34 @@ namespace dxvk {
       }
 
       args.mieBoundaryLayerHeight = RtxOptions::boundaryLayerHeightKm();
-      args.mieBoundaryLayerTransition = RtxOptions::boundaryLayerTransitionKm();
+      // Keep the bottom of the blend above sea level so the visibility still holds at the ground.
+      args.mieBoundaryLayerTransition = std::min(RtxOptions::boundaryLayerTransitionKm(), args.mieBoundaryLayerHeight);
       args.mieBoundaryLayerTailScale = RtxOptions::freeTroposphereAerosolFraction();
+      const float top = std::min(args.mieBoundaryLayerHeight + args.mieBoundaryLayerTransition, args.atmosphereThickness);
+      args.mieLayerOpticalTop = SunRefraction::opticalHeight(args.planetRadius, top, args.airRefractivity);
+
+      // A visibility override changes particle abundance at both humidities by the same factor.
+      // Keep the phase function at ground humidity so the march still needs only one angular lookup.
+      const float capHumidity = RtxAtmosphere::boundaryLayerTopHumidity();
+      if (optics.tabulated && capHumidity != relativeHumidity) {
+        const auto cap = RtxAtmosphere::getAerosolOptics(type, capHumidity);
+        const Vector3 extinction = cap.extinctionRatio * (aerosolExtinction550 * cap.extinction550 / optics.extinction550);
+        const Vector3 scattering = atmMul(extinction, cap.singleScatteringAlbedo);
+        args.mieScatteringChange = vec3(scattering) - args.mieScattering;
+        args.mieAbsorptionChange = vec3(extinction - scattering) - args.mieAbsorption;
+        args.mieHumidityInvHeight = (capHumidity > relativeHumidity ? 1.0f : -1.0f) / args.mieBoundaryLayerHeight;
+      }
     }
 
-    // The sun, its colour and the viewpoint only reach the sky-view LUT; the transmittance and multiple
-    // scattering LUTs depend on the medium alone.
+    // The multiple scattering bake uses the sun's angular radius at the planet's limb.
+    // The sun's direction and colour only affect the sky view.
     AtmosphereArgs clearSkyViewOnlyFields(AtmosphereArgs args) {
       args.sunDirection = vec3(0.0f, 0.0f, 0.0f);
+      args.sunVerticalScale = 0.0f;
       args.sunIlluminance = vec3(0.0f, 0.0f, 0.0f);
       args.sunRayBrightness = 0.0f;
       args.sunDiscEnabled = 0;
       args.viewAltitude = 0.0f;
-      args.sunAngularRadius = 0.0f;
       args.sunDiscIlluminance = vec3(0.0f, 0.0f, 0.0f);
       args.sunIlluminanceAerosol = vec3(0.0f, 0.0f, 0.0f);
       args.skyViewStepCount = 0;
@@ -574,20 +604,15 @@ void RtxAtmosphere::initialize(Rc<DxvkContext> ctx) {
   m_lutsNeedRecompute = true;
 }
 
-AtmosphereArgs RtxAtmosphere::buildAtmosphereArgsFromOptions() {
+AtmosphereArgs RtxAtmosphere::buildAtmosphereArgsFromOptions(const RtCamera* camera) {
   AtmosphereArgs args = {};
 
-  constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
-  float azimuthRad = RtxOptions::sunRotation() * kDegToRad; // Mapped to Rotation
-  float elevationRad = RtxOptions::sunElevation() * kDegToRad;
-  
-  // Y-up, the space the LUTs are generated in.
-  args.sunDirection.x = std::cos(elevationRad) * std::sin(azimuthRad);
-  args.sunDirection.y = std::sin(elevationRad);
-  args.sunDirection.z = std::cos(elevationRad) * std::cos(azimuthRad);
-
+  constexpr float kDegToRad = kAtmPi / 180.0f;
   args.planetRadius = RtxOptions::planetRadius();
   args.atmosphereThickness = RtxOptions::atmosphereThickness();
+  args.airRefractivity = sunRefraction()
+    ? SunRefraction::groundRefractivity(args.planetRadius, RtxOptions::airDensity())
+    : 0.0f;
 
   const bool physicalCoefficients = RtxOptions::coefficientMode() == AtmosphereCoefficientMode::Physical;
   const SpectralCalibration& spectral = getSpectralCalibration();
@@ -625,7 +650,7 @@ AtmosphereArgs RtxAtmosphere::buildAtmosphereArgsFromOptions() {
 
   args.sunDiscEnabled = RtxOptions::sunDisc() ? 1u : 0u;
 
-  // View Altitude (converted m to km). fillAerialPerspectiveArgs() adds the camera height when enabled.
+  // Camera tracking adds height relative to the configured ground level.
   args.viewAltitude = RtxOptions::altitude() * 0.001f;
   args.aerialPerspectiveViewAltitude = args.viewAltitude;
 
@@ -663,7 +688,31 @@ AtmosphereArgs RtxAtmosphere::buildAtmosphereArgsFromOptions() {
   args.aerialPerspectiveStartDistance =
     std::max(volumetricsHandoffMeters, RtxOptions::aerialPerspectiveStartDistanceMeters()) * worldUnitsPerMeter;
 
+  if (camera && RtxOptions::altitudeFollowsCamera()) {
+    const Vector3 position = camera->getPosition();
+    const float cameraHeight = RtxOptions::zUp() ? position.z : position.y;
+    const float heightKm = (cameraHeight - RtxOptions::groundLevelWorldHeight()) / std::max(args.worldUnitsPerKilometer, 1e-6f);
+    const float exactAltitude = std::max(args.viewAltitude + heightKm, 0.0f);
+
+    // The sky and the injected sun share a quantised altitude to avoid a rebake on every stair.
+    args.aerialPerspectiveViewAltitude = exactAltitude;
+    args.viewAltitude = std::floor(exactAltitude / kBakeAltitudeQuantumKm + 0.5f) * kBakeAltitudeQuantumKm;
+  }
+
+  const float elevation = RtxOptions::sunElevation() * kDegToRad;
+  const float azimuth = RtxOptions::sunRotation() * kDegToRad;
+  const auto disc = SunRefraction::refractDisc(args.planetRadius, std::max(args.viewAltitude, kPlanetRadiusOffset),
+                                               args.airRefractivity, elevation, args.sunAngularRadius);
+  args.sunDirection = vec3(std::cos(disc.elevation) * std::sin(azimuth), std::sin(disc.elevation),
+                           std::cos(disc.elevation) * std::cos(azimuth));
+  args.sunVerticalScale = disc.verticalScale;
+  args.horizonCosine = std::sin(disc.horizon);
+  args.sunCosineOffset = args.sunDirection.y - std::sin(elevation);
   return args;
+}
+
+float RtxAtmosphere::boundaryLayerTopHumidity() {
+  return std::clamp(RtxOptions::aerosolRelativeHumidity() + boundaryLayerHumidityChange(), 0.0f, 99.0f);
 }
 
 void RtxAtmosphere::fillAerialPerspectiveArgs(AtmosphereArgs& args, const RtCamera& camera) const {
@@ -688,18 +737,7 @@ void RtxAtmosphere::fillAerialPerspectiveArgs(AtmosphereArgs& args, const RtCame
   args.prevCameraRight = prevRight * tanHalfFovX;
   args.prevCameraUp = prevUp * tanHalfFovY;
 
-  args.aerialPerspectiveHistoryValid = m_aerialPerspectiveHistoryValid ? 1u : 0u;
   args.aerialPerspectiveFrameIndex = m_aerialPerspectiveFrameIndex;
-
-  if (RtxOptions::altitudeFollowsCamera()) {
-    const float cameraHeight = RtxOptions::zUp() ? args.cameraPosition.z : args.cameraPosition.y;
-    const float heightKm = (cameraHeight - RtxOptions::groundLevelWorldHeight()) / std::max(args.worldUnitsPerKilometer, 1e-6f);
-    const float exactAltitude = std::max(RtxOptions::altitude() * 0.001f + heightKm, 0.0f);
-
-    args.aerialPerspectiveViewAltitude = exactAltitude;
-    // Quantised so the baked sky LUTs do not rebake on every step of a staircase.
-    args.viewAltitude = std::floor(exactAltitude / kBakeAltitudeQuantumKm + 0.5f) * kBakeAltitudeQuantumKm;
-  }
 }
 
 float RtxAtmosphere::computeEffectiveVisibilityKm(const AtmosphereArgs& args) {
@@ -763,7 +801,6 @@ bool RtxAtmosphere::needsSkyViewRecompute(const AtmosphereArgs& args) const {
     return true;
   }
 
-  // Only the camera independent prefix matters here; see kBakeInvariantArgsSize.
   return memcmp(&args, &m_cachedArgs, kBakeInvariantArgsSize) != 0;
 }
 
@@ -987,20 +1024,17 @@ void RtxAtmosphere::ensureAerialPerspectiveLuts(Rc<DxvkContext> ctx, const Atmos
   m_aerialPerspectiveHistoryValid = false;
 }
 
-void RtxAtmosphere::computeLuts(Rc<DxvkContext> ctx, const AtmosphereArgs& args) {
+bool RtxAtmosphere::computeLuts(Rc<DxvkContext> ctx, AtmosphereArgs& args) {
   // One upload serves every pass below.
   ctx->updateBuffer(m_constantsBuffer, 0, sizeof(AtmosphereArgs), &args);
   ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_constantsBuffer);
 
-  // Before the bakes, which sample it.
   updateAerosolPhaseLut(ctx, args);
 
   const bool mediumChanged = needsMediumRecompute(args);
   if (mediumChanged || needsSkyViewRecompute(args)) {
-    m_cachedArgs = args;
-
     if (mediumChanged) {
-      // Transmittance first: the multiscattering and sky-view bakes both sample it.
+      // The multiple scattering and sky view bakes both sample transmittance.
       dispatchTransmittanceLut(ctx);
       ctx->emitMemoryBarrier(0,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -1024,19 +1058,32 @@ void RtxAtmosphere::computeLuts(Rc<DxvkContext> ctx, const AtmosphereArgs& args)
     m_aerialPerspectiveHistoryValid = false;
   }
 
-  // The aerial perspective volume is written later by dispatchAerialPerspective(); flip once per frame
-  // here so composite reads the volume that frame writes.
-  if (args.aerialPerspectiveLutSize > 0) {
+  // Reprojection assumes the same distances and aerosol profile along each camera ray.
+  if (!args.aerialPerspectiveShadowSteps ||
+      args.aerialPerspectiveDepthRange != m_cachedArgs.aerialPerspectiveDepthRange ||
+      args.aerialPerspectiveStartDistance != m_cachedArgs.aerialPerspectiveStartDistance ||
+      args.aerialPerspectiveShadowMaxDistance != m_cachedArgs.aerialPerspectiveShadowMaxDistance ||
+      args.aerialPerspectiveAerosolScale != m_cachedArgs.aerialPerspectiveAerosolScale ||
+      args.worldUnitsPerKilometer != m_cachedArgs.worldUnitsPerKilometer ||
+      args.isZUp != m_cachedArgs.isZUp) {
+    m_aerialPerspectiveHistoryValid = false;
+  }
+
+  // Select the volume that dispatchAerialPerspective will write before composite.
+  if (args.aerialPerspectiveLutSize) {
     ensureAerialPerspectiveLuts(ctx, args);
     m_aerialPerspectiveLutIndex ^= 1u;
   }
+  args.aerialPerspectiveHistoryValid = m_aerialPerspectiveHistoryValid;
+  m_cachedArgs = args;
 
-  // LUT writes before ray tracing and composite.
+  // Ray tracing and composite both read the baked LUTs.
   ctx->emitMemoryBarrier(0,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
     VK_ACCESS_SHADER_WRITE_BIT,
     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
     VK_ACCESS_SHADER_READ_BIT);
+  return mediumChanged;
 }
 
 void RtxAtmosphere::dispatchTransmittanceLut(Rc<DxvkContext> ctx) {
@@ -1230,11 +1277,13 @@ void RtxAtmosphere::dispatchShadowedAerialPerspectiveLut(RtxContext& ctx, const 
   ctx.bindResourceView(AERIAL_PERSPECTIVE_BINDING_PREV_LUT_INPUT, history.view, nullptr);
   ctx.bindResourceView(AERIAL_PERSPECTIVE_BINDING_TILE_DEPTH_INPUT, tileDepth.view, nullptr);
   ctx.bindResourceView(AERIAL_PERSPECTIVE_BINDING_PREV_TILE_DEPTH_INPUT, prevTileDepth.view, nullptr);
+  ctx.bindResourceView(AERIAL_PERSPECTIVE_BINDING_CLEAR_SKY_INPUT, m_skyViewLut.view, nullptr);
   ctx.bindResourceView(AERIAL_PERSPECTIVE_BINDING_LUT_OUTPUT, output.view, nullptr);
 
   ctx.getCommandList()->trackResource<DxvkAccess::Read>(history.image);
   ctx.getCommandList()->trackResource<DxvkAccess::Read>(tileDepth.image);
   ctx.getCommandList()->trackResource<DxvkAccess::Read>(prevTileDepth.image);
+  ctx.getCommandList()->trackResource<DxvkAccess::Read>(m_skyViewLut.image);
   ctx.getCommandList()->trackResource<DxvkAccess::Write>(output.image);
 
   ctx.bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AerialPerspectiveRayQueryShader::getShader());
@@ -1261,7 +1310,7 @@ Vector3 RtxAtmosphere::estimateVolumeAmbientRadiance(const AtmosphereArgs& args)
     return Vector3(0.0f, 0.0f, 0.0f);
   }
 
-  const Vector3 T = atmTransmittanceYUp(args, sunDirYUp, args.viewAltitude);
+  const Vector3 T = atmSunTransmittance(args);
   const Vector3 sunIll(args.sunIlluminance.x, args.sunIlluminance.y, args.sunIlluminance.z);
   const Vector3 groundIlluminance = atmMul(sunIll, T) * args.sunRayBrightness;
 
@@ -1276,16 +1325,11 @@ void RtxAtmosphere::estimateUnoccludedVolumeLighting(
   Vector3& outSunRadiance,
   Vector3& outSunDirectionWorld) {
   const Vector3 sunDirYUp(args.sunDirection.x, args.sunDirection.y, args.sunDirection.z);
-  outSunRadiance = Vector3(0.0f, 0.0f, 0.0f);
-  outSunDirectionWorld = Vector3(0.0f, 0.0f, 0.0f);
-  if (sunDirYUp.y > 0.0f) {
-    outSunDirectionWorld = isZUp
-      ? Vector3(sunDirYUp.x, sunDirYUp.z, sunDirYUp.y)
-      : sunDirYUp;
-    const Vector3 T = atmTransmittanceYUp(args, sunDirYUp, args.viewAltitude);
-    const Vector3 sunIll(args.sunDiscIlluminance.x, args.sunDiscIlluminance.y, args.sunDiscIlluminance.z);
-    outSunRadiance = atmMul(sunIll, T) * args.sunRayBrightness;
-  }
+  outSunDirectionWorld = isZUp
+    ? Vector3(sunDirYUp.x, sunDirYUp.z, sunDirYUp.y)
+    : sunDirYUp;
+  const Vector3 sunIll(args.sunDiscIlluminance.x, args.sunDiscIlluminance.y, args.sunDiscIlluminance.z);
+  outSunRadiance = atmMul(sunIll, atmSunTransmittance(args)) * args.sunRayBrightness;
 }
 
 void RtxAtmosphere::estimateVolumeSunsetWarmTint(const AtmosphereArgs& args, Vector3& outTint, float& outBlend) {
@@ -1305,7 +1349,7 @@ void RtxAtmosphere::estimateVolumeSunsetWarmTint(const AtmosphereArgs& args, Vec
     const float len = std::sqrt(dirForT.x * dirForT.x + dirForT.y * dirForT.y + dirForT.z * dirForT.z);
     dirForT = Vector3(dirForT.x / len, dirForT.y / len, dirForT.z / len);
   }
-  const Vector3 T = atmTransmittanceYUp(args, dirForT, args.viewAltitude);
+  const Vector3 T = atmTransmittance(args, std::max(args.viewAltitude, kPlanetRadiusOffset), dirForT.y);
   const float tLum = std::max(sRGBLuminance(T), 1e-4f);
   const float blueLoss = std::min(std::max(1.0f - (T.z / tLum), 0.0f), 1.0f);
 
@@ -1322,27 +1366,12 @@ void RtxAtmosphere::syncDistantSunLight(RtxContext& ctx, const AtmosphereArgs& a
   const bool isZUp = RtxOptions::zUp();
   constexpr float kMinHalfAngle = 0.0005f;
 
-  const Vector3 sunDirYUp(args.sunDirection.x, args.sunDirection.y, args.sunDirection.z);
-  const bool sunAboveHorizon = sunDirYUp.y > 0.0f;
+  Vector3 illuminance;
+  Vector3 toSun;
+  estimateUnoccludedVolumeLighting(args, isZUp, illuminance, toSun);
 
-  // RtDistantLight stores illuminance / pi: distantLightSampleArea() divides it by sin^2(halfAngle), so
-  // widening the cone only softens shadows and dims the reflected disc. No horizon fade is needed, since
-  // atmTransmittanceYUp() extinguishes the sun as it sets.
-  Vector3 radiance(0.0f, 0.0f, 0.0f);
-  if (sunAboveHorizon) {
-    const Vector3 T = atmTransmittanceYUp(args, sunDirYUp, args.viewAltitude);
-    const Vector3 sunIll(args.sunDiscIlluminance.x, args.sunDiscIlluminance.y, args.sunDiscIlluminance.z);
-    const Vector3 illuminance = atmMul(sunIll, T) * args.sunRayBrightness;
-    radiance = illuminance * (1.0f / kAtmPi);
-  }
-
-  const Vector3 toSun = isZUp
-    ? Vector3(sunDirYUp.x, sunDirYUp.z, sunDirYUp.y)
-    : sunDirYUp;
-  // Propagation toward the ground (= -toBody).
-  const Vector3 propDir = sunAboveHorizon
-    ? Vector3(-toSun.x, -toSun.y, -toSun.z)
-    : Vector3(0.0f, -1.0f, 0.0f);
+  // distantLightSampleArea() divides this value by the squared sine of the cone half-angle.
+  const Vector3 radiance = illuminance * (1.0f / kAtmPi);
 
   // The cone half-angle doubles as the sun's apparent size in every glossy reflection, so widening it
   // to soften shadows also makes the reflected sun larger and dimmer. sunShadowSoftening keeps that
@@ -1350,14 +1379,14 @@ void RtxAtmosphere::syncDistantSunLight(RtxContext& ctx, const AtmosphereArgs& a
   constexpr float kMaxHalfAngle = 12.0f * (kAtmPi / 180.0f);
   const float softening = RtxOptions::sunShadowSoftening() * (kAtmPi / 180.0f);
   const float halfAngle = std::min(
-    std::max(args.sunAngularRadius, kMinHalfAngle) + std::max(softening, 0.0f), kMaxHalfAngle);
+    std::max(args.sunAngularRadius * std::sqrt(args.sunVerticalScale), kMinHalfAngle) + std::max(softening, 0.0f), kMaxHalfAngle);
 
   const Vector3 clamped(
     std::max(radiance.x, 0.0f),
     std::max(radiance.y, 0.0f),
     std::max(radiance.z, 0.0f));
 
-  auto dl = RtDistantLight::tryCreate(propDir, halfAngle, clamped);
+  auto dl = RtDistantLight::tryCreate(-toSun, halfAngle, clamped);
   if (!dl) {
     return;
   }

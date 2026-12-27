@@ -23,7 +23,6 @@
 // Isotropic hemisphere mean of the sky-view LUT.
 
 #include "rtx/pass/atmosphere/atmosphere_common.slangh"
-#include "rtx/utility/sampling.slangh"
 
 layout(binding = 0)
 ConstantBuffer<AtmosphereArgs> atmosphereArgs;
@@ -34,20 +33,44 @@ Texture2D skyViewLutInput;
 layout(rgba16f, binding = 2)
 RWTexture2D<float4> hemisphereMeanOutput;
 
+static const uint kColumns = 32;
+static const uint kRows = 8;
+groupshared vec3 gSkySum[kColumns * kRows];
+
 [shader("compute")]
-[numthreads(1, 1, 1)]
-void main() {
-  const uint kSkyLutSamples = 8;
-  float3 skySum = float3(0.0f, 0.0f, 0.0f);
-  [unroll]
-  for (uint i = 0; i < kSkyLutSamples; ++i) {
-    const float u1 = (float(i) + 0.5f) / float(kSkyLutSamples);
-    const float u2 = frac(float(i) * silverRatio);
-    float unusedPdf;
-    const float3 hemiZ = calcUniformHemisphereDirectionSample(float2(u1, u2), unusedPdf);
-    const float3 dirYUp = float3(hemiZ.x, hemiZ.z, hemiZ.y);
-    skySum += sampleSkyAmbientForVolume(dirYUp, atmosphereArgs, skyViewLutInput);
+[numthreads(kColumns, kRows, 1)]
+void main(uint3 thread : SV_GroupThreadID, uint index : SV_GroupIndex)
+{
+  const uint width = atmosphereArgs.skyViewLutWidth;
+  const uint height = atmosphereArgs.skyViewLutHeight;
+  const float horizon = asin(atmosphereArgs.horizonCosine);
+  vec3 sum = vec3(0.0f);
+  for (uint y = height / 2 + thread.y; y < height; y += kRows)
+  {
+    vec3 row = vec3(0.0f);
+    for (uint x = thread.x; x < width; x += kColumns)
+    {
+      row += skyViewLutInput.Load(int3(x, y, 0)).rgb;
+    }
+
+    // The compressed horizon rows cover much less solid angle than the rows above them.
+    const float lower = max(0.0f, skyViewLutVToElevation(float(y) / float(height), horizon));
+    const float upper = max(0.0f, skyViewLutVToElevation(float(y + 1) / float(height), horizon));
+    sum += row * (sin(upper) - sin(lower));
   }
 
-  hemisphereMeanOutput[uint2(0, 0)] = float4(skySum / float(kSkyLutSamples), 1.0f);
+  gSkySum[index] = sum;
+  GroupMemoryBarrierWithGroupSync();
+  for (uint stride = kColumns * kRows / 2; stride > 0; stride /= 2)
+  {
+    if (index < stride)
+    {
+      gSkySum[index] += gSkySum[index + stride];
+    }
+    GroupMemoryBarrierWithGroupSync();
+  }
+  if (index == 0)
+  {
+    hemisphereMeanOutput[uint2(0, 0)] = vec4(gSkySum[0] / float(width), 1.0f);
+  }
 }

@@ -194,6 +194,8 @@ dxvk_src = files([
   'rtx_render/rtx_asset_replacer.h',
   'rtx_render/rtx_atmosphere.cpp',
   'rtx_render/rtx_atmosphere.h',
+  'shaders/rtx/pass/atmosphere/atmosphere_aerosol.h',
+  'shaders/rtx/pass/atmosphere/atmosphere_refraction.h',
   'rtx_render/rtx_auto_exposure.cpp',
   'rtx_render/rtx_auto_exposure.h',
   'rtx_render/rtx_bindless_buffer_mirror.h',

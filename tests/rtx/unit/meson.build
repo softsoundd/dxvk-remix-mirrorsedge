@@ -70,6 +70,7 @@ tests += exe
 
 # These CPU tests include the production ray tracing passes and their shader dependencies.
 foreach name, entry : {
+  'atmosphere' : 'testAtmosphere',
   'cloud_march' : 'testCloudMarch',
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',

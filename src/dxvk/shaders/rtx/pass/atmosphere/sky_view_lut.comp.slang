@@ -47,15 +47,21 @@ vec3 computeSkyView(vec2 uv, AtmosphereArgs args) {
   // uv.x maps linearly to azimuth; uv.y uses the paper's Section 5.3 latitude compression, which
   // concentrates texels near the horizon where the sky has its highest visual frequency.
   const float azimuth = uv.x * 2.0f * kPi;
-  const float elevation = skyViewLutVToElevation(uv.y);
+  const float horizon = asin(args.horizonCosine);
+  const float apparent = skyViewLutVToElevation(uv.y, horizon);
+  float elevation = apparent;
+  if (args.airRefractivity > 0.0f) {
+    // Put the virtual ground edge at the same apparent horizon as the disc. Keep
+    // the straight sky march away from the limb and leave scene geometry alone.
+    const float h = cameraPos.y;
+    const float tangent = -sqrt(h * (2.0f * args.planetRadius + h)) / (args.planetRadius + h);
+    const float weight = 1.0f - smoothstep(0.0f, 0.08726646f, abs(elevation - horizon));
+    elevation += (asin(tangent) - horizon) * weight;
+  }
 
-  const float cosElevation = cos(elevation);
-  const float sinElevation = sin(elevation);
-  const vec3 viewDir = normalize(vec3(
-    cosElevation * cos(azimuth),
-    sinElevation,
-    cosElevation * sin(azimuth)
-  ));
+  const vec3 horizontal = vec3(cos(azimuth), 0.0f, sin(azimuth));
+  const vec3 viewDir = horizontal * cos(elevation) + vec3(0.0f, sin(elevation), 0.0f);
+  const vec3 apparentDir = horizontal * cos(apparent) + vec3(0.0f, sin(apparent), 0.0f);
 
   return evalAtmosphereRadiance(
     cameraPos,
@@ -65,7 +71,8 @@ vec3 computeSkyView(vec2 uv, AtmosphereArgs args) {
     transmittanceLutInput,
     multiscatteringLutInput,
     aerosolPhaseLutInput,
-    int(args.skyViewStepCount)
+    int(args.skyViewStepCount),
+    clamp(dot(apparentDir, args.sunDirection), -1.0f, 1.0f)
   );
 }
 
@@ -80,5 +87,6 @@ void main(uint2 threadId : SV_DispatchThreadID) {
 
   vec2 uv = (vec2(threadId) + 0.5f) / vec2(args.skyViewLutWidth, args.skyViewLutHeight);
   vec3 skyColor = computeSkyView(uv, args);
-  skyViewLutOutput[threadId] = float4(skyColor, 1.0f);
+  // The lat-long exporter needs the baked horizon, including any camera height.
+  skyViewLutOutput[threadId] = float4(skyColor, args.horizonCosine);
 }

@@ -1556,7 +1556,7 @@ namespace dxvk {
                "0 keeps the geometrically correct disc.",
                args.minValue = 0.0f, args.maxValue = 12.0f);
     RTX_OPTION("rtx.atmosphere", float, sunIntensity, 1.0f, "Strength of Sun.");
-    RTX_OPTION("rtx.atmosphere", float, sunElevation, 15.0f, "Sun angle from horizon in degrees.");
+    RTX_OPTION("rtx.atmosphere", float, sunElevation, 15.0f, "Geometric sun elevation above the horizontal in degrees, before atmospheric refraction.");
     RTX_OPTION("rtx.atmosphere", float, sunRotation, 0.0f, "Rotation of sun around zenith in degrees.");
     RTX_OPTION("rtx.atmosphere", float, altitude, 100.0f, "Height from sea level in meters.");
     RTX_OPTION("rtx.atmosphere", bool, altitudeFollowsCamera, false,
@@ -1577,9 +1577,9 @@ namespace dxvk {
     // Aerosol (haze) model.
     RTX_OPTION("rtx.atmosphere", AtmosphereAerosolModel, aerosolModel, AtmosphereAerosolModel::Manual,
                "How the aerosol (haze) is specified. 0: Manual, ground level Mie coefficients from mieScattering / "
-               "mieAbsorption with an exponential profile. 1: Visibility, aerosolType sets the haze's typical amount at "
-               "aerosolRelativeHumidity along with its colour, absorption and phase, laid out in a well mixed boundary layer; "
-               "visibilityOverride sets the amount from visibilityKm instead.");
+               "mieAbsorption with an exponential profile. 1: Visibility, aerosolType sets the amount, colour, absorption and "
+               "phase of the haze at ground level. The boundary layer controls shape its vertical profile. "
+               "Enable visibilityOverride to set the ground visibility with visibilityKm.");
     RTX_OPTION("rtx.atmosphere", bool, visibilityOverride, false,
                "Visibility aerosol model: take the amount of haze from visibilityKm through the Koschmieder relation "
                "(extinction = 3.912 / V at 550 nm) instead of the aerosol type's typical concentration. The Custom type "
@@ -1598,7 +1598,7 @@ namespace dxvk {
                "2: Continental Polluted, 3: Urban, 4: Maritime Clean, 5: Desert Dust, 6: Custom (visibilityKm, "
                "aerosolSingleScatteringAlbedo, aerosolAngstromExponent, mieAnisotropy).");
     RTX_OPTION_ARGS("rtx.atmosphere", float, aerosolRelativeHumidity, 50.0f,
-               "Relative humidity the Visibility model's aerosol sits in, percent. Its water soluble particles swell as this "
+               "Ground relative humidity in percent for the Visibility model. Water soluble particles swell as this "
                "rises, which thickens the haze (unless visibilityOverride pins the amount), brightens it (less absorption per "
                "unit of extinction), whitens its colour and pulls its scattering forward. Tabulated for OPAC's 0, 50, 70, 80, "
                "90, 95, 98 and 99% classes and interpolated between them. Not used by the Custom type.",
@@ -1633,14 +1633,14 @@ namespace dxvk {
                "Sun elevation in degrees at and below which the custom aerosol has fully taken on its low sun optics.",
                args.minValue = -10.0f, args.maxValue = 90.0f);
     RTX_OPTION_ARGS("rtx.atmosphere", float, boundaryLayerHeightKm, 1.5f,
-               "Height in kilometers of the well mixed boundary layer that holds the Visibility model's aerosol at "
-               "constant density. 1-2 km on a sunny day; a thin layer under an inversion is a few hundred meters.",
+               "Height in kilometers of the Visibility model's aerosol layer. Typically 1-2 km on a sunny day or a few "
+               "hundred meters under a low inversion.",
                args.minValue = 0.05f, args.maxValue = 5.0f);
     RTX_OPTION_ARGS("rtx.atmosphere", float, boundaryLayerTransitionKm, 0.25f,
-               "Half-width in kilometers of the smooth top of the boundary layer.",
+               "Half-width in kilometers of the smooth top of the boundary layer, limited to the layer height.",
                args.minValue = 0.01f, args.maxValue = 2.0f);
     RTX_OPTION_ARGS("rtx.atmosphere", float, freeTroposphereAerosolFraction, 0.15f,
-               "Aerosol concentration just above the boundary layer relative to inside it, decaying exponentially above "
+               "Aerosol concentration just above the boundary layer relative to the ground, decaying exponentially above "
                "with the 1.2 km scale height.",
                args.minValue = 0.0f, args.maxValue = 1.0f);
 

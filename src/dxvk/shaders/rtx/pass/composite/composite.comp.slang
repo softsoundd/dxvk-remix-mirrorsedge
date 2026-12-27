@@ -480,9 +480,6 @@ void applyVolumetricLighting(
   bool pixelIsActive,
   bool primaryMiss,
   float viewDistance,
-  float radianceScale,
-  float volumetricRadianceScale,
-  vec3 remodulatedTotalSecondaryRadiance,
   vec3 sharedRadiance,
   // Reflection one-bounce fog: firstHit > 0 enables the dual froxel integrate, whether PSR replaced the
   // surface or the indirect integrator produced the reflection and stashed its segment.
@@ -496,19 +493,22 @@ void applyVolumetricLighting(
   // the path by RESOLVER_USE_VOLUMETRIC_ATTENUATION, and that radiance buffer also holds the surface's own
   // direct lighting, which the segment must not attenuate.
   bool segmentIsPsr,
-  out vec3 volumetricPreintegratedRadiance,
+  out vec3 cameraFog,
+  out vec3 reflectedFog,
+  out vec3 cameraVolumeAttenuation,
   out vec3 volumeAttenuation,
   out vec3 controlMaskVolumeAttenuation,
   out vec3 alphaBlendOutput,
-  out float backgroundAlpha,
-  out vec3 radianceOutput)
+  out float backgroundAlpha)
 {
   // Override the default volume sampling RNG seed offset
   setVolumeSamplingRngSeed(1);
 
   // Calculate volumetric radiance and attenuation if volumetric lighting is enabled
 
-  volumetricPreintegratedRadiance = vec3(0);
+  cameraFog = vec3(0.0f);
+  reflectedFog = vec3(0.0f);
+  cameraVolumeAttenuation = vec3(1.0f);
   volumeAttenuation = vec3(1);
   controlMaskVolumeAttenuation = vec3(1);
   alphaBlendOutput = vec3(0);
@@ -516,13 +516,7 @@ void applyVolumetricLighting(
 
   vec3 ignoredMeanInScatter = vec3(0.0f);
 
-  // Note: This is only evaluated when volumetrics are enabled, no external check is needed.
-  // Todo: Using Primary linear view Z for now, not the best option as this does not work with PSR (among other effects like
-  // Portals and particles), but fine for initial testing.
-  // Skipped at union-inactive pixels: the integration is expensive and its result only contributes
-  // through paths gated on remodulated radiance, which is zero at those pixels anyway.
-  // When sparse volumetrics is disabled for this pixel's primary classification, volumetrics run at
-  // every pixel (full rate) and are not scaled below.
+  // Hits and misses can sample fog radiance at different rates.
   const bool fullRateVolumetrics = primaryMiss
     ? !bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
     : !bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
@@ -537,7 +531,7 @@ void applyVolumetricLighting(
 
     if (psrReflectionFog)
     {
-      // Camera→mirror, then along the reflection ray. T = T0*T1; S = S0 + T0*S1.
+      // The camera's aerial perspective lies between the two fog segments.
       const float3 cameraPos = cameraGetWorldPosition(cb.camera);
       float3 t0 = vec3(1.0f);
       float3 s0 = vec3(0.0f);
@@ -561,24 +555,28 @@ void applyVolumetricLighting(
         mirrorPos, reflSeg, psrReflectionDirection,
         s1, t1, ignoredMeanInScatter, false, reflectionInScatter, true);
 
+      cameraVolumeAttenuation = t0;
       volumeAttenuation = segmentIsPsr ? (t0 * t1) : t0;
-      volumetricPreintegratedRadiance = s0 + t0 * s1 * segmentAttenuation;
+      cameraFog = s0;
+      reflectedFog = t0 * s1 * segmentAttenuation;
     }
     else
     {
       integrateVolumetricNEE(
         randomState, VolumeFilteredRadianceAge, VolumeFilteredRadianceY, VolumeFilteredRadianceCoCg,
         cb.volumeArgs, cb.timeSinceStartMS, pixelCoordinate, volumeUV, primaryMiss, cameraGetWorldPosition(cb.camera), viewDistance, primaryRayDirections.worldDirection,
-        volumetricPreintegratedRadiance, volumeAttenuation, ignoredMeanInScatter);
+        cameraFog, volumeAttenuation, ignoredMeanInScatter);
+      cameraVolumeAttenuation = volumeAttenuation;
     }
     controlMaskVolumeAttenuation = volumeAttenuation;
   }
   else
   {
-    // The control mask remains dense when volumetric radiance integration uses sparse pixels.
-    // Dense sky composition also needs the transmittance at inactive misses, since the sky is attenuated by it.
-    const bool denseSky = primaryMiss && !cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition;
-    if (cb.enableDlssNrVolumetricControlMask || denseSky)
+    // The atmosphere sky and distant haze still need fog transmittance at inactive pixels.
+    const bool denseSky = primaryMiss &&
+      (cb.volumeArgs.physicalAtmosphereEnabled || !cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition);
+    const bool denseHaze = !primaryMiss && aerialPerspectiveActive() && viewDistance > cb.atmosphereArgs.aerialPerspectiveStartDistance;
+    if (cb.enableDlssNrVolumetricControlMask || denseSky || denseHaze)
     {
       RNG transmittanceRandomState = randomState;
       const vec3 transmittance = integrateVolumetricTransmittance(
@@ -590,9 +588,10 @@ void applyVolumetricLighting(
         viewDistance,
         primaryRayDirections.worldDirection);
       controlMaskVolumeAttenuation = transmittance;
-      if (denseSky)
+      if (denseSky || denseHaze)
       {
         volumeAttenuation = transmittance;
+        cameraVolumeAttenuation = transmittance;
       }
     }
   }
@@ -663,13 +662,18 @@ void applyVolumetricLighting(
       }
       alphaBlendOutput = totalLight.xyz;
 
-      // Volumetrics transmittance in front of the surface, which its aerial perspective is seen through.
-      vec3 alphaVolumetricAttenuation = vec3(1.0f, 1.0f, 1.0f);
+      // Glass and particles see distant haze behind the local fog at their own hit distance.
+      if (aerialPerspectiveActive() && surface.hitT > 0.0f)
+      {
+        vec3 alphaInScatter;
+        float alphaTransmittance;
+        evalCameraSegmentAerialPerspective(pixelCoordinate, surface.hitT, alphaInScatter, alphaTransmittance);
+        alphaBlendOutput = alphaBlendOutput * alphaTransmittance + alphaInScatter;
+      }
 
       if (cb.volumeArgs.enable)
       {
-        float alphaBlendSurfaceLinearViewZ = surface.hitT * primaryRayDirections.viewDirection.z;
-
+        vec3 alphaVolumetricAttenuation = vec3(1.0f);
         vec2 volumeUV = cameraPixelCoordinateToScreenUV(cb.camera, pixelCoordinate);
         volumeUV.x /= cb.volumeArgs.numFroxelVolumes;
         
@@ -689,17 +693,6 @@ void applyVolumetricLighting(
         alphaBlendOutput *= (1 - backgroundAlpha);
       }
 
-      // Distant glass and particles haze over like the opaque surfaces behind them. The in-scatter
-      // covers the surface's share of the pixel.
-      if (aerialPerspectiveActive() && surface.hitT > 0.0f)
-      {
-        vec3 alphaInScatter;
-        float alphaTransmittance;
-        evalCameraSegmentAerialPerspective(pixelCoordinate, surface.hitT, alphaInScatter, alphaTransmittance);
-        alphaBlendOutput = alphaBlendOutput * alphaTransmittance
-          + alphaInScatter * alphaVolumetricAttenuation * (1 - backgroundAlpha);
-      }
-
       // No sparse compensation scaling: alphaBlendOutput is already a dense per-pixel signal.
       // composite_alpha_blend writes AlphaBlendRadiance at every valid surface,
       // and it undoes the sparse scale of the neighbor radiance it samples, so there are no sparse holes to compensate for.
@@ -714,9 +707,6 @@ void applyVolumetricLighting(
 
     updateAlphaBlendDebugView(pixelCoordinate, surface);
   }
-
-  radianceOutput = volumetricPreintegratedRadiance * volumetricRadianceScale;
-  radianceOutput += remodulatedTotalSecondaryRadiance * volumeAttenuation;
 }
 
 // Returns what a cloud layer along a direction adds to the sky behind it, which is the sky-view LUT's alone.
@@ -810,12 +800,12 @@ void evalReflectedSegmentAerialPerspective(
 
 // Aerial perspective (paper Section 5.4). Skipped on primary misses, whose sky-view LUT radiance already
 // carries the whole column. PSR pixels apply their mirror's reflected segment first, then the camera's.
-// The volume starts past the froxel grid and is attenuated by the grid's transmittance; that the near
-// in-scatter picks it up too is negligible at the grid's scale of tens of metres.
-void applyAerialPerspective(
+// Each segment's in-scatter passes through the local fog in front of it.
+void evalAerialPerspective(
   uint2 pixelCoordinate,
   bool primaryMiss,
   float hitDistance,
+  vec3 cameraVolumeAttenuation,
   vec3 volumeAttenuation,
   // Reflected segment of a PSR pixel: 0 length when there is none (including reflected sky, which
   // already carries its full column). The throughput is the mirror reflectance its in-scatter is seen through.
@@ -823,12 +813,13 @@ void applyAerialPerspective(
   float3 reflectionDirection,
   float reflectedSegmentLength,
   vec3 reflectedSegmentThroughput,
-  inout vec3 radianceOutput,
+  out vec3 inScatter,
+  out vec3 transmittance,
   // Of the camera's segment, which all light from past the PSR surface is seen through.
   out float cameraSegmentTransmittance)
 {
-  vec3 inScatter = vec3(0.0f);
-  float transmittance = 1.0f;
+  inScatter = vec3(0.0f);
+  transmittance = vec3(1.0f);
   cameraSegmentTransmittance = 1.0f;
 
   if (aerialPerspectiveActive() && !primaryMiss && hitDistance > 0.0f)
@@ -840,22 +831,15 @@ void applyAerialPerspective(
       evalReflectedSegmentAerialPerspective(
         mirrorPosition, reflectionDirection, reflectedSegmentLength, reflectedInScatter, reflectedTransmittance);
 
-      const vec3 reflectedContribution = max(reflectedInScatter, vec3(0.0f)) * reflectedSegmentThroughput * volumeAttenuation;
-      radianceOutput = radianceOutput * reflectedTransmittance + reflectedContribution;
-
-      inScatter += reflectedContribution;
-      transmittance *= (reflectedTransmittance.x + reflectedTransmittance.y + reflectedTransmittance.z) * (1.0f / 3.0f);
+      inScatter = max(reflectedInScatter, vec3(0.0f)) * reflectedSegmentThroughput * volumeAttenuation;
+      transmittance = reflectedTransmittance;
     }
 
     vec3 cameraInScatter;
     float cameraTransmittance;
     evalCameraSegmentAerialPerspective(pixelCoordinate, hitDistance, cameraInScatter, cameraTransmittance);
-    cameraInScatter *= volumeAttenuation;
     cameraSegmentTransmittance = cameraTransmittance;
-
-    radianceOutput = radianceOutput * cameraTransmittance + cameraInScatter;
-
-    inScatter = inScatter * cameraTransmittance + cameraInScatter;
+    inScatter = inScatter * cameraTransmittance + cameraInScatter * cameraVolumeAttenuation;
     transmittance *= cameraTransmittance;
   }
 
@@ -1055,13 +1039,13 @@ vec4 compositeResult(
   vec3 remodulatedTotalPrimaryRadiance;
   vec3 remodulatedTotalSecondaryRadiance;
 
-  vec3 volumetricPreintegratedRadiance;
+  vec3 cameraFog;
+  vec3 reflectedFog;
+  vec3 cameraVolumeAttenuation;
   vec3 volumeAttenuation;
   vec3 controlMaskVolumeAttenuation;
   vec3 alphaBlendOutput;
   float backgroundAlpha;
-  vec3 radianceOutput;
-  vec3 sharedFinalOutput;
 
   const bool primarySkyMiss = primaryMiss
     && cb.volumeArgs.physicalAtmosphereEnabled;
@@ -1104,27 +1088,11 @@ vec4 compositeResult(
   // Calculate volumetric lighting
   applyVolumetricLighting(
     pixelCoordinate, randomState, primaryRayDirections, pixelIsActive, primaryMiss, volumeHitDistance,
-    radianceScale, volumetricRadianceScale, remodulatedTotalSecondaryRadiance, sharedRadiance,
+    sharedRadiance,
     psrFirstHitDistance, psrReflectionSegmentSigned, psrReflectionDirection,
     performedPsr ? vec3(1.0f, 1.0f, 1.0f) : primarySpecularAlbedo, performedPsr,
-    volumetricPreintegratedRadiance, volumeAttenuation, controlMaskVolumeAttenuation,
-    alphaBlendOutput, backgroundAlpha, radianceOutput);
-
-  // Calculate final combined radiance output
-  // Note: The primary hit accumulated radiance value is not affected by the throughput (rather takes attenuation into account
-  // while accumulating already), so it can be added in here without issue.
-  radianceOutput += remodulatedTotalPrimaryRadiance * volumeAttenuation;
-
-  // Tracks the part of the radiance that comes from sampling, through the same affine steps as the radiance.
-  // The rest is what composite renders at every pixel whether or not it is active.
-  vec3 sampledRadiance = (remodulatedTotalPrimaryRadiance + remodulatedTotalSecondaryRadiance) * volumeAttenuation;
-  const bool sparseVolumetrics = primaryMiss
-    ? bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
-    : bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
-  if (sparseVolumetrics)
-  {
-    sampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
-  }
+    cameraFog, reflectedFog, cameraVolumeAttenuation, volumeAttenuation, controlMaskVolumeAttenuation,
+    alphaBlendOutput, backgroundAlpha);
 
   // SharedRadiance is pre-attenuated, except for the sky a PSR mirror reflects, which still needs the froxel volumetrics.
   // That sky and the sky added at a primary miss below take the sky's attenuation.
@@ -1134,18 +1102,33 @@ vec4 compositeResult(
     && psrReflectionSegmentSigned < 0.0f;
   const bool skyBehindVolume = primarySkyMiss || psrReflectionSkyMiss;
   const vec3 skyVolumeAttenuation = skyBehindVolume ? calculateSkyVolumeAttenuation(volumeAttenuation) : volumeAttenuation;
-  radianceOutput += psrReflectionSkyMiss ? (sharedRadiance * skyVolumeAttenuation) : sharedRadiance;
 
-  // Applied before the sky so it only affects geometry; the sky already carries its full column.
-  // Only PSR content is entirely reflected, so only it gets the reflected segment; a reflection the
-  // indirect integrator produced shares its buffers with the surface's own lighting.
+  // The sky already carries its full atmospheric column.
+  // Only PSR isolates the reflected surface from the mirror's own lighting.
   const bool psrReflectedGeometry = performedPsr && geometryFlags.performPSRR && psrReflectionSegmentSigned > 0.0f;
   const float3 psrMirrorPosition = cameraGetWorldPosition(cb.camera) + primaryRayDirections.worldDirection * max(psrFirstHitDistance, 0.0f);
   float aerialPerspectiveTransmittance;
-  applyAerialPerspective(
-    pixelCoordinate, primaryMiss, volumeHitDistance, volumeAttenuation,
+  vec3 airInScatter;
+  vec3 airTransmittance;
+  evalAerialPerspective(
+    pixelCoordinate, primaryMiss, volumeHitDistance, cameraVolumeAttenuation, volumeAttenuation,
     psrMirrorPosition, psrReflectionDirection, psrReflectedGeometry ? psrReflectionSegmentSigned : 0.0f, primaryAttenuation,
-    radianceOutput, aerialPerspectiveTransmittance);
+    airInScatter, airTransmittance, aerialPerspectiveTransmittance);
+
+  // Only the reflected fog lies behind the camera's aerial perspective.
+  const vec3 fogInScatter = (cameraFog + aerialPerspectiveTransmittance * reflectedFog) * volumetricRadianceScale;
+  const vec3 surfaceAttenuation = volumeAttenuation * airTransmittance;
+  vec3 sampledRadiance = (remodulatedTotalPrimaryRadiance + remodulatedTotalSecondaryRadiance) * surfaceAttenuation;
+  const vec3 sharedAttenuation = psrReflectionSkyMiss ? skyVolumeAttenuation * airTransmittance : airTransmittance;
+  vec3 radianceOutput = sampledRadiance + sharedRadiance * sharedAttenuation + airInScatter + fogInScatter;
+
+  const bool sparseVolumetrics = primaryMiss
+    ? bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryMiss)
+    : bool(cb.sparseRenderingArgs.enableSparseVolumetricsPrimaryHit);
+  if (sparseVolumetrics)
+  {
+    sampledRadiance += fogInScatter;
+  }
 
   // The cloud layer lies behind the froxel fog and in front of whatever the pixel shows, since the screen pass stopped each ray there.
   // The fog's in-scatter F therefore stays on top: F + T_cloud (radiance - F) + T_fog C.
@@ -1161,7 +1144,6 @@ vec4 compositeResult(
     const bool psrTransmittedSky = cloudsMarchedPerPixel && geometryFlags.performPSTR
       && primaryLinearViewZ == cb.primaryDirectMissLinearViewZ;
     const vec4 cloudLayer = CloudLayer[pixelCoordinate];
-    const vec3 fogInScatter = volumetricPreintegratedRadiance * volumetricRadianceScale;
     const vec3 fogTransmittance = skyBehindVolume ? skyVolumeAttenuation : volumeAttenuation;
 
     if (cloudsMarchedPerPixel && psrReflectionSkyMiss)
@@ -1198,13 +1180,12 @@ vec4 compositeResult(
     }
   }
 
-  // The color before transparency guide for RR repeats this composition without the transparent layers in front of the first opaque surface
+  // Keep the same fog and air in the ray reconstruction guide behind transparent surfaces.
   colorBeforeTransparency = vec3(0.0f);
   if (cb.writeColorBeforeTransparencyGuide)
   {
-    colorBeforeTransparency = volumetricPreintegratedRadiance * volumetricRadianceScale;
-    colorBeforeTransparency += backgroundLitRadiance * volumeAttenuation;
-    colorBeforeTransparency += backgroundSharedRadiance;
+    colorBeforeTransparency = fogInScatter + airInScatter + backgroundLitRadiance * surfaceAttenuation
+      + backgroundSharedRadiance * sharedAttenuation;
   }
 
   // Add sky radiance
@@ -1224,7 +1205,7 @@ vec4 compositeResult(
     {
       backgroundSkyAttenuation = translucentSurfaceMaterialEvalInfiniteVolumeTransmittance(translucentSurfaceMaterialCreate(surfaceMaterials[cb.startInMediumMaterialIndex]));
     }
-    colorBeforeTransparency += missSkyRadiance * volumeAttenuation * backgroundSkyAttenuation;
+    colorBeforeTransparency += missSkyRadiance * skyVolumeAttenuation * backgroundSkyAttenuation;
   }
   // The atmosphere sky is resolved at every pixel, so it is not sampled.
   if (isSparseMiss && !primarySkyMiss)
@@ -1252,7 +1233,7 @@ vec4 compositeResult(
       // Only the distant surface fades. Particles in front of it keep their emission and transmission.
       // PrimarySkyAttenuation holds the sky's transmission through the layers in front of the first surface, saved before PSR.
       const vec3 foregroundTransmission = unpackAttenuation(PrimarySkyAttenuation[pixelCoordinate]);
-      vec3 skyRadiance = PrimaryForegroundRadiance[pixelCoordinate].rgb + volumetricPreintegratedRadiance * volumetricRadianceScale;
+      vec3 skyRadiance = PrimaryForegroundRadiance[pixelCoordinate].rgb + fogInScatter;
       // The sky is attenuated as infinitely distant, as at primary misses.
       const VolumeDefinitionCamera volumeCamera = cb.volumeArgs.cameras[froxelVolumeMain];
       const vec3 skyVolumeAttenuation = calculateSkyVolumeAttenuation(volumeAttenuation * calcVolumetricAttenuation(
@@ -1264,7 +1245,7 @@ vec4 compositeResult(
 
       if (cb.writeColorBeforeTransparencyGuide)
       {
-        const vec3 skyRadianceBeforeTransparency = volumetricPreintegratedRadiance * volumetricRadianceScale +
+        const vec3 skyRadianceBeforeTransparency = fogInScatter +
           fadeSkyRadiance * skyVolumeAttenuation * backgroundSkyAttenuation;
         colorBeforeTransparency = lerp(colorBeforeTransparency, skyRadianceBeforeTransparency, fade);
       }
@@ -1273,7 +1254,7 @@ vec4 compositeResult(
       vec3 skySampledRadiance = vec3(0.0f);
       if (sparseVolumetrics)
       {
-        skySampledRadiance += volumetricPreintegratedRadiance * volumetricRadianceScale;
+        skySampledRadiance += fogInScatter;
       }
       if (cb.sparseRenderingArgs.enableSparsePrimaryRayMissComposition && !cb.volumeArgs.physicalAtmosphereEnabled)
       {

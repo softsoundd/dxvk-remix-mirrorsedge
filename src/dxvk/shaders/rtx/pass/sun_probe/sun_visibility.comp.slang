@@ -100,15 +100,19 @@ void main(uint threadIndex : SV_GroupIndex)
 
   const float rho = min(length(disc), 1.0f);
   const float mu = sqrt(max(1.0f - rho * rho, 1e-6f));
-  const vec3 weight = pow(vec3(mu), visibilityArgs.limbDarkeningExponent);
+
+  // The sun's illuminance already accounts for the planet. Only test occlusion of the visible cap.
+  const vec3 dirYUp = cloudWorldToYUp(direction, cb.atmosphereArgs.isZUp);
+  const float aboveHorizon = dirYUp.y >= cb.atmosphereArgs.horizonCosine ? 1.0f : 0.0f;
+  const vec3 weight = aboveHorizon * pow(vec3(mu), visibilityArgs.limbDarkeningExponent);
 
   g_visible[threadIndex] = weight * (visibility.hasOpaqueHit ? vec3(0.0f) : saturate(visibility.attenuation));
+
   // A cloud can cover just part of the disc. Keep the probe independent of
   // the artistic strength of the shadow cast on scene surfaces.
   if ((visibilityArgs.flags & SUN_VISIBILITY_FLAG_CLOUDS) != 0 && cb.cloudArgs.enabled && !visibility.hasOpaqueHit)
   {
     const vec3 positionKm = cloudWorldPositionToKm(visibilityArgs.origin, cb.cloudArgs, cb.atmosphereArgs);
-    const vec3 dirYUp = cloudWorldToYUp(direction, cb.atmosphereArgs.isZUp);
     const float beam = cloudBeamTransmittance(CloudSunGrid, CloudShadowMap, CloudSampler, positionKm, dirYUp,
       cb.cloudArgs.extinctionKm, cb.cloudArgs, cb.atmosphereArgs.planetRadius, true);
     g_visible[threadIndex] *= cloudReportedTransmittance(beam, cb.cloudArgs.exitTransmittance);

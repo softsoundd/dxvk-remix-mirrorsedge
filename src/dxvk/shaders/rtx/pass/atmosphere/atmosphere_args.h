@@ -23,10 +23,10 @@
 
 #include "rtx/utility/shader_types.h"
 
-// The multiple scattering texture (multiscattering_lut.comp.slang) is an atlas of tiles of multiscatteringLutSize^2
-// texels over (sun zenith cosine, altitude). Tile row 0 holds the isotropic estimate of the bake's first pass (only
-// its scratch copy keeps one), then the second moments of the radiance field that the R, G and B Rayleigh responses
-// need; each later row holds one relative azimuth of the aerosol response, one tile per view zenith.
+// Each multiple scattering tile spans solar zenith cosine and altitude.
+// The first row holds the isotropic estimate, the three Rayleigh moments tiles and ground sky irradiance.
+// Each later row holds one relative azimuth of the aerosol response, with one tile per view zenith.
+#define ATMOSPHERE_MS_GROUND_TILE 4
 #define ATMOSPHERE_MS_VIEW_ZENITH_COUNT 16
 #define ATMOSPHERE_MS_RELATIVE_AZIMUTH_COUNT 8
 #define ATMOSPHERE_MS_ATLAS_TILES_X ATMOSPHERE_MS_VIEW_ZENITH_COUNT
@@ -43,7 +43,7 @@ struct AtmosphereMultiscatteringBakeArgs {
 
 // Atmosphere parameters for Hillaire physically-based atmospheric scattering.
 struct AtmosphereArgs {
-  vec3 sunDirection;
+  vec3 sunDirection;  // Apparent direction at the observer, Y-up
   float planetRadius;  // in km
   
   // Illuminance driving the light scattered by air molecules. In the Physical coefficient mode this
@@ -74,7 +74,7 @@ struct AtmosphereArgs {
   uint skyViewLutHeight;
   float ozoneLayerWidth;  // Half-width of the ozone tent profile (km)
   float viewAltitude;     // Altitude of the baked LUTs' viewpoint (km), quantised when following the camera
-  uint pad3;
+  float sunVerticalScale; // Apparent vertical diameter divided by the geometric diameter
   
   // Derived parameters (computed on CPU)
   float atmosphereRadius;  // planetRadius + atmosphereThickness
@@ -96,17 +96,22 @@ struct AtmosphereArgs {
   // Rayleigh depolarisation term gamma = rho / (2 - rho) of Chandrasekhar's phase function. 0 = classic.
   float rayleighPhaseGamma;
 
-  // Boundary (mixing) layer aerosol profile: unit density up to the layer top, then the exponential
-  // tail scaled by mieBoundaryLayerTailScale. 0 height = pure exponential profile (paper default).
+  // A zero boundary layer height selects the paper's exponential aerosol profile.
   float mieBoundaryLayerHeight;      // km
   float mieBoundaryLayerTransition;  // km, half-width of the smooth layer top
-  float mieBoundaryLayerTailScale;   // Free troposphere / mixing layer concentration ratio
+  float mieBoundaryLayerTailScale;   // Free troposphere / ground concentration ratio
   // Draine phase shape: 0 = Henyey-Greenstein, 1 = Cornette-Shanks.
   float miePhaseAlpha;
 
+  // Change in OPAC coefficients from the ground to the cap at fixed particle abundance.
+  vec3 mieScatteringChange;
+  float mieHumidityInvHeight; // Signed by the humidity change, zero for uniform humidity
+  vec3 mieAbsorptionChange;
+  float mieLayerOpticalTop; // Optical height at the outer edge of the transition
+
   float mieForwardPeakWeight;  // Blend weight of the narrow HG forward lobe (sun aureole), 0 disables
   float mieForwardPeakG;       // Asymmetry of that forward lobe
-  uint pad0;
+  float airRefractivity; // Ground-level refractive index minus one, zero for straight rays
   uint multiscatteringStepCount;  // Ray march steps per direction of the multiple scattering bake
 
   // Tabulated aerosol phase function (OPAC Mie / T-matrix data), sampled by miePhase() instead of the
@@ -158,8 +163,9 @@ struct AtmosphereArgs {
   float aerialPerspectiveAerosolScale;
   // Linear view Z the G-buffer writes for a primary miss, which the tile depth pass treats as unbounded.
   float aerialPerspectiveMissLinearViewZ;
-  float pad1;
-  float pad2;
+  // Derived from the baked altitude, geometric elevation and air refractivity.
+  float horizonCosine; // Zenith cosine of the apparent horizon at the observer
+  float sunCosineOffset; // Apparent minus geometric solar zenith cosine at the observer
 };
 
 #ifdef __cplusplus

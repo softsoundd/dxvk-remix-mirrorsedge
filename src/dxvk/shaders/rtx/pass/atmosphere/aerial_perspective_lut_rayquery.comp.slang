@@ -49,6 +49,9 @@ Texture2D<float> AerialPerspectiveTileDepth;
 layout(binding = AERIAL_PERSPECTIVE_BINDING_PREV_TILE_DEPTH_INPUT)
 Texture2D<float> PrevAerialPerspectiveTileDepth;
 
+layout(binding = AERIAL_PERSPECTIVE_BINDING_CLEAR_SKY_INPUT)
+Texture2D ClearSkyViewLut;
+
 layout(binding = AERIAL_PERSPECTIVE_BINDING_LUT_OUTPUT, rgba16f)
 RWTexture3D<float4> AerialPerspectiveLutOutput;
 
@@ -84,7 +87,10 @@ float evalCloudySkyRatio(vec3 directionWorld, AtmosphereArgs args)
   const vec3 dirYUp = normalize(cloudWorldToYUp(directionWorld, args.isZUp != 0));
   const vec3 sky = sampleSkyAmbientForVolume(dirYUp, args, AtmosphereSkyViewLut);
   const vec4 layer = cloudSampleDome(CloudDome, CloudSampler, dirYUp, cb.cloudArgs);
-  const float skyLuminance = calcBt709Luminance(sky);
+
+  // The multiple scattering bake assumes clear air, so its reference sky excludes cloud shadows.
+  const vec3 clearSky = cloudSkyShadowsEnabled(cb.cloudArgs) ? sampleSkyAmbientForVolume(dirYUp, args, ClearSkyViewLut) : sky;
+  const float skyLuminance = calcBt709Luminance(clearSky);
   return skyLuminance > 1e-6f ? clamp(calcBt709Luminance(cloudCompositeOverSky(layer, sky)) / skyLuminance, 0.0f, 4.0f) : 1.0f;
 }
 

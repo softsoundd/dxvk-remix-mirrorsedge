@@ -177,7 +177,8 @@ namespace dxvk {
     void bindResourceView(const uint32_t slot, const Rc<DxvkImageView>& imageView, const Rc<DxvkBufferView>& bufferView);
 
     void getDenoiseArgs(NrdArgs& outPrimaryDirectNrdArgs, NrdArgs& outPrimaryIndirectNrdArgs, NrdArgs& outSecondaryNrdArgs);
-    void updateRaytraceArgsConstantBuffer(Resources::RaytracingOutput& rtOutput, const VkExtent3D& downscaledExtent, const VkExtent3D& targetExtent);
+    void updateRaytraceArgsConstantBuffer(Resources::RaytracingOutput& rtOutput, const VkExtent3D& downscaledExtent,
+                                         const VkExtent3D& targetExtent, const AtmosphereArgs& atmosphereArgs);
 
     D3D9RtxVertexCaptureData& allocAndMapVertexCaptureConstantBuffer();
     D3D9FixedFunctionVS& allocAndMapFixedFunctionVSConstantBuffer();
@@ -203,6 +204,8 @@ namespace dxvk {
     Rc<DxvkImageView> getAtmosphereMultiscatteringLutView() const;
     Rc<DxvkImageView> getAtmosphereAerosolPhaseLutView() const;
     Rc<DxvkImageView> getAtmosphereSkyViewLutView() const;
+    /** Sky background for ray misses, including cloud shadows in the air when enabled. */
+    Rc<DxvkImageView> getSkyBackgroundView() const;
 
     /** Returns the atmosphere object.
      *  Returns nullptr before Physical Atmosphere has been created. */
