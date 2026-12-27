@@ -184,6 +184,16 @@ int main() {
     "Skip the empty primary layer on the way to the upper deck",
     "Keep both upper crossings on a grazing ray when the primary is empty",
     "Exclude the gap and upper deck from the primary grid altitude range",
+    "Keep the optical depth of a sunlit column when the sun is high",
+    "Match integrated upper cloud shadows across the solar disc at three degrees",
+    "Avoid sharp shadow bands across ten metres of cloud height",
+    "Resolve the finite solar disc in grazing shadows",
+    "Avoid filtering the solar disc twice in the visibility probe",
+    "Average the light through clear and opaque halves of the disc",
+    "Keep direct and diffuse ground lighting on the same solar path",
+    "Keep shadows on tall clouds as the sun crosses the horizontal",
+    "Fade each half of the disc at its own distance to the deck",
+    "Exclude upper clouds beyond the planet's limb",
   };
 
   uint32_t results[std::size(kCases)] = {};

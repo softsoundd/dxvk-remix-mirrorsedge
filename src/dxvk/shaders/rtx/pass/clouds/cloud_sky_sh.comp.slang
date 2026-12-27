@@ -125,9 +125,9 @@ vec4 columnLightAt(vec2 xz, CloudArgs cloud, AtmosphereArgs atmosphere)
   const float lowerSun = 1.0f - cloudDiffuseTransmission(sunOd * lowerTransport);
   const float lowerSky = 1.0f - cloudDiffuseTransmission((od.x + od.y) * lowerTransport);
   const float transport = (1.0f - cloud.upperForwardPeak) * (1.0f - cloud.upperTruncatedAsymmetry);
-  const float sunDepth = cloudUpperDepth(p, atmosphere.sunDirection, cloud, atmosphere.planetRadius);
+  const vec2 sunDepth = cloudUpperDepths(p, sunDir, cloud, atmosphere.planetRadius, atmosphere.sunAngularRadius);
   const float skyDepth = cloudUpperColumnFraction(cloudUpperCover(xz, cloud)) * cloud.upperOpticalDepth;
-  const float sun = cloudDiffuseTransmission(transport * sunDepth);
+  const float sun = cloudMeanDiffuseTransmission(transport * sunDepth);
   const float sky = cloudDiffuseTransmission(transport * skyDepth);
   return vec4(lowerSun * sun, lowerSky * sky, lowerSky, 1.0f - sky);
 }
@@ -231,8 +231,8 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
   {
     const vec2 cell = (vec2(float(thread % kColumnSide), float(thread / kColumnSide)) + 0.5f) / float(kColumnSide);
     const float od = cloud.enabled ? sunGrid.SampleLevel(volumeSampler, vec3(cell.x, 0.5f / float(CLOUD_GRID_SIZE_Y), cell.y), 0).x : 0.0f;
-    float transmission = exp(-od * cloud.shadowExtinctionKm);
-    float sunDepth = od * cloud.extinctionKm * (1.0f - cloud.asymmetry);
+    vec2 beam = vec2(exp(-od * cloud.shadowExtinctionKm));
+    vec2 sunDepth = vec2(od * cloud.extinctionKm * (1.0f - cloud.asymmetry));
     const vec2 vertical = cloud.enabled ? ambientGrid.SampleLevel(volumeSampler, vec3(cell.x, 0.5f, cell.y), 0).xy : vec2(0.0f);
     float depth = (vertical.x + vertical.y) * cloud.extinctionKm * (1.0f - cloud.asymmetry);
     vec4 reflected = vec4(0.0f);
@@ -241,17 +241,15 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
       const float x = cloudWindowTexelToFieldKm(cell.x, cloud.gridOriginKm.x, cloud.gridExtentKm);
       const float z = cloudWindowTexelToFieldKm(cell.y, cloud.gridOriginKm.y, cloud.gridExtentKm);
       const vec3 p = vec3(x + cloud.windOffsetKm.x, cloud.baseAltitudeKm, z + cloud.windOffsetKm.y);
-      const float upper = cloudUpperDepth(p, atmosphere.sunDirection, cloud, atmosphere.planetRadius)
+      const vec2 upper = cloudUpperDepths(p, atmosphere.sunDirection, cloud, atmosphere.planetRadius, atmosphere.sunAngularRadius)
         * (1.0f - cloud.upperForwardPeak);
-      transmission *= exp(-upper);
+      beam *= exp(-upper);
       sunDepth += upper * (1.0f - cloud.upperTruncatedAsymmetry);
       depth += cloudUpperColumnFraction(cloudUpperCover(p.xz, cloud)) * cloud.upperOpticalDepth
         * (1.0f - cloud.upperForwardPeak) * (1.0f - cloud.upperTruncatedAsymmetry);
       reflected = columnLightAt(p.xz, cloud, atmosphere);
     }
-    // Only a fraction of intercepted sunlight reaches the ground. A thick
-    // deck should not transmit a fixed share at every optical depth.
-    transmission += (1.0f - transmission) * cloud.groundDiffuseShare * cloudDiffuseTransmission(sunDepth);
+    const float transmission = cloudGroundSunTransmission(beam, sunDepth, cloud.groundDiffuseShare);
     const vec2 groundSum = sumWaveBlock(vec4(transmission, cloudDiffuseTransmission(depth), 0.0f, 0.0f), thread).xy;
     const vec4 waveSum = sumWaveBlock(reflected, thread);
     if (leader)

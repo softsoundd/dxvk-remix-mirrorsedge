@@ -296,22 +296,39 @@ float cloudLowerBeamTransmittance(
 // The thinner deck uses an analytic column shared by the view, the sun probe and shadow rays.
 static const float kCloudUpperDepthKm = 0.5f;
 
+static const vec2 kUpperBankFrequency = vec2(0.066f, 0.18f);
+static const vec2 kUpperGroupFrequency = vec2(0.37f, 0.74f);
+static const float kUpperCellFrequency = 1.48f;
+static const vec3 kUpperWeatherWeights = vec3(0.47f, 0.30f, 0.23f);
+
 vec2 cloudUpperWind(vec2 lowerWind)
 {
   // Veer by 25 degrees and accelerate with height. This linear transform works for frame deltas too.
   return 1.5f * lowerWind + 0.7f * vec2(-lowerWind.y, lowerWind.x);
 }
 
-float cloudUpperCover(vec2 xz, CloudArgs cloud)
+vec2 cloudUpperKey(CloudArgs cloud)
+{
+  return cloudWeatherKey(cloud.weatherSeed ^ 0xa7c365adu);
+}
+
+vec2 cloudUpperAxes(vec2 v, vec2 key)
+{
+  const vec2 axis = normalize(key - vec2(32767.5f));
+  return vec2(dot(v, axis), dot(v, vec2(-axis.y, axis.x)));
+}
+
+float cloudUpperCover(vec2 xz, CloudArgs cloud, vec3 gain = vec3(1.0f))
 {
   const vec2 p = xz - cloudUpperWind(cloud.windOffsetKm);
-  const vec2 key = cloudWeatherKey(cloud.weatherSeed ^ 0xa7c365adu);
-  const vec2 axis = normalize(key - vec2(32767.5f));
-  const vec2 q = vec2(dot(p, axis), dot(p, vec2(-axis.y, axis.x)));
-  const float bank = cloudControlField2D(q * vec2(0.066f, 0.18f), 10.0f, key);
-  const float group = cloudControlField2D(q * vec2(0.37f, 0.74f) + 2.4f * bank, 32.0f, key);
-  const float cell = cloudControlField2D(p * 1.48f + 1.7f * group, 84.0f, key);
-  return dot(vec3(bank, group, cell), vec3(0.47f, 0.30f, 0.23f)) - 0.5f + 0.72f * (cloud.upperCoverage - 0.5f);
+  const vec2 key = cloudUpperKey(cloud);
+  const vec2 q = cloudUpperAxes(p, key);
+
+  // Filter each scale before it displaces the next one.
+  const float bank = lerp(0.5f, cloudControlField2D(q * kUpperBankFrequency, 10.0f, key), gain.x);
+  const float group = lerp(0.5f, cloudControlField2D(q * kUpperGroupFrequency + 2.4f * bank, 32.0f, key), gain.y);
+  const float cell = lerp(0.5f, cloudControlField2D(p * kUpperCellFrequency + 1.7f * group, 84.0f, key), gain.z);
+  return dot(vec3(bank, group, cell), kUpperWeatherWeights) - 0.5f + 0.72f * (cloud.upperCoverage - 0.5f);
 }
 
 float cloudUpperRange(float distanceKm, CloudArgs cloud)
@@ -319,42 +336,127 @@ float cloudUpperRange(float distanceKm, CloudArgs cloud)
   return 1.0f - smoothstep(0.75f * cloud.maxMarchKm, cloud.maxMarchKm, distanceKm);
 }
 
-// Mean integral of the eroded profile at a given weather value. A dense, neutral column
-// spans 0.105 to 0.81 of the layer and loses half of each 0.09 ramp at its two surfaces.
-float cloudUpperColumnFraction(float cover)
+// A dense column spans 0.105 to 0.81 of the layer and loses half of each 0.09 ramp.
+static const float kUpperColumnFraction = 0.81f - 0.105f - 0.09f;
+static const float kUpperCoverMin = -0.145f;
+static const float kUpperCoverMax = 0.25f;
+
+float cloudUpperColumnFraction(float cover, float widening = 0.0f)
 {
-  return (0.81f - 0.105f - 0.09f) * smoothstep(-0.145f, 0.25f, cover);
+  return kUpperColumnFraction * smoothstep(kUpperCoverMin - widening, kUpperCoverMax + widening, cover);
 }
 
-float cloudUpperDepth(vec3 positionKm, vec3 sunDir, CloudArgs cloud, float planetRadiusKm)
+// At grazing incidence the beam crosses several weather cells inside the upper layer.
+// Measure its footprint along the bank axes so long banks keep their shape.
+vec3 cloudUpperShadowGain(vec2 direction, float spanSquared, CloudArgs cloud)
+{
+  const vec2 axis = cloudUpperAxes(direction, cloudUpperKey(cloud));
+  const vec2 bank = axis * kUpperBankFrequency;
+  const vec2 group = axis * kUpperGroupFrequency;
+  const vec3 frequencySquared = vec3(dot(bank, bank), dot(group, group), kUpperCellFrequency * kUpperCellFrequency);
+  return 1.0f / (1.0f + 0.25f * spanSquared * frequencySquared);
+}
+
+// Each depth represents one half of the projected solar disc.
+// Average the transmitted light after extinction.
+vec2 cloudUpperDepths(vec3 positionKm, vec3 sunDir, CloudArgs cloud, float planetRadiusKm, float sunRadius)
 {
   const float top = cloud.upperBaseKm + kCloudUpperDepthKm;
-  if (cloud.upperCoverage <= 0.0f || positionKm.y >= top || sunDir.y <= 0.0f)
+  if (cloud.upperCoverage <= 0.0f || positionKm.y >= top)
   {
-    return 0.0f;
+    return vec2(0.0f);
   }
+
+  // A tower can still see the sun below the horizontal until the planet blocks the ray.
+  if (sunDir.y < 0.0f)
+  {
+    float nearKm;
+    float farKm;
+    if (cloudShellRoots(positionKm.y, sunDir.y, 0.0f, planetRadiusKm, nearKm, farKm))
+    {
+      return vec2(0.0f);
+    }
+  }
+
   const float bottom = max(positionKm.y, cloud.upperBaseKm);
   const float middle = 0.5f * (bottom + top);
   const float t = cloudShellDistance(positionKm.y, sunDir.y, middle, planetRadiusKm);
-  if (t < 0.0f || t >= cloud.maxMarchKm)
+  const float mu = max(1e-4f, ((planetRadiusKm + positionKm.y) * sunDir.y + t) / (planetRadiusKm + middle));
+  const float radius = t * max(sunRadius, 0.0f) / mu;
+
+  // The nearer semicircle can reach the deck even when the disc centre is out of range.
+  const float centroid = min(t, radius * (4.0f / (3.0f * kPi)));
+  if (t < 0.0f || t - centroid >= cloud.maxMarchKm)
   {
-    return 0.0f;
+    return vec2(0.0f);
   }
-  const float mu = max(0.05f, ((planetRadiusKm + positionKm.y) * sunDir.y + t) / (planetRadiusKm + middle));
-  const float path = (top - bottom) / (mu * kCloudUpperDepthKm);
-  const float cover = cloudUpperCover(positionKm.xz + sunDir.xz * t, cloud);
-  return cloudUpperColumnFraction(cover) * cloud.upperOpticalDepth * path * cloudUpperRange(t, cloud);
+
+  const float path = (top - bottom) / (max(mu, 0.05f) * kCloudUpperDepthKm);
+  const float depth = cloud.upperOpticalDepth * path;
+  const vec2 centre = positionKm.xz + sunDir.xz * t;
+  const float thickness = kUpperColumnFraction * (top - bottom);
+  const float spanSquared = thickness * thickness * saturate(1.0f - mu * mu) / (mu * mu) + radius * radius;
+  const float blend = smoothstep(1.0f, 4.0f, spanSquared * kUpperCellFrequency * kUpperCellFrequency);
+  if (blend <= 0.0f)
+  {
+    return vec2(depth * cloudUpperRange(t, cloud) * cloudUpperColumnFraction(cloudUpperCover(centre, cloud)));
+  }
+
+  const vec2 direction = sunDir.xz * rsqrt(max(dot(sunDir.xz, sunDir.xz), 1e-8f));
+  const vec3 gain = cloudUpperShadowGain(direction, blend * spanSquared, cloud);
+
+  // Broaden the coverage ramp to account for unresolved cloud at a bank's edge.
+  // Cubic interpolation retains 26/35 of the lattice variance per axis.
+  const float variance = dot(kUpperWeatherWeights * kUpperWeatherWeights, 1.0f - gain * gain);
+  const float width = kUpperCoverMax - kUpperCoverMin;
+  const float kAxisVariance = 26.0f / 35.0f;
+  const float widening = 0.5f * (sqrt(width * width + variance * kAxisVariance * kAxisVariance) - width);
+
+  // Project the horizontal offset onto the beam for the range fade.
+  const vec2 offset = direction * (blend * centroid);
+  const float along = dot(offset, sunDir.xz);
+  const float nearColumn = cloudUpperColumnFraction(cloudUpperCover(centre - offset, cloud, gain), widening);
+  const float farColumn = sunRadius > 0.0f && t + along < cloud.maxMarchKm
+    ? cloudUpperColumnFraction(cloudUpperCover(centre + offset, cloud, gain), widening)
+    : nearColumn;
+  return depth * vec2(nearColumn * cloudUpperRange(t - along, cloud), farColumn * cloudUpperRange(t + along, cloud));
 }
 
-float cloudUpperBeam(vec3 positionKm, vec3 sunDir, CloudArgs cloud, float planetRadiusKm, bool disc)
+float cloudMeanTransmission(vec2 depths)
 {
+  const vec2 light = exp(-depths);
+  return 0.5f * (light.x + light.y);
+}
+
+float cloudUpperBeam(vec3 positionKm, vec3 sunDir, CloudArgs cloud, float planetRadiusKm, bool disc, float sunRadius = 0.0f)
+{
+  // The visibility probe already traces individual rays across the solar disc.
   const float forward = disc ? 0.0f : cloud.upperForwardPeak;
-  return exp(-(1.0f - forward) * cloudUpperDepth(positionKm, sunDir, cloud, planetRadiusKm));
+  const vec2 depths = cloudUpperDepths(positionKm, sunDir, cloud, planetRadiusKm, disc ? 0.0f : sunRadius);
+  return cloudMeanTransmission((1.0f - forward) * depths);
 }
 
 float cloudDiffuseTransmission(float transportDepth)
 {
   return 1.0f / (1.0f + 0.75f * transportDepth);
+}
+
+vec2 cloudDiffuseTransmission(vec2 transportDepths)
+{
+  return vec2(cloudDiffuseTransmission(transportDepths.x), cloudDiffuseTransmission(transportDepths.y));
+}
+
+float cloudMeanDiffuseTransmission(vec2 transportDepths)
+{
+  const vec2 light = cloudDiffuseTransmission(transportDepths);
+  return 0.5f * (light.x + light.y);
+}
+
+float cloudGroundSunTransmission(vec2 beam, vec2 transportDepths, float diffuseShare)
+{
+  // Only light intercepted on a given path can scatter down that path.
+  const vec2 light = beam + (1.0f - beam) * diffuseShare * cloudDiffuseTransmission(transportDepths);
+  return 0.5f * (light.x + light.y);
 }
 
 // The first return from below, followed by successive reflections across the gap.
@@ -379,14 +481,14 @@ vec2 cloudReturnOriginKm(CloudArgs cloud)
 
 float cloudBeamTransmittance(
   Texture3D<float4> sunGrid, Texture2D<float> shadowMap, SamplerState volumeSampler,
-  vec3 positionKm, vec3 sunDirYUp, float extinctionKm, CloudArgs cloud, float planetRadiusKm, bool disc = false)
+  vec3 positionKm, vec3 sunDirYUp, float extinctionKm, CloudArgs cloud, float planetRadiusKm, bool disc = false, float sunRadius = 0.0f)
 {
   const float lower = cloudLowerBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDirYUp, extinctionKm, cloud, planetRadiusKm);
   if (cloud.upperCoverage <= 0.0f || lower <= 0.0f)
   {
     return lower;
   }
-  return lower * cloudUpperBeam(positionKm, sunDirYUp, cloud, planetRadiusKm, disc);
+  return lower * cloudUpperBeam(positionKm, sunDirYUp, cloud, planetRadiusKm, disc, sunRadius);
 }
 
 float cloudReportedTransmittance(float transmittance, float exitTransmittance)
@@ -406,7 +508,7 @@ float cloudSunTransmittance(
 
   const vec3 positionKm = cloudWorldPositionToKm(worldPosition, cloud, atmosphere);
   const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, atmosphere.sunDirection,
-    cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius);
+    cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius, false, atmosphere.sunAngularRadius);
   return lerp(1.0f, beam, saturate(cloud.shadowStrength));
 }
 

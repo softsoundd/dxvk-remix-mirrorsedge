@@ -256,6 +256,37 @@ int testLayerOrder(vec3 dir, CloudArgs cloud, float radiusKm)
   return order;
 }
 
+// Integrate the projected column along the dense part of the upper layer.
+// Weight each elevation by the width of its slice through the solar disc.
+float testUpperTransmission(vec3 p, float elevation, float sunRadius, CloudArgs cloud, float radiusKm)
+{
+  const int kSlices = 9;
+  const int kSamples = 24;
+  const float middle = cloud.upperBaseKm + 0.5f * kCloudUpperDepthKm;
+  const float halfDepth = 0.5f * kCloudUpperDepthKm * kUpperColumnFraction;
+  float sum = 0.0f;
+  float weights = 0.0f;
+  for (int i = 0; i < kSlices; ++i)
+  {
+    const float u = (2.0f * float(i) + 1.0f) / float(kSlices) - 1.0f;
+    const float weight = sqrt(1.0f - u * u);
+    const float angle = elevation + u * sunRadius;
+    const float entry = cloudShellDistance(p.y, sin(angle), middle - halfDepth, radiusKm);
+    const float exitKm = cloudShellDistance(p.y, sin(angle), middle + halfDepth, radiusKm);
+    float column = 0.0f;
+    for (int j = 0; j < kSamples; ++j)
+    {
+      const float t = lerp(entry, exitKm, (float(j) + 0.5f) / float(kSamples));
+      const float cover = cloudUpperCover(p.xz + vec2(t * cos(angle), 0.0f), cloud);
+      column += cloudUpperColumnFraction(cover);
+    }
+    const float path = (exitKm - entry) / (2.0f * halfDepth);
+    sum += weight * exp(-column / float(kSamples) * path * cloud.upperOpticalDepth * (1.0f - cloud.upperForwardPeak));
+    weights += weight;
+  }
+  return sum / weights;
+}
+
 // A ray that grazes the planet below both layers without reaching the ground.
 vec3 testGrazingDirection(CloudArgs cloud, float radiusKm)
 {
@@ -780,4 +811,64 @@ void testCloudMarch(uniform RWStructuredBuffer<uint> results)
   results[154] = testLayerOrder(limb, layers, radiusKm) == 22;
   results[155] = cloudInPrimaryLayer(2.0f, layers) && !cloudInPrimaryLayer(4.0f, layers)
               && !cloudInPrimaryLayer(4.75f, layers);
+
+  // Aim the high sun at the dense column used by the vertical beam test.
+  layers.maxMarchKm = 160.0f;
+  const float sunRadius = 0.5f * 0.545f * kPi / 180.0f;
+  const vec3 highSun = vec3(0.6f, 0.8f, 0.0f);
+  const float middleKm = layers.upperBaseKm + 0.5f * kCloudUpperDepthKm;
+  const float distanceKm = cloudShellDistance(underDeck.y, highSun.y, middleKm, radiusKm);
+  const float highMu = ((radiusKm + underDeck.y) * highSun.y + distanceKm) / (radiusKm + middleKm);
+  const vec3 receiver = underDeck - vec3(highSun.x * distanceKm, 0.0f, 0.0f);
+  const vec2 highDepths = cloudUpperDepths(receiver, highSun, layers, radiusKm, sunRadius);
+  results[156] = highDepths.x > 0.0f && highDepths.x == highDepths.y && abs(highDepths.x - upperTau / highMu) < 1e-5f;
+
+  layers.upperCoverage = 0.38f;
+  layers.upperOpticalDepth = 4.7f;
+  const uint kSeeds = 256u;
+  const float elevation = 3.0f * kPi / 180.0f;
+  const vec3 lowSun = vec3(cos(elevation), sin(elevation), 0.0f);
+  const vec3 p = vec3(0.0f, 1.75f, 0.0f);
+  float error = 0.0f;
+  float bias = 0.0f;
+  float variation = 0.0f;
+  float discDifference = 0.0f;
+  bool singleRay = true;
+  for (uint i = 0u; i < kSeeds; ++i)
+  {
+    layers.weatherSeed = i;
+    const float expected = testUpperTransmission(p, elevation, sunRadius, layers, radiusKm);
+    const float beam = cloudUpperBeam(p, lowSun, layers, radiusKm, false, sunRadius);
+    error += abs(beam - expected);
+    bias += beam - expected;
+    variation += abs(beam - cloudUpperBeam(p + vec3(0.0f, 0.01f, 0.0f), lowSun, layers, radiusKm, false, sunRadius));
+    discDifference += abs(beam - cloudUpperBeam(p, lowSun, layers, radiusKm, false));
+    singleRay = singleRay && cloudUpperBeam(p, lowSun, layers, radiusKm, true, sunRadius)
+                           == cloudUpperBeam(p, lowSun, layers, radiusKm, true);
+  }
+  results[157] = error / float(kSeeds) < 0.14f && abs(bias / float(kSeeds)) < 0.06f;
+  results[158] = variation / float(kSeeds) < 0.03f;
+  results[159] = discDifference / float(kSeeds) > 0.001f;
+  results[160] = singleRay;
+  results[161] = abs(cloudMeanTransmission(vec2(0.0f, 20.0f)) - 0.5f) < 1e-5f;
+
+  // The clear half passes its beam and contributes no diffuse light.
+  const float ground = cloudGroundSunTransmission(vec2(1.0f, 0.25f), vec2(0.0f, 4.0f), 0.5f);
+  results[162] = abs(ground - 0.5f * (1.0f + 0.25f + 0.75f * 0.5f * cloudDiffuseTransmission(4.0f))) < 1e-5f;
+
+  // A high tower still sees the deck when the sun dips below the horizontal.
+  layers.upperCoverage = 1.0f;
+  const vec3 tower = vec3(0.0f, 3.75f, 0.0f);
+  const vec3 horizon = vec3(1.0f, 0.0f, 0.0f);
+  const vec3 justBelow = normalize(vec3(1.0f, -0.0002f, 0.0f));
+  results[163] = cloudUpperBeam(tower, horizon, layers, radiusKm, false, sunRadius) < 0.1f
+              && cloudUpperBeam(tower, justBelow, layers, radiusKm, false, sunRadius) < 0.1f;
+
+  layers.maxMarchKm = cloudShellDistance(tower.y, horizon.y, middleKm, radiusKm);
+  const vec2 atLimit = cloudUpperDepths(tower, horizon, layers, radiusKm, sunRadius);
+  results[164] = atLimit.x > 0.0f && atLimit.y == 0.0f;
+
+  layers.maxMarchKm = 1000.0f;
+  const vec3 belowLimb = normalize(vec3(1.0f, -0.05f, 0.0f));
+  results[165] = all(cloudUpperDepths(tower, belowLimb, layers, radiusKm, sunRadius) == vec2(0.0f));
 }

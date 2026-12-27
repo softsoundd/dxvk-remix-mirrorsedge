@@ -107,7 +107,7 @@ void main(uint3 threadId : SV_DispatchThreadID) {
             cloudAltitudeAlong(origin.y, direction.y, ts, atmosphere.planetRadius),
             cloud.cameraPositionKm.z + direction.z * ts);
           const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDir,
-            cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius);
+            cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius, false, atmosphere.sunAngularRadius);
           sunShadowing *= lerp(1.0f, beam, saturate(cloud.shadowStrength));
         }
 

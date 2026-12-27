@@ -479,13 +479,15 @@ vec3 cloudEvalSource(
 
     // Split the light leaving the upper layer into a narrow beam and a diffuse
     // component. Only the beam retains the solar phase function.
-    const float depth = cloudUpperDepth(positionKm, sunDir, cloud, atmosphere.planetRadius) * (1.0f - cloud.upperForwardPeak);
-    const float beam = exp(-depth);
-    // The neighbour can catch light that this column misses. Attenuate
-    // only the excess slanted path, important under a low sun.
+    const vec2 depth = cloudUpperDepths(positionKm, sunDir, cloud, atmosphere.planetRadius, atmosphere.sunAngularRadius)
+      * (1.0f - cloud.upperForwardPeak);
+    const float beam = cloudMeanTransmission(depth);
+
+    // A neighbouring lobe can catch light this column misses. Attenuate only the excess slanted path.
     const float excess = max(0.0f, odSun - (odVertical.x + odVertical.y));
     neighbouringBeam = beam * cloudDiffuseTransmission(transport * excess);
-    scatteredBeam = max(cloudDiffuseTransmission(depth * (1.0f - cloud.upperTruncatedAsymmetry)) - beam, 0.0f);
+
+    scatteredBeam = max(cloudMeanDiffuseTransmission(depth * (1.0f - cloud.upperTruncatedAsymmetry)) - beam, 0.0f);
     sun = beam * (sun + vec3(max(octaves, cloud.msFloorWeight * diffuse)));
     source += sunIrradiance * sun;
   }
