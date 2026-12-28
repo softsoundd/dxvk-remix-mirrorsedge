@@ -304,7 +304,9 @@ These neutral examples use full coverage, an identity grade, gamma 2.0 and a Fai
 
 **Streaming and mesh LODs.** Recovery uses the resolved colour. Textured and constant surfaces get the same response at the same colour and coverage. There is no separate albedo lookup or sharpening step. Changes to the rendered colour, lighting or silhouette can still be visible when a texture streams in or the mesh changes.
 
-**Coverage history.** The shader estimates angular width from the reference width and absolute view depth. Coverage falls smoothly from one at four arcminutes to zero at one arcminute. The shader reconstructs coverage from a jitter-corrected 2×2 footprint and reprojects the previous frame's coverage using motion vectors. It clamps history to the footprint's range and one standard deviation around the mean, then blends in one eighth of the current sample. Inside the fade, a tolerance of up to five R8 steps absorbs small changes in mesh depth. The tolerance falls to zero at full coverage and at excluded pixels.
+**Coverage history.** The shader estimates angular width from the reference width and absolute view depth. Coverage falls smoothly from one at four arcminutes to zero at one arcminute. The shader reconstructs coverage from a jitter-corrected 2×2 footprint. If all four samples are zero or all four are one, it writes that value without reading motion or history.
+
+For other footprints, the shader uses motion vectors to reproject the previous frame's coverage. It clamps history to the footprint's range and one standard deviation around the mean, then blends in one eighth of the current sample. Inside the fade, a tolerance of up to five R8 steps absorbs small changes in mesh depth even when all four samples have the same partial coverage.
 
 Two R8 history textures cost about 16 MiB at 3840 × 2160. A camera cut, resize, frame gap or change in reference width resets history. Uniform recovery and disabled recovery skip the full-size textures.
 

@@ -2280,47 +2280,6 @@ void geometryResolverSelectIntegrationSurface(inout GeometryFlags flags, bool re
   flags.primarySelectedIntegrationSurface = !flags.secondarySurfaceMask || !reflectionSelected;
 }
 
-// Performs SHaRC specific updates on a primary ray miss
-void updateSharcOnGBufferMiss(
-  uvec2 pixelCoordinate,
-  uvec2 compactedCoordinate,
-  f16vec3 direction,
-  bool isSkyRadianceValid = false,
-  vec3 skyRadiance = 0.xxx)
-{
-  // Note: Query does not need any processing on a miss
-
-#if SHARC_UPDATE
-  if (!hasGBufferSlot(compactedCoordinate))
-  {
-    return;
-  }
-
-  if (cb.sparseRenderingArgs.resampledSharcUpdatePaths)
-  {
-    return;
-  }
-
-  // First check this pixel has an active update path associated with it
-  if (!Sharc::calculateIfPixelHasActiveUpdatePath(pixelCoordinate, cb.sharcArgs))
-  {
-    return; // There's no active update path for this pixel
-  }
-
-  if (!isSkyRadianceValid)
-  {
-    // Calculate sky radiance here since non-PSRed primary rays have volume attenuated sky value applied on composition
-    // and that's incompatible with SHaRC update that completes prior to that
-    skyRadiance = cb.skyBrightness * SkyProbe.SampleLevel(direction, 0);
-  }
-
-  SharcState sharcState;
-  SharcInit(sharcState);
-
-  Sharc::onMiss(sharcState, cb.sharcArgs, skyRadiance);
-#endif
-}
-
 // Performs SHaRC specific updates on a primary ray hit
 void updateSharcOnGBufferHit(
   uvec2 pixelCoordinate,
@@ -2784,27 +2743,10 @@ void geometryResolverFinish(PrimaryRayResult result, inout GeometryResolverState
     }
   }
 
-  // Output a miss
   if (!rayInteractionHasHit(rayInteraction))
   {
-    // Composite adds the sky in calculateSkyRadiance(), so only the radiance caches take it here.
-    bool isSkyRadianceValid = false;
-    vec3 skyRadiance = vec3(0.0f);
-#ifdef ATMOSPHERE_AVAILABLE
-    if (cb.skyMode == 1)
-    {
-      skyRadiance = sampleSkyViewLutRadiance(AtmosphereSkyViewLut, ray.direction, cb.atmosphereArgs, cb.isZUp != 0);
-
-      // The camera ray never runs NEE, so the sun disc has to come from the environment here.
-      skyRadiance += evalSunDisk(ray.direction, AtmosphereTransmittanceLut, cb.atmosphereArgs, cb.isZUp != 0);
-      isSkyRadianceValid = true;
-    }
-#endif
-
+    // Composite adds the primary sky. SHaRC has no vertices to update before the first hit.
     updateNrcOnGBufferMiss(geometryResolverState.pixelCoordinate, geometryResolverState.compactedCoordinate);
-
-    updateSharcOnGBufferMiss(geometryResolverState.pixelCoordinate, geometryResolverState.compactedCoordinate,
-      geometryResolverState.direction, isSkyRadianceValid, skyRadiance);
 
     if (hasGBufferSlot(geometryResolverState.compactedCoordinate))
     {
@@ -3565,18 +3507,14 @@ void geometryPSRResolverVertex(
     geometryPSRResolverState.attenuation *= volumeTransmittance;
   }
 
-  // Accumulate Segment Hit Distance
-  // Note: Only accumulate hit distance if the current ray interaction was not a miss.
-
-  vec3 skyRadiance = vec3(0.f);
-
   if (rayInteractionHasHit(rayInteraction))
   {
     geometryPSRResolverState.accumulatedHitDistance += geometryPSRResolverState.segmentHitDistance;
   }
-  // The sky feeds the radiance the lean variant does not write, so sampling it is work with nowhere to go.
   else if (!GBUFFER_FEATURE_LEAN)
   {
+    // Only the full PSR pass writes sky radiance.
+    vec3 skyRadiance;
 #ifdef ATMOSPHERE_AVAILABLE
     if (cb.skyMode == 1)
     {
@@ -3633,7 +3571,6 @@ void geometryPSRResolverVertex(
     else
 #endif
     {
-      // Output radiance from sky probe
       skyRadiance = cb.skyBrightness * SkyProbe.SampleLevel(ray.direction, 0);
     }
 
@@ -3684,8 +3621,6 @@ void geometryPSRResolverVertex(
     if (geometryPSRResolverState.selectedIntegrationSurface)
     {
       updateNrcOnGBufferMiss(geometryPSRResolverState.pixelCoordinate, geometryPSRResolverState.compactedCoordinate);
-      updateSharcOnGBufferMiss(geometryPSRResolverState.pixelCoordinate, geometryPSRResolverState.compactedCoordinate,
-        geometryPSRResolverState.direction, true, skyRadiance);
     }
 
     // Output Miss
@@ -3777,8 +3712,6 @@ void geometryPSRResolverVertex(
     if (geometryPSRResolverState.selectedIntegrationSurface)
     {
       updateNrcOnGBufferMiss(geometryPSRResolverState.pixelCoordinate, geometryPSRResolverState.compactedCoordinate);
-      updateSharcOnGBufferMiss(geometryPSRResolverState.pixelCoordinate, geometryPSRResolverState.compactedCoordinate,
-        geometryPSRResolverState.direction, true, vec3(0.0f));
     }
     geometryResolverOutputMissDynamic(
       geometryPSRResolverState.primarySurface, geometryPSRResolverState.selectedIntegrationSurface,
@@ -4146,10 +4079,13 @@ void geometryResolver(ivec2 pixelCoordinate)
   GeometryResolverState geometryResolverState =
     geometryResolverStateCreateEmpty(u16vec2(pixelCoordinate), u16vec2(compactedCoordinate));
 
+#ifdef RT_TRACE_RAY
+  // RayQuery always reaches geometryResolverFinish, which writes attenuation for both hits and misses.
   if (!GBUFFER_FEATURE_LEAN)
   {
     PrimarySkyAttenuation[pixelCoordinate] = packAttenuation(vec3(1.f));
   }
+#endif
 
   // Coverage stays dense because compacted lighting attenuation also includes fog and transmission.
   if (!GBUFFER_FEATURE_LEAN && cb.enableCoverageAov)

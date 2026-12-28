@@ -24,6 +24,8 @@
 //!>       RTXDI_NO_PORTALS=0
 //!variant rtxdi_temporal_reuse_no_portals.comp
 //!>       RTXDI_NO_PORTALS=1
+//!variant rtxdi_initial_temporal_no_portals.comp
+//!>       RTXDI_NO_PORTALS=1 RTXDI_COMBINED_SAMPLING
 //!end-variants
 
 #define USE_32BIT_RAY_DIRECTION 1
@@ -78,13 +80,20 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
   uint8_t previousBestLightPortalIdx;
   loadPreviousBestLight(rng, prevPixelCenter, previousBestLightIndex, previousBestLightPortalIdx);
 
+#ifdef RTXDI_COMBINED_SAMPLING
+  // Initial visibility uses the unshifted surface. Temporal reuse needs the shadow terminator offset.
+  RAB_Surface initialSurface = surface;
+  initialSurface.minimalSurfaceInteraction.shadowTerminatorOffset = 0.0f;
+  RTXDI_Reservoir state = sampleInitialLights(initialSurface, rng, previousBestLightIndex, previousBestLightPortalIdx);
+#else
   RTXDI_Reservoir state = RAB_LoadReservoirAtIndex(pixelCoordinate, RTXDI_GetTemporalOutputPage(), launchIndex);
-  if (cb.lightCount != 0)
+  if (cb.lightCount)
   {
     RTXDI_SkipRandomLightsRng(rng);
     RTXDI_SkipSingleLightRng(rng, previousBestLightIndex);
     RAB_SkipRandoms(rng, 1);
   }
+#endif
 #endif
 
   const float4 virtualMotion = PrimaryVirtualMotionVector[compactedCoordinate];

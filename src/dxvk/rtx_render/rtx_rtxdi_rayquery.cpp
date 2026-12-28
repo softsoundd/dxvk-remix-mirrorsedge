@@ -44,6 +44,7 @@
 
 #include <rtx_shaders/rtxdi_initial_sampling.h>
 #include <rtx_shaders/rtxdi_initial_sampling_no_portals.h>
+#include <rtx_shaders/rtxdi_initial_temporal_no_portals.h>
 #include <rtx_shaders/rtxdi_spatial_reuse.h>
 #include <rtx_shaders/rtxdi_spatial_reuse_no_bsdf_detail.h>
 #include <rtx_shaders/rtxdi_spatial_reuse_no_portals.h>
@@ -337,6 +338,10 @@ namespace dxvk {
       return GET_SHADER_VARIANT(VK_SHADER_STAGE_COMPUTE_BIT, RTXDIInitialSamplingShader, rtxdi_initial_sampling_no_portals);
     }
 
+    Rc<DxvkShader> getRtxdiCombinedSamplingShader() {
+      return GET_SHADER_VARIANT(VK_SHADER_STAGE_COMPUTE_BIT, RTXDITemporalReuseShader, rtxdi_initial_temporal_no_portals);
+    }
+
     Rc<DxvkShader> getRtxdiTemporalReuseShader(bool usePortalShaderVariants) {
       if (usePortalShaderVariants) {
         return RTXDITemporalReuseShader::getShader();
@@ -383,6 +388,8 @@ namespace dxvk {
         AutoShaderPipelinePrewarmer::registerComputeShaderForPrewarm([] {
           return getRtxdiInitialSamplingShader(false);
         });
+
+        AutoShaderPipelinePrewarmer::registerComputeShaderForPrewarm(getRtxdiCombinedSamplingShader);
 
         AutoShaderPipelinePrewarmer::registerComputeShaderForPrewarm([] {
           return getRtxdiTemporalReuseShader(false);
@@ -581,15 +588,15 @@ namespace dxvk {
     VkExtent3D workgroups = util::computeBlockCount(numRaysExtent,
       VkExtent3D{ COMPACT_ACTIVE_PIXELS_CONSUMER_GROUP_SIZE_X, COMPACT_ACTIVE_PIXELS_CONSUMER_GROUP_SIZE_Y, 1 });
     const bool usePortalShaderVariants = useRtxdiPortalShaderVariants();
+    const bool compactedGBuffer = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+    const bool spatialReuseReadsConfidence = rtOutput.m_raytraceArgs.rtxdiSpatialSamples != rtOutput.m_raytraceArgs.rtxdiDisocclusionSamples;
 
     const uint32_t cacheCapacity = ctx->getCommonObjects()->getResources().getCompactedStorageCapacity();
     const VkDeviceSize cacheSize = VkDeviceSize(std::max(1u, cacheCapacity)) * kMaxSparseSpatialSamples * sizeof(uint32_t);
     const VkDeviceSize guideSize = VkDeviceSize(std::max(1u, cacheCapacity)) * 4 * sizeof(uint32_t);
-    const bool useSelectionPrepass = rtOutput.m_raytraceArgs.enableRtxdiSpatialReuse &&
-      rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
-    const bool useTemporalSelectionPrepass = rtOutput.m_raytraceArgs.enableRtxdiTemporalReuse &&
-      rtOutput.m_raytraceArgs.rtxdiMaxHistoryLength > 0 &&
-      rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
+    const bool useSelectionPrepass = compactedGBuffer && rtOutput.m_raytraceArgs.enableRtxdiSpatialReuse;
+    const bool useTemporalSelectionPrepass = compactedGBuffer && rtOutput.m_raytraceArgs.enableRtxdiTemporalReuse &&
+      rtOutput.m_raytraceArgs.rtxdiMaxHistoryLength > 0;
     const auto updateSelectionBuffer = [&](Rc<DxvkBuffer>& buffer, bool enable, VkDeviceSize size, const char* name) {
       if (!enable) {
         buffer = nullptr;
@@ -644,7 +651,6 @@ namespace dxvk {
       ctx->bindResourceView(RTXDI_REUSE_BINDING_PREVIOUS_BLOCK_RANK_OFFSETS_INPUT, rtOutput.m_sparseRenderingPreviousBlockRankOffsets.view, nullptr);
 
       // Spatial reuse rebuilds inactive neighbors from these. See RAB_GetInactiveGBufferSurface.
-      const bool compactedGBuffer = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
       ctx->bindResourceView(RTXDI_REUSE_BINDING_WORLD_POSITION_DENSE_INPUT, rtOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal().view(Resources::AccessType::Read), nullptr);
       ctx->bindResourceView(RTXDI_REUSE_BINDING_SHARED_FLAGS_DENSE_INPUT,
         compactedGBuffer
@@ -662,7 +668,7 @@ namespace dxvk {
 
       // Inputs / Outputs
 
-      // Initial sampling writes the scratch page before temporal reuse reads the history, so this takes the buffer back.
+      // Reclaim the scratch page from PSR. Temporal reuse reads history from a separate page.
       ctx->bindResourceBuffer(RTXDI_REUSE_BINDING_RTXDI_RESERVOIR_INPUT_OUTPUT, rtOutput.m_downscaled.rtxdiReservoirBuffer.slice(Resources::AccessType::Write));
       ctx->bindResourceView(RTXDI_REUSE_BINDING_LAST_GBUFFER_INPUT_OUTPUT, rtOutput.m_downscaled.gbufferLast.view, nullptr);
 
@@ -675,17 +681,25 @@ namespace dxvk {
           ? nullptr
           : rtOutput.m_downscaled.primaryRtxdiTemporalPosition.view(Resources::AccessType::Write), nullptr);
 
-      {
-        ScopedGpuProfileZone(ctx, "RTXDI Initial Sampling");
-        ctx->bindResourceBuffer(RTXDI_REUSE_BINDING_SELECTION_GUIDE_INPUT_OUTPUT, optionalBufferSlice(m_neighborGuide));
-        ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getRtxdiInitialSamplingShader(usePortalShaderVariants));
-        SparseRendering::dispatchCompactedConsumer(*ctx, rtOutput, workgroups);
-      }
+      ctx->bindResourceBuffer(RTXDI_REUSE_BINDING_NEIGHBOR_CACHE_INPUT_OUTPUT, optionalBufferSlice(m_neighborCache));
 
-      {
+      // Sparse spatial selection reads the guide written by initial sampling.
+      // Adaptive spatial reuse depends on the order of the temporal pass's in-place confidence updates.
+      const bool combineSampling = !compactedGBuffer && !usePortalShaderVariants && !spatialReuseReadsConfidence;
+
+      if (combineSampling) {
+        ScopedGpuProfileZone(ctx, "RTXDI Initial Sampling and Temporal Reuse");
+        ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getRtxdiCombinedSamplingShader());
+        SparseRendering::dispatchCompactedConsumer(*ctx, rtOutput, workgroups);
+      } else {
+        {
+          ScopedGpuProfileZone(ctx, "RTXDI Initial Sampling");
+          ctx->bindResourceBuffer(RTXDI_REUSE_BINDING_SELECTION_GUIDE_INPUT_OUTPUT, optionalBufferSlice(m_neighborGuide));
+          ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getRtxdiInitialSamplingShader(usePortalShaderVariants));
+          SparseRendering::dispatchCompactedConsumer(*ctx, rtOutput, workgroups);
+        }
+
         ScopedGpuProfileZone(ctx, "RTXDI Temporal Reuse");
-        ctx->bindResourceBuffer(RTXDI_REUSE_BINDING_NEIGHBOR_CACHE_INPUT_OUTPUT,
-          optionalBufferSlice(m_neighborCache));
         if (useTemporalSelectionPrepass) {
           ScopedGpuProfileZone(ctx, "RTXDI Temporal Neighbor Selection");
           ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getRtxdiTemporalSelectionShader(usePortalShaderVariants));
@@ -731,7 +745,6 @@ namespace dxvk {
       ctx->bindResourceView(RTXDI_REUSE_BINDING_PREVIOUS_BLOCK_RANK_OFFSETS_INPUT, rtOutput.m_sparseRenderingPreviousBlockRankOffsets.view, nullptr);
 
       // Spatial reuse rebuilds inactive neighbors from these. See RAB_GetInactiveGBufferSurface.
-      const bool compactedGBuffer = rtOutput.m_raytraceArgs.sparseRenderingArgs.mode != SparseRenderingMode::Off;
       ctx->bindResourceView(RTXDI_REUSE_BINDING_WORLD_POSITION_DENSE_INPUT, rtOutput.getCurrentPrimaryWorldPositionWorldTriangleNormal().view(Resources::AccessType::Read), nullptr);
       ctx->bindResourceView(RTXDI_REUSE_BINDING_SHARED_FLAGS_DENSE_INPUT,
         compactedGBuffer
@@ -768,10 +781,11 @@ namespace dxvk {
         optionalBufferSlice(m_spatialNeighborCache));
       if (useSelectionPrepass) {
         ScopedGpuProfileZone(ctx, "RTXDI Spatial Neighbor Selection");
-        // Equal sample counts skip the confidence read, so the confidence that temporal reuse writes stays unbound.
-        const bool readsConfidence = rtOutput.m_raytraceArgs.rtxdiSpatialSamples != rtOutput.m_raytraceArgs.rtxdiDisocclusionSamples;
+
+        // With equal sample counts, selection can run without waiting for temporal reuse to write confidence.
         ctx->bindResourceView(RTXDI_REUSE_BINDING_REPROJECTION_CONFIDENCE_OUTPUT,
-          readsConfidence ? rtOutput.m_downscaled.reprojectionConfidence.view : nullptr, nullptr);
+          spatialReuseReadsConfidence ? rtOutput.m_downscaled.reprojectionConfidence.view : nullptr, nullptr);
+
         ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getRtxdiSpatialSelectionShader(usePortalShaderVariants));
         SparseRendering::dispatchCompactedConsumer(*ctx, rtOutput, workgroups);
         ctx->bindResourceView(RTXDI_REUSE_BINDING_REPROJECTION_CONFIDENCE_OUTPUT, rtOutput.m_downscaled.reprojectionConfidence.view, nullptr);

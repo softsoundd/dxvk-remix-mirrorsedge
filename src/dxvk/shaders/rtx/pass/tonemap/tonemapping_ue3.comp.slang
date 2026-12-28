@@ -302,15 +302,17 @@ float resolveRecoveryCoverage(uint2 pixel)
   const float w11 = surfaceRecoveryCoverage(hi);
   float weight = lerp(lerp(w00, w01, f.x), lerp(w10, w11, f.x), f.y);
 
-  if (cb.useRecoveryHistory)
+  // Fully covered and fully excluded neighbourhoods clamp history to the current weight.
+  const float low = min(min(w00, w01), min(w10, w11));
+  const float high = max(max(w00, w01), max(w10, w11));
+  [branch]
+  if (cb.useRecoveryHistory && low < 1.0f && high > 0.0f)
   {
     const int2 nearest = clamp(int2(floor(pos + 0.5f)), lo, hi);
     const float2 motion = PrimaryMotion[nearest];
     const float2 prevUv = ((float2(pixel) + 0.5f) * cb.outputToGuide.xy + motion) / float2(size);
     if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
     {
-      const float low = min(min(w00, w01), min(w10, w11));
-      const float high = max(max(w00, w01), max(w10, w11));
       const float secondMoment = lerp(lerp(w00 * w00, w01 * w01, f.x), lerp(w10 * w10, w11 * w11, f.x), f.y);
       weight = resolveUe3RecoveryCoverage(weight, secondMoment, low, high, PreviousCoverage.SampleLevel(prevUv, 0));
     }

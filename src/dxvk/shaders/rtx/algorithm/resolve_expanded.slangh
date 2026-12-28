@@ -139,8 +139,6 @@ void TraceRayCustom<payload_t : IBasePayloadState>(
     payload.continueResolving = interactionIteration < maxInteractions;                   \
     payload.continueAlongRay = false;                                                     \
                                                                                           \
-    /* Preform the ray trace with the desired information */                              \
-                                                                                          \
     /* Note: Live state across this call (not put into payload as it is not */            \
     /* needed for anything on the hit function side of things):             */            \
     /* - interactionIteration                                               */            \
@@ -148,25 +146,13 @@ void TraceRayCustom<payload_t : IBasePayloadState>(
     /* - resolveSegmentStartDistance                                        */            \
     /* - resolveHitDistance                                                 */            \
                                                                                           \
-    {                                                                                                   \
-      /* Invoke a Ray Query */                                                                          \
-                                                                                                        \
-      RayQuery<0> rayQuery = RayQuery<0>();                                                             \
-                                                                                                        \
-      /* Note: For now gl_RayFlagsOpaqueEXT is always used as this function will always return the */   \
-      /* closest geometry hit, translucent or not (as we handle things like translucency and opacity */ \
-      /* manually and re-cast the ray afterwards). */                                                   \
-      /* Note: Ray direction casted to vec3 to be consistent with how ray evaluation is done */         \
-      /* (to minimize any discrepancy). */                                                              \
-      rayQuery.TraceRayInline(                                                            \
-        topLevelAS,                                                                       \
-        flags, uint(payload.rayMask),                                                     \
-        currentRay                                                                        \
-      );                                                                                  \
-                                                                                          \
-      while (rayQuery.Proceed())                                                          \
-      {                                                                                   \
-      };                                                                                  \
+    {                                                                                     \
+      /* Ordered rays resolve transparency after each hit. */                             \
+      /* Only the unordered TLAS contains procedural billboards. */                       \
+      /* With only opaque triangles to trace, one Proceed() completes the query. */       \
+      RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rayQuery;     \
+      rayQuery.TraceRayInline(topLevelAS, flags, uint(payload.rayMask), currentRay);      \
+      rayQuery.Proceed();                                                                 \
                                                                                           \
       /* Construct hit info from the hit */                                               \
       RAY_HIT_INFO_CREATE_RAY_QUERY_COMMITTED(rayHitInfo, rayQuery)                       \

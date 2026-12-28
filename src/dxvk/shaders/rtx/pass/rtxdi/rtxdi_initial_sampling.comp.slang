@@ -29,7 +29,6 @@
 #define USE_32BIT_RAY_DIRECTION 1
 #define RAB_HAS_CURRENT_GBUFFER 1
 #define RAB_HAS_RTXDI_RESERVOIRS 1
-#define RTXDI_DEFER_INITIAL_VISIBILITY 1
 
 #include "rtx/pass/common_bindings.slangh"
 #include "rtx/pass/rtxdi/rtxdi_reuse_bindings.slangh"
@@ -91,27 +90,6 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
   uint8_t previousBestLightPortalIdx;
   loadPreviousBestLight(rng, prevPixelCenter, previousBestLightIndex, previousBestLightPortalIdx);
 
-  RTXDI_Reservoir state = RTXDI_EmptyReservoir();
-  if (cb.lightCount != 0)
-  {
-    RTXDI_SampleRandomLights(state, rng, surface, previousBestLightIndex, previousBestLightPortalIdx,
-      cb.enableRtxdiInitialVisibility && !RTXDI_DEFER_INITIAL_VISIBILITY);
-
-    RTXDI_Reservoir bestLightReservoir = RTXDI_SampleSingleLight(rng, surface, previousBestLightIndex, previousBestLightPortalIdx,
-      cb.enableRtxdiInitialVisibility && !RTXDI_DEFER_INITIAL_VISIBILITY);
-    float random = RAB_GetNextRandom(rng);
-    RTXDI_CombineReservoirs(state, bestLightReservoir, random, bestLightReservoir.targetPdf);
-
-#if RTXDI_DEFER_INITIAL_VISIBILITY
-    if (cb.enableRtxdiInitialVisibility)
-    {
-      RTXDI_UpdateSelectedReservoirVisibility(state, surface);
-    }
-#endif
-
-    // Random lights and best light are two non-overlapping techniques, don't normalize over their combination
-    state.M = 1;
-  }
-
+  const RTXDI_Reservoir state = sampleInitialLights(surface, rng, previousBestLightIndex, previousBestLightPortalIdx);
   RAB_StoreReservoir(state, pixelCoordinate, RTXDI_GetTemporalOutputPage(), launchIndex);
 }

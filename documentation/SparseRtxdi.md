@@ -227,9 +227,23 @@ is scratch. With gradient resources, pages 0 and 1 alternate as history and page
 is scratch. The two-page layout is typical with DLSS Ray Reconstruction, but also
 applies when RTXDI gradients are disabled.
 
-Initial sampling and temporal reuse write scratch, and spatial reuse writes the
-final history page. Transmission PSR shares scratch before initial sampling and
-requires dense-pixel addressing:
+Sparse rendering keeps initial sampling and temporal reuse separate. With
+spatial reuse enabled, initial sampling also writes the guide used by spatial
+neighbor selection. Temporal reuse reads the initial reservoir from scratch
+and writes its result back to the same slot.
+
+Dense rendering combines initial sampling and temporal reuse when portal
+variants are inactive and the spatial and disocclusion sample counts match.
+The combined pass keeps the initial reservoir in registers and writes only
+the temporal result to scratch.
+
+When the counts differ, spatial reuse chooses a sample count using reprojection
+confidence. Temporal reuse updates confidence in place. Combining the passes
+can change which values neighboring pixels read, so this case uses separate
+dispatches.
+
+Spatial reuse writes the final history page. Transmission PSR shares scratch
+before initial sampling and requires dense-pixel addressing:
 
 ```text
 bufferBytes = 32 * (H * C + max(C, D))
