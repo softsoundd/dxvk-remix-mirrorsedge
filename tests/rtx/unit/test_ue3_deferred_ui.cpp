@@ -60,7 +60,7 @@ namespace dxvk {
 
       Ue3ShaderFeatureInfo exposure;
       exposure.hasToneMapConstants = true;
-      exposure.exposureSettingsReg = 0;
+      exposure.hasExposureOrToneSampler = true;
       view->trackPostProcess(exposure, kView);
       expect(isSceneLinearOverlay(kScene, view), "The exposure pass alone must leave FP16 overlays in HDR.");
 

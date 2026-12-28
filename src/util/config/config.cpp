@@ -124,6 +124,14 @@ namespace dxvk {
     { R"(\\MirrorsEdge\.exe$)", {{
       { "rtx.d3d9.ue3EngineMode",                                    "True" },
       { "rtx.tonemappingMode",                                       "2" },
+      // Meter diffuse whites below the brightest lights and protect midtones in backlit views.
+      { "rtx.autoExposure.exposureAverageMode",                      "2" },
+      { "rtx.autoExposure.lowPercentile",                            "85" },
+      { "rtx.autoExposure.highPercentile",                           "97" },
+      { "rtx.autoExposure.targetLuminance",                          "1.0" },
+      { "rtx.autoExposure.minAverageLuminance",                      "0.3" },
+      { "rtx.autoExposure.skyMeteringKey",                           "0.25" },
+      { "rtx.autoExposure.minExposureStops",                         "-1.5" },
       { "rtx.d3d9.rasterizeFullscreenCompositeToPrimary",            "True" },
       { "rtx.d3d9.ue3StaticLocalMeshVertexCaptureCache",             "True" },
       { "rtx.d3d9.ue3DisableFrustumCulling",                         "True" },

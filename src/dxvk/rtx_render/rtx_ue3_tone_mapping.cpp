@@ -19,26 +19,23 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
-#include "rtx_ue3_tone_mapping.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 
+#include <rtx_shaders/scene_unit_scale.h>
+#include <rtx_shaders/tonemapping_ue3.h>
+
+#include "rtx_ue3_tone_mapping.h"
 #include "dxvk_device.h"
 #include "dxvk_scoped_annotation.h"
 #include "rtx_render/rtx_shader_manager.h"
 #include "rtx_context.h"
 #include "rtx_imgui.h"
 #include "rtx_srgb_dither.h"
+#include "rtx/pass/tonemap/scene_unit_scale.h"
 #include "rtx/pass/tonemap/tonemapping.h"
 #include "rtx/pass/tonemap/tonemapping_ue3.h"
-#include "rtx/pass/tonemap/tonemapping_ue3_exposure.h"
-#include "rtx/pass/tonemap/scene_unit_scale.h"
-
-#include <rtx_shaders/tonemapping_ue3.h>
-#include <rtx_shaders/tonemapping_ue3_exposure.h>
-#include <rtx_shaders/scene_unit_scale.h>
-
-#include <algorithm>
-#include <cmath>
-#include <cstring>
 
 namespace dxvk {
   // Defined within an unnamed namespace to ensure unique definition across binary
@@ -62,17 +59,6 @@ namespace dxvk {
       END_PARAMETER()
     };
 
-    class Ue3ExposureMeterShader : public ManagedShader {
-      SHADER_SOURCE(Ue3ExposureMeterShader, VK_SHADER_STAGE_COMPUTE_BIT, tonemapping_ue3_exposure)
-
-      PUSH_CONSTANTS(ToneMappingUe3ExposureArgs)
-
-      BEGIN_PARAMETER()
-        RW_TEXTURE2D(TONEMAPPING_UE3_EXPOSURE_COLOR_INPUT)
-        RW_TEXTURE1D(TONEMAPPING_UE3_EXPOSURE_OUTPUT)
-      END_PARAMETER()
-    };
-
     class SceneUnitScaleShader : public ManagedShader {
       SHADER_SOURCE(SceneUnitScaleShader, VK_SHADER_STAGE_COMPUTE_BIT, scene_unit_scale)
 
@@ -84,26 +70,6 @@ namespace dxvk {
     };
 
     constexpr VkExtent3D kCurveTextureExtent = { kUe3CurveSegmentCount, 1, 1 };
-    constexpr VkExtent3D kMeterTextureExtent = { UE3_EXPOSURE_METER_TEXEL_COUNT, 1, 1 };
-
-    // The meter readback keeps running for this many frames after the settings UI was last drawn.
-    constexpr uint32_t kMeterReadoutHoldFrames = 60;
-
-    // The engine uploads dt * min(Scene_ExposureSpeedUp, 2.5) and dt * min(Scene_ExposureSpeedDown, 3.0);
-    // dividing by our own frame time and the cap recovers the level's speed relative to the cap.
-    constexpr float kEngineSpeedUpCap = 2.5f;
-    constexpr float kEngineSpeedDownCap = 3.0f;
-
-    float levelSpeedFactor(const float upload, const float cap, const float deltaTimeSeconds) {
-      return std::clamp(upload / (deltaTimeSeconds * cap), 0.f, 1.f);
-    }
-
-    // Frame time for the meter's adaptation; falls back to the configured constant frame time (or
-    // 60 FPS) when the per-frame delta is 0, as the auto exposure pass does.
-    float meterDeltaTimeSeconds(const float frameTimeMilliseconds) {
-      const float fallbackMs = RtxOptions::timeDeltaBetweenFrames() > 0.f ? RtxOptions::timeDeltaBetweenFrames() : 16.6f;
-      return (frameTimeMilliseconds > 0.f ? frameTimeMilliseconds : fallbackMs) * 0.001f;
-    }
 
     // Identity segments (y = x) in the game's K/M texel layout
     std::array<Vector4, kUe3CurveSegmentCount> identityCurveK() {
@@ -130,7 +96,6 @@ namespace dxvk {
     }
 
     Ue3ToneMappingShader::getShader();
-    Ue3ExposureMeterShader::getShader();
     SceneUnitScaleShader::getShader();
   }
 
@@ -141,10 +106,6 @@ namespace dxvk {
                                               1, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
     m_curveM = Resources::createImageResource(baseCtx, "ue3 tonemap curve M", kCurveTextureExtent, VK_FORMAT_R32G32B32A32_SFLOAT,
                                               1, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
-    // Cleared to 0, which the meter reads as "no state" and starts on its target
-    m_meterExposure = Resources::createImageResource(baseCtx, "ue3 tonemap exposure meter", kMeterTextureExtent, VK_FORMAT_R32_SFLOAT,
-                                                     1, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
-    m_meterResetPending = true;
 
     uploadMsBsTexels(ctx, identityCurveK(), identityCurveM());
   }
@@ -174,42 +135,6 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
-  void DxvkUe3ToneMapping::readBackMeter(Rc<RtxContext> ctx) {
-    const uint32_t slot = m_meterReadbackCount % kMeterReadbackRing;
-    const uint32_t oldestSlot = (m_meterReadbackCount + 1) % kMeterReadbackRing;
-
-    // The slot after this frame's was written kMeterReadbackRing - 1 frames ago, long enough for the GPU to have finished.
-    if (m_meterReadbackCount + 1 >= kMeterReadbackRing && m_meterReadback[oldestSlot] != nullptr) {
-      const float* texels = reinterpret_cast<const float*>(m_meterReadback[oldestSlot]->mapPtr(0));
-
-      if (texels != nullptr) {
-        m_meterReadout.valid = true;
-        m_meterReadout.exposure = texels[UE3_EXPOSURE_METER_TEXEL_EXPOSURE];
-        m_meterReadout.luminosity = texels[UE3_EXPOSURE_METER_TEXEL_LUMINOSITY];
-        m_meterReadout.wanted = texels[UE3_EXPOSURE_METER_TEXEL_WANTED];
-        m_meterReadout.target = texels[UE3_EXPOSURE_METER_TEXEL_TARGET];
-      }
-    }
-
-    if (m_meterReadback[slot] == nullptr) {
-      DxvkBufferCreateInfo info {};
-      info.size = sizeof(float) * UE3_EXPOSURE_METER_TEXEL_COUNT;
-      info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
-      info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-      m_meterReadback[slot] = device()->createBuffer(info,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-        DxvkMemoryStats::Category::RTXBuffer, "UE3 Exposure Meter Readback");
-    }
-
-    const VkImageSubresourceLayers subresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    ctx->copyImageToBuffer(m_meterReadback[slot], 0, 0, 0, m_meterExposure.image, subresource,
-                           VkOffset3D { 0, 0, 0 }, kMeterTextureExtent);
-    ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-    m_meterReadbackCount++;
-  }
-
   void DxvkUe3ToneMapping::uploadMsBsTexels(Rc<RtxContext> ctx,
                                             const std::array<Vector4, kUe3CurveSegmentCount>& texelsK,
                                             const std::array<Vector4, kUe3CurveSegmentCount>& texelsM) {
@@ -237,7 +162,6 @@ namespace dxvk {
     Rc<DxvkImageView> exposureView,
     const Resources::RaytracingOutput& rtOutput,
     bool autoExposureEnabled,
-    float frameTimeMilliseconds,
     bool resetHistory,
     bool applyDither) {
 
@@ -246,7 +170,6 @@ namespace dxvk {
     if (m_curveK.image == nullptr) {
       createResources(ctx);
     }
-    m_meterResetPending |= resetHistory;
 
     const uint32_t currentFrame = device()->getCurrentFrameId();
     const uint32_t captureAge = (m_hasCapture && currentFrame >= m_captureFrameId) ? (currentFrame - m_captureFrameId) : ~0u;
@@ -295,84 +218,8 @@ namespace dxvk {
     const Resources::Resource& inputColorBuffer = rtOutput.m_finalOutput.resource(Resources::AccessType::Read);
     const Resources::Resource& outputColorBuffer = rtOutput.m_finalOutput.resource(Resources::AccessType::Write);
 
-    // Scene calibration: Remix radiance times this is in the game's scene units
-    const float sceneScale = sceneUnitScale();
-    const float userBrightness = exp2f(RtxOptions::calcUserEVBias());
-
-    // --- Exposure: the game's meter on Remix's radiance, or Remix's auto exposure ---
-    const bool usingMeter = exposureModel() == Ue3ExposureModel::MirrorsEdgeMeter;
-    Rc<DxvkImageView> exposureViewToBind = exposureView;
-    bool meterClampsFromCapture = false;
-    float meterLow = manualExposureLow();
-    float meterHigh = manualExposureHigh();
-    float meterManual = manualExposureManual();
-    float meterSpeedFactorUp = 1.f;
-    float meterSpeedFactorDown = 1.f;
-    float meterHeadroom = 0.f;
-
-    uint32_t readoutFramesLeft = m_meterReadoutFramesLeft.load(std::memory_order_relaxed);
-    const bool readOutMeter = usingMeter && readoutFramesLeft > 0;
-
-    if (usingMeter) {
-      const float deltaTimeSeconds = meterDeltaTimeSeconds(frameTimeMilliseconds);
-
-      if (meterUseCapturedSettings() && captureUsable && m_capture.hasExposureSettings) {
-        meterClampsFromCapture = true;
-        meterLow = m_capture.exposureSettings.z;
-        meterHigh = m_capture.exposureSettings.w;
-        meterManual = m_capture.exposureSettings.x;
-        if (meterHonourLevelSpeeds()) {
-          meterSpeedFactorUp = levelSpeedFactor(m_capture.exposureSettings.y, kEngineSpeedUpCap, deltaTimeSeconds);
-          meterSpeedFactorDown = levelSpeedFactor(m_capture.maxDeltaDown, kEngineSpeedDownCap, deltaTimeSeconds);
-        }
-      }
-      meterLow = std::max(meterLow, 1e-3f);
-      meterHigh = std::max(meterHigh, meterLow);
-      meterManual = std::max(meterManual, 1e-3f);
-
-      ToneMappingUe3ExposureArgs meterArgs = {};
-      meterArgs.sceneScale = sceneScale;
-      meterArgs.deltaTimeSeconds = deltaTimeSeconds;
-      meterArgs.exposureLow = meterLow;
-      meterArgs.exposureHigh = meterHigh;
-      // Into light the exposure falls, governed by the level's SpeedDown; into dark it rises, by SpeedUp
-      meterArgs.speedToLight = std::max(meterSpeedToLight(), 0.f) * meterSpeedFactorDown;
-      meterArgs.speedToDark = std::max(meterSpeedToDark(), 0.f) * meterSpeedFactorUp;
-      meterArgs.transitionStops = std::max(meterTransitionStops(), 1e-3f);
-      meterArgs.resetHistory = m_meterResetPending ? 1u : 0u;
-      meterArgs.meanExponent = std::clamp(meterMeanExponent(), 0.1f, 1.f);
-      meterArgs.ceilingHeadroomStops = std::max(meterCeilingHeadroom(), 0.f);
-      m_meterResetPending = false;
-      meterHeadroom = meterArgs.ceilingHeadroomStops;
-
-      {
-        ScopedGpuProfileZone(ctx, "Mirror's Edge Exposure Meter");
-        ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-        ctx->pushConstants(0, sizeof(meterArgs), &meterArgs);
-        ctx->bindResourceView(TONEMAPPING_UE3_EXPOSURE_COLOR_INPUT, inputColorBuffer.view, nullptr);
-        ctx->bindResourceView(TONEMAPPING_UE3_EXPOSURE_OUTPUT, m_meterExposure.view, nullptr);
-        ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, Ue3ExposureMeterShader::getShader());
-        ctx->dispatch(1, 1, 1);
-      }
-
-      if (readOutMeter) {
-        m_meterReadoutFramesLeft.compare_exchange_strong(readoutFramesLeft, readoutFramesLeft - 1, std::memory_order_relaxed);
-        readBackMeter(ctx);
-      }
-
-      exposureViewToBind = m_meterExposure.view;
-    }
-
-    // The ring's slots go stale while the readback is stopped, so it is refilled before it is read again.
-    if (!readOutMeter) {
-      m_meterReadbackCount = 0;
-      m_meterReadout = MeterReadout {};
-    }
-
-    // The meter's texel is E as the game's shader stores it; Scene_ExposureManual, the scene
-    // calibration and the user brightness multiply it here.
-    args.enableAutoExposure = usingMeter ? 1u : (autoExposureEnabled ? 1u : 0u);
-    args.exposureFactor = sceneScale * userBrightness * (usingMeter ? meterManual : 1.f);
+    args.enableAutoExposure = autoExposureEnabled;
+    args.exposureFactor = sceneUnitScale() * exp2f(RtxOptions::calcUserEVBias());
     args.applyColorCurves = usingCapturedCurves;
     // Match the sampler filter the game bound for the curve LUTs (Mirror's
     // Edge point-filters them, i.e. exact piecewise-segment evaluation)
@@ -439,7 +286,7 @@ namespace dxvk {
     const VkExtent3D workgroups = util::computeBlockCount(outputSize, VkExtent3D { 16, 16, 1 });
 
     ctx->bindResourceView(TONEMAPPING_UE3_COLOR_INPUT, inputColorBuffer.view, nullptr);
-    ctx->bindResourceView(TONEMAPPING_UE3_EXPOSURE_INPUT, exposureViewToBind, nullptr);
+    ctx->bindResourceView(TONEMAPPING_UE3_EXPOSURE_INPUT, exposureView, nullptr);
     ctx->bindResourceView(TONEMAPPING_UE3_CURVE_K_INPUT, m_curveK.view, nullptr);
     ctx->bindResourceSampler(TONEMAPPING_UE3_CURVE_K_INPUT, linearSampler);
     ctx->bindResourceView(TONEMAPPING_UE3_CURVE_M_INPUT, m_curveM.view, nullptr);
@@ -465,15 +312,6 @@ namespace dxvk {
       m_status.captureHasCurves = m_capture.hasCurves;
       m_status.captureAgeFrames = m_hasCapture ? captureAge : 0;
       m_status.usingCapturedConstants = usingCapturedConstants;
-      m_status.usingMeter = usingMeter;
-      m_status.meterClampsFromCapture = meterClampsFromCapture;
-      m_status.meterLow = meterLow;
-      m_status.meterHigh = meterHigh;
-      m_status.meterManual = meterManual;
-      m_status.meterSpeedFactorUp = meterSpeedFactorUp;
-      m_status.meterSpeedFactorDown = meterSpeedFactorDown;
-      m_status.meterHeadroom = meterHeadroom;
-      m_status.meterReadout = m_meterReadout;
       m_status.capturedState = m_capture;
     }
   }
@@ -500,61 +338,8 @@ namespace dxvk {
 
     RemixGui::Separator();
 
-    // --- Exposure ---
-    RemixGui::Combo("Exposure Model", &exposureModelObject(), "Remix Auto Exposure\0Mirror's Edge Meter (game model, captured per-volume clamps)\0");
-    const bool meterSelected = exposureModel() == Ue3ExposureModel::MirrorsEdgeMeter;
-    RemixGui::DragFloat(meterSelected ? "Scene Calibration (EV)" : "Exposure Bias (EV)", &exposureBiasObject(), 0.01f, -6.f, 6.f);
-    if (meterSelected) {
-      m_meterReadoutFramesLeft.store(kMeterReadoutHoldFrames, std::memory_order_relaxed);
-
-      ImGui::Indent();
-      if (status.usingMeter) {
-        const float floorExposure = status.meterLow * status.meterLow;
-        const float ceilingExposure = status.meterHigh * status.meterHigh;
-        ImGui::Text("Clamps: Low %.3f  High %.3f  ->  E in [%.3f, %.3f]  (%s)  Manual %.3f",
-                    status.meterLow, status.meterHigh, floorExposure, ceilingExposure,
-                    status.meterClampsFromCapture ? "captured from the current volume" : "manual",
-                    status.meterManual);
-        if (status.meterHeadroom > 0.f) {
-          ImGui::Text("Headroom: up to E %.3f (+%.2f stops over the ceiling)",
-                      calcUe3MeterExtendedCeiling(ceilingExposure, status.meterHeadroom), status.meterHeadroom);
-        }
-        if (status.meterClampsFromCapture && meterHonourLevelSpeeds()) {
-          ImGui::Text("Level speed factors: up %.2f  down %.2f", status.meterSpeedFactorUp, status.meterSpeedFactorDown);
-        }
-
-        const MeterReadout& readout = status.meterReadout;
-        if (!readout.valid) {
-          ImGui::TextDisabled("Meter: waiting for readback");
-        } else {
-          if (readout.wanted > ceilingExposure * 1.0001f) {
-            ImGui::Text("Meter: L %.4f  ->  wants E %.3f, %.2f stops over the ceiling",
-                        readout.luminosity, readout.wanted, log2f(readout.wanted / ceilingExposure));
-          } else if (readout.wanted <= floorExposure * 1.0001f) {
-            ImGui::Text("Meter: L %.4f  ->  wants E %.3f, at the floor", readout.luminosity, readout.wanted);
-          } else {
-            ImGui::Text("Meter: L %.4f  ->  wants E %.3f", readout.luminosity, readout.wanted);
-          }
-          if (readout.target > ceilingExposure * 1.0001f) {
-            ImGui::Text("Target E %.3f, %.2f stops of headroom  |  current E %.3f",
-                        readout.target, log2f(readout.target / ceilingExposure), readout.exposure);
-          } else {
-            ImGui::Text("Target E %.3f  |  current E %.3f", readout.target, readout.exposure);
-          }
-        }
-      }
-      RemixGui::DragFloat("Mean Exponent", &meterMeanExponentObject(), 0.01f, 0.1f, 1.f);
-      RemixGui::DragFloat("Ceiling Headroom (stops)", &meterCeilingHeadroomObject(), 0.01f, 0.f, 4.f);
-      RemixGui::Checkbox("Use Captured Exposure Settings", &meterUseCapturedSettingsObject());
-      RemixGui::DragFloat("Manual Scene_ExposureLow", &manualExposureLowObject(), 0.005f, 0.05f, 4.f);
-      RemixGui::DragFloat("Manual Scene_ExposureHigh", &manualExposureHighObject(), 0.005f, 0.05f, 4.f);
-      RemixGui::DragFloat("Manual Scene_ExposureManual", &manualExposureManualObject(), 0.005f, 0.05f, 4.f);
-      RemixGui::DragFloat("Adaptation To Light (stops/s)", &meterSpeedToLightObject(), 0.1f, 0.f, 60.f);
-      RemixGui::DragFloat("Adaptation To Dark (stops/s)", &meterSpeedToDarkObject(), 0.1f, 0.f, 60.f);
-      RemixGui::DragFloat("Transition (stops)", &meterTransitionStopsObject(), 0.05f, 0.05f, 6.f);
-      RemixGui::Checkbox("Honour Level Exposure Speeds", &meterHonourLevelSpeedsObject());
-      ImGui::Unindent();
-    }
+    RemixGui::DragFloat("Exposure Bias (EV)", &exposureBiasObject(), 0.01f, -6.f, 6.f);
+    ImGui::TextWrapped("Adjust metering and adaptation under Auto Exposure.");
 
     RemixGui::Separator();
 
@@ -625,13 +410,6 @@ namespace dxvk {
                   c.gammaColorScaleAndInverse.w != 0.f ? 1.f / c.gammaColorScaleAndInverse.w : 0.f);
       ImGui::Text("GammaOverlayColor: %.4f %.4f %.4f",
                   c.gammaOverlayColor.x, c.gammaOverlayColor.y, c.gammaOverlayColor.z);
-      if (c.hasExposureSettings) {
-        ImGui::Text("TdToneMapExposure: Manual %.3f  Low %.3f  High %.3f  dt*min(SpeedUp,2.5) %.5f  dt*min(SpeedDown,3.0) %.5f",
-                    c.exposureSettings.x, c.exposureSettings.z, c.exposureSettings.w,
-                    c.exposureSettings.y, c.maxDeltaDown);
-      } else {
-        ImGui::Text("TdToneMapExposure: not seen");
-      }
       ImGui::Text("Curve textures: %s", c.hasCurves ? "captured" : "not resolved");
       if (c.hasCurves) {
         ImGui::Text("Curve LUT filtering: %s", c.curvePointFiltering ? "point" : "linear");

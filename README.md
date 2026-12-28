@@ -22,7 +22,7 @@ All UE3-specific behaviour sits behind one `rtx.d3d9.ue3EngineMode` toggle, whic
 - Particle colour, fading decals and panned normal detail are reproduced.
 - Instanced foliage and debris are split per instance, and first-person arms and weapons become view-model geometry.
 - Tagged [mid-frame overlays](documentation/UE3Compatibility.md#deferred-overlays) (fades, damage, scopes) are replayed over the ray-traced image, and letterboxed and resized views are placed correctly.
-- Mirror's Edge also gets Runner Vision highlights, in-memory game patches, per-map settings and a [tonemapper](documentation/UE3Compatibility.md#mirrors-edge-tonemapper-and-colour-curves) that reproduces the game's exposure and colour curves.
+- Mirror's Edge also gets Runner Vision highlights, in-memory game patches, per-map settings and a [tonemapper](documentation/UE3Compatibility.md#mirrors-edge-tonemapper-and-colour-curves) that combines Remix Auto Exposure with the game's colour grading and curves.
 
 Implementation notes and debugging guidance live in [documentation/UE3Compatibility.md](documentation/UE3Compatibility.md).
 

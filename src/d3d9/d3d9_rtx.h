@@ -1164,11 +1164,6 @@ namespace dxvk {
     std::unordered_map<const D3D9CommonTexture*, Ue3CurveTexels> m_ue3CurveTexelCache;
     bool m_ue3ToneMapCapturedThisFrame = false;
 
-    // TdToneMapExposure constants from the most recent exposure draw, joined into the capture
-    bool m_ue3HasExposureSettings = false;
-    Vector4 m_ue3ExposureSettings = Vector4(0.f, 0.f, 0.f, 0.f);
-    float m_ue3MaxDeltaDown = 0.f;
-
     // Overlay ordering follows the game's tone mapping in every Remix tonemapping mode.
     void trackUe3ToneMapping();
 

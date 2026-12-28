@@ -28,7 +28,9 @@
 #define AUTO_EXPOSURE_EXPOSURE_INPUT_OUTPUT               1
 #define AUTO_EXPOSURE_COLOR_INPUT                         2
 #define AUTO_EXPOSURE_DEBUG_VIEW_OUTPUT                   3
-#define AUTO_EXPOSURE_EC_INPUT                            4
+
+// The sky probe also binds the common ray tracing resources.
+#define AUTO_EXPOSURE_SKY_OUTPUT                         40
 
 #define TONEMAPPING_HISTOGRAM_COLOR_INPUT                 0
 #define TONEMAPPING_HISTOGRAM_HISTOGRAM_INPUT_OUTPUT      1
@@ -44,7 +46,13 @@
 
 #define TONEMAPPING_TONE_CURVE_SAMPLE_COUNT               256
 
-#define EXPOSURE_HISTOGRAM_SIZE                           256
+#define EXPOSURE_HISTOGRAM_GROUP_WIDTH                     16
+#define EXPOSURE_HISTOGRAM_SIZE                            (EXPOSURE_HISTOGRAM_GROUP_WIDTH * EXPOSURE_HISTOGRAM_GROUP_WIDTH)
+
+// Samples start at bin one. The reset flag persists beyond the bins cleared on each dispatch.
+#define EXPOSURE_SKY_TEXEL                                 0
+#define EXPOSURE_RESET_TEXEL                               EXPOSURE_HISTOGRAM_SIZE
+#define EXPOSURE_HISTOGRAM_TEXELS                          (EXPOSURE_RESET_TEXEL + 1)
 
 // Constants
 
@@ -52,10 +60,21 @@ static const uint32_t ditherModeNone = 0;
 static const uint32_t ditherModeSpatialOnly = 1;
 static const uint32_t ditherModeSpatialTemporal = 2;
 
+enum class ExposureAverageMode : uint32_t {
+  Mean = 0,
+  Median = 1,
+  TrimmedMean = 2,
+};
+
+// Trimmed Mean spans log2(Y) in [-16, 16] independently of the limits on the resulting exposure.
+static const float kExposureMinEV = -13.f;
+static const float kExposureMaxEV = 19.f;
+static const uint kExposureCurvePoints = 5;
+
 // Constant buffers
 
 struct ToneMappingAutoExposureArgs {
-  uint numPixels;
+  float histogramScale;
   float autoExposureSpeed;
   float evMinValue;
   float evRange;
@@ -63,12 +82,22 @@ struct ToneMappingAutoExposureArgs {
   uint debugMode;
   uint enableCenterMetering;
   float centerMeteringSize;
-  uint averageMode; // 0 = Mean, 1 = Median
+  ExposureAverageMode averageMode;
 
+  float lowPercentile;
+  float highPercentile;
+  float minExposureStops;
+  float maxExposureStops;
+
+  float targetLuminance;
+  float minAverageLuminance;
+  uint resetHistory;
   uint useExposureCompensation;
+
+  float curve[kExposureCurvePoints];
+  float skyMeteringKey;
   uint pad0;
   uint pad1;
-  uint pad2;
 };
 
 struct ToneMappingHistogramArgs {

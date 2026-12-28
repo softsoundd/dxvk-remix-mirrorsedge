@@ -2468,9 +2468,8 @@ namespace dxvk {
 
     DxvkToneMapping& toneMapper = m_common->metaToneMapping();
     DxvkAutoExposure& autoExposure = m_common->metaAutoExposure();
-    autoExposure.dispatch(this,
-      getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
-      rtOutput, GlobalTime::get().deltaTimeMs());
+    autoExposure.dispatch(this, rtOutput, GlobalTime::get().deltaTimeMs(),
+      m_resetHistory || getSceneManager().getCamera().isCameraCut());
 
     // DLSS-NR operates in SDR space; inverse tone mapping restores HDR for downstream post-processing.
     toneMapper.dispatchFastToneMapping(
@@ -2506,13 +2505,11 @@ namespace dxvk {
     this->unbindComputePipeline();
 
     DxvkAutoExposure& autoExposure = m_common->metaAutoExposure();
+    const bool resetToneMapperHistory = m_resetHistory || getSceneManager().getCamera().isCameraCut();
     if (updateAutoExposure) {
-      autoExposure.dispatch(this,
-        getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER),
-        rtOutput, GlobalTime::get().deltaTimeMs());
+      autoExposure.dispatch(this, rtOutput, GlobalTime::get().deltaTimeMs(), resetToneMapperHistory);
     }
 
-    const bool resetToneMapperHistory = m_resetHistory || getSceneManager().getCamera().isCameraCut();
     setFramePassStage(RtxFramePassStage::ToneMapping);
     if (RtxOptions::tonemappingMode() == TonemappingMode::Global) {
       DxvkToneMapping& toneMapper = m_common->metaToneMapping();
@@ -2534,7 +2531,6 @@ namespace dxvk {
         autoExposure.getExposureTexture().view,
         rtOutput,
         autoExposure.enabled(),
-        GlobalTime::get().deltaTimeMs(),
         resetToneMapperHistory,
         ditherHere);
       m_ue3DisplayTransformApplied = true;

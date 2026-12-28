@@ -430,9 +430,7 @@ namespace dxvk {
         info.hasDofMinMaxBlurClamp |= containsToken(lowerName, "minmaxblurclamp");
         info.hasFilterSampleWeights |= containsToken(lowerName, "sampleweights");
 
-        // TdToneMapping capture: record the exact float register indices of
-        // the grade constants so the (skipped) tonemap pass's pixel shader
-        // constants can be read at draw time.
+        // The skipped TdToneMapping draw supplies the grade through these registers.
         if (isFloat4 && registerIndex <= 0x7FFF) {
           if (lowerName == "sceneshadowsanddesaturation") {
             info.toneMapSceneShadowsReg = int16_t(registerIndex);
@@ -446,10 +444,6 @@ namespace dxvk {
             info.toneMapGammaColorScaleReg = int16_t(registerIndex);
           } else if (lowerName == "gammaoverlaycolor") {
             info.toneMapGammaOverlayReg = int16_t(registerIndex);
-          } else if (lowerName == "exposuresettings") {
-            info.exposureSettingsReg = int16_t(registerIndex);
-          } else if (lowerName == "maxdeltadown") {
-            info.maxDeltaDownReg = int16_t(registerIndex);
           }
         }
       };
@@ -726,27 +720,7 @@ namespace dxvk {
       m_ue3MainView->trackPostProcess(psInfo, d3d9State().viewport);
     }
 
-    if (RtxOptions::tonemappingMode() != TonemappingMode::MirrorsEdge) {
-      return;
-    }
-
-    // TdToneMapExposure supplies the current volume's exposure limits and speeds.
-    // Keep them for the TdToneMapping draw that follows.
-    if (psInfo.exposureSettingsReg >= 0 && psInfo.exposureSettingsReg < int16_t(caps::MaxFloatConstantsPS) &&
-        psInfo.colorCurvesKSamplerIndex >= caps::MaxTexturesPS) {
-      m_ue3ExposureSettings = d3d9State().psConsts.fConsts[psInfo.exposureSettingsReg];
-      if (psInfo.maxDeltaDownReg >= 0 && psInfo.maxDeltaDownReg < int16_t(caps::MaxFloatConstantsPS)) {
-        m_ue3MaxDeltaDown = d3d9State().psConsts.fConsts[psInfo.maxDeltaDownReg].x;
-      }
-      if (!m_ue3HasExposureSettings) {
-        Logger::info(str::format("[RTX-UE3-Tonemap] Captured TdToneMapExposure settings (Manual=", m_ue3ExposureSettings.x,
-                                 " Low=", m_ue3ExposureSettings.z, " High=", m_ue3ExposureSettings.w, ")."));
-      }
-      m_ue3HasExposureSettings = true;
-      return;
-    }
-
-    if (m_ue3ToneMapCapturedThisFrame) {
+    if (RtxOptions::tonemappingMode() != TonemappingMode::MirrorsEdge || m_ue3ToneMapCapturedThisFrame) {
       return;
     }
 
@@ -771,10 +745,6 @@ namespace dxvk {
     readConstant(psInfo.toneMapGammaColorScaleReg, capture.gammaColorScaleAndInverse);
     readConstant(psInfo.toneMapGammaOverlayReg, capture.gammaOverlayColor);
     capture.hasConstants = true;
-
-    capture.hasExposureSettings = m_ue3HasExposureSettings;
-    capture.exposureSettings = m_ue3ExposureSettings;
-    capture.maxDeltaDown = m_ue3MaxDeltaDown;
 
     const auto resolveCurveTexels = [&](const uint8_t samplerIndex, std::array<Vector4, kUe3CurveTexelCount>& target) {
       if (samplerIndex >= caps::MaxTexturesPS) {

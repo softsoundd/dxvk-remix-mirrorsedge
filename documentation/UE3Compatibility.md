@@ -180,71 +180,64 @@ The Mirror's Edge game profile selects this mode by default. Elsewhere, select "
 rtx.tonemappingMode = 2
 ```
 
-This mode applies the game's TdToneMapping display transform to Remix's path-traced HDR: exposure (see [Exposure](#exposure)), the per-channel `SceneHighLights` / `SceneShadows` / `SceneMidTones` grade, desaturation and overlay, display gamma, and the per-map colour curves, matching the PC shader. Because the output is already display-encoded, the final sRGB pass skips its own conversion. Dithering still applies.
+This mode applies [Remix Auto Exposure](#exposure) to the path-traced HDR image. It then applies the game's per-channel `SceneHighLights` / `SceneShadows` / `SceneMidTones` grade, desaturation, overlay, display gamma and per-map colour curves. The final sRGB pass skips its own conversion because the output is already display-encoded. Dithering still applies.
 
 ### Live capture
 
-The game's curves and grade constants are captured live: with `TdTonemapping` on, the engine blends and uploads them every frame (e.g. curves blending off when entering certain indoor areas). The fork skips that fullscreen pass and forwards the captured data to the tonemapper, giving per-map curves, volume blends, and SKU-adjusted values. The `TdToneMapExposure` pass (the 1x1 auto-exposure draw, also skipped) is read as well: its constants carry the current volume's `Scene_ExposureManual`, `Scene_ExposureLow`, `Scene_ExposureHigh` and speed uploads, which feed the exposure meter.
+With `TdTonemapping` on, the engine blends and uploads the game's curves and grade constants every frame. The fork skips that fullscreen pass and forwards the captured data to the tonemapper, preserving per-map curves, volume blends and SKU adjustments.
 
-With `TdTonemapping` off no capture arrives; the last capture is held (`rtx.tonemap.ue3.holdStaleCapture`) or the `rtx.tonemap.ue3.manual*` constants apply.
+With `TdTonemapping` off, the tonemapper holds the last capture if `rtx.tonemap.ue3.holdStaleCapture` is enabled. Otherwise it uses the manual grade constants and identity curves.
 
 ### Exposure
 
-Post-process settings in Mirror's Edge are authored per area: the persistent level's `WorldInfo.DefaultPostProcessSettings` cover the open rooftops, and interiors sit inside `PostProcessVolume`s with their own settings, usually more neutral (identity curves, a small `Scene_HighLights` lift) and their own exposure clamps. The shipped meter is `sqrt(E) = clamp(sqrt(0.25 / L), Scene_ExposureLow, Scene_ExposureHigh)`, so `E` is limited to `[Low^2, High^2]`, and those clamps carry the authored intent: in the Prologue the rooftops run `Low = 0.5, High = 1.5` (`E` in `[0.25, 2.25]`) while the interior volume runs `Low = 0.8` with the default `High = 1.65` (`E` in `[0.64, 2.72]`), so the white city sits exposed down at its floor and the interior may rise to a ceiling 3.4 stops above it. A generic auto exposure cannot see those clamps, and no single exposure window reproduces both areas.
+Mirror's Edge uses **Remix Auto Exposure**. The game profile selects **Trimmed Mean** in the **Auto Exposure** panel. The display transform applies the exposure, then the captured grade, gamma and colour curves.
 
-`rtx.tonemap.ue3.exposureModel = MirrorsEdgeMeter` (default) runs the game's own exposure model on Remix's radiance, in a small compute pass before the display transform:
+Use **Exposure Bias (EV)** in the Tonemapping panel to adjust overall brightness. Each additional stop doubles the exposure. To restore the calibrated settings, remove any `rtx.autoExposure.*` and `rtx.tonemap.ue3.exposureBias` overrides from your configuration.
 
-- **Meter.** Remix's linear radiance is scaled into the game's scene units by `rtx.tonemap.ue3.exposureBias` (a scene calibration in EV), then sampled on a 256x256 grid with every channel clamped at 1.0, as the shipped fixed-point downsample chain does. The samples are averaged per channel with a power mean, `(mean of x^p)^(1/p)` with `p = rtx.tonemap.ue3.meterMeanExponent`; `p = 1` is the shipped arithmetic mean (see [Interior compensation](#interior-compensation)). Luminosity uses the shipped `0.3 / 0.59 / 0.11` weights; an exact black or NaN mean is replaced with 0.25 as shipped.
-- **Key and clamps.** `sqrt(E) = clamp(sqrt(0.25 / L), Low, High)` with `Low`, `High` and `Scene_ExposureManual` from the live capture of the current volume (`rtx.tonemap.ue3.meterUseCapturedSettings`), or from `rtx.tonemap.ue3.manualExposureLow/High/Manual` (PostProcessVolume defaults 0.85 / 1.65 / 1.0) when no capture is available. Where the key asks for more than `High^2`, `rtx.tonemap.ue3.meterCeilingHeadroom` lets `E` rise above it. The previous exposure is clamped into the current range as shipped (extended by the headroom), so entering an area with a different range snaps into it and then adapts.
-- **Adaptation.** Faithful Luma's law rather than the shipped quadratic step: movement in stops at `rtx.tonemap.ue3.meterSpeedToLight` / `meterSpeedToDark` that eases in exponentially inside `meterTransitionStops` of the target, frame-rate independent. With `meterHonourLevelSpeeds` the speeds are scaled by the level's `Scene_ExposureSpeedUp/Down` relative to the engine caps (2.5 / 3.0), recovered from the captured `dt * min(speed, cap)` uploads divided by Remix's frame time; the PostProcessVolume defaults exceed the caps, so most areas run at full speed, and a zeroed speed holds the exposure as shipped.
-- **Applied exposure** = `E * Scene_ExposureManual * exp2(exposureBias) * exp2(user brightness EV)`. The calibration is set once, on a reference exterior; every other area then follows its authored clamps.
+#### Trimmed Mean
 
-`RemixAutoExposure` keeps `rtx.autoExposure.*` as the exposure source, with `exposureBias` as a plain bias.
+The shared Auto Exposure pass measures linear BT.709 luminance before tonemapping. Trimmed Mean builds a histogram over the HDR range and averages log luminance between two percentiles. It ignores black and invalid samples. Centre weighting reduces a peripheral sample's vote while preserving its measured luminance. Each percentile can split a bin, so a flat wall still gives a valid reading.
 
-| Option | Default | Effect |
+The target multiplier is `targetLuminance / geometricMean` for the selected band. If that would expose the geometric mean of the whole frame below `minAverageLuminance`, the meter raises the multiplier to reach that minimum. Both readings come from the same histogram. The optional skylight limit then takes precedence over the histogram target. The final range is `[2^minExposureStops, 2^maxExposureStops]`.
+
+Trimmed Mean adapts in stops. At the default speed of 5, the remaining difference halves every 0.2 seconds. An empty histogram holds the previous exposure. After a camera cut or a change of averaging mode, the first valid reading sets exposure immediately, even at zero adaptation speed. User brightness and `rtx.tonemap.ue3.exposureBias` apply after metering.
+
+| Setting | Remix default | Mirror's Edge profile |
 | --- | --- | --- |
-| `rtx.tonemap.ue3.exposureModel` | MirrorsEdgeMeter | MirrorsEdgeMeter = the game's meter with the captured per-volume clamps; RemixAutoExposure = `rtx.autoExposure` |
-| `rtx.tonemap.ue3.exposureBias` | 0 | Scene calibration in EV (meter), or a plain bias (Remix auto exposure) |
-| `rtx.tonemap.ue3.meterUseCapturedSettings` | True | Take `Low` / `High` / `Manual` from the capture; off or no capture = the manual values |
-| `rtx.tonemap.ue3.manualExposureLow` / `High` / `Manual` | 0.85 / 1.65 / 1.0 | PostProcessVolume defaults |
-| `rtx.tonemap.ue3.meterMeanExponent` | 0.5 | Exponent of the power mean of the clamped samples; 1 = the shipped arithmetic mean |
-| `rtx.tonemap.ue3.meterCeilingHeadroom` | 1.0 | Stops `E` may rise above `High^2` where the key asks for more; 0 = the shipped ceiling |
-| `rtx.tonemap.ue3.meterSpeedToLight` / `meterSpeedToDark` | 12 / 6 | Adaptation in stops per second, exposure falling / rising |
-| `rtx.tonemap.ue3.meterTransitionStops` | 1.5 | Distance from the target inside which the adaptation eases in exponentially |
-| `rtx.tonemap.ue3.meterHonourLevelSpeeds` | True | Scale the speeds by the level's `Scene_ExposureSpeedUp/Down` relative to the engine caps |
+| `rtx.autoExposure.exposureAverageMode` | Median (1) | TrimmedMean (2) |
+| `rtx.autoExposure.lowPercentile` / `highPercentile` | 10 / 90 | 85 / 97 |
+| `rtx.autoExposure.targetLuminance` | 0.18 | 1 |
+| `rtx.autoExposure.minAverageLuminance` | 0 (off) | 0.3 |
+| `rtx.autoExposure.skyMeteringKey` | 0 (off) | 0.25 |
+| `rtx.autoExposure.minExposureStops` / `maxExposureStops` | -2 / 3 | -1.5 / 3 |
 
-### Interior compensation
+The profile places the brighter surfaces near diffuse white. This keeps a white hallway bright while giving sunlit rooftops less gain. The brightest 3% of the metered samples fall outside the selected band. A large window can still influence the reading. Raise **Min Average Luminance** to protect the rest of the room, or lower **High Percentile** to exclude more highlights. The meter keeps the percentiles at least one percentage point apart. The luminance targets use relative scene units.
 
-The levels' clamps, and the arithmetic mean they were tuned against, assume the game's own lighting: Beast-baked interiors, whose baked bounce and fill light kept them close to their windows. Path-traced interiors carry no baked fill and sit further below the exterior, which defeats the shipped meter in two ways:
+Explicit configuration overrides the profile. The `rtx.autoExposure.*` settings also feed the Global and Local tonemappers and upscalers that use Remix exposure. **Mean** (0) and **Median** (1) use `evMinValue` and `evMaxValue` as histogram bounds. Those two options have no effect on Trimmed Mean. Disable **Eye Adaptation** to use a fixed multiplier of one before the bias and user brightness.
 
-- **The ceiling.** A room darker than its volume's `High` can expose to the key stays at `High^2` however dark it is. In the Prologue's interior volume that is `E` 2.72, 3.4 stops over the rooftop floor.
-- **The mean.** Clamped at 1.0, a window or a lamp still counts in full in an arithmetic mean. With a room at 0.03 in scene units and a window filling a tenth of the view, `L` is 0.127, 0.1 of it the window, so the meter settles at `E` 1.97, under the ceiling, and the room stays dark.
+#### Skylight metering
 
-Two options compensate, both on by default:
+A shaded city and a white room can have the same average image luminance. With **Physical Atmosphere** and **Trimmed Mean**, a positive **Sky Metering Key** also measures the skylight reaching the camera. This limits how far the meter can brighten a blue sky, shaded surfaces or a dark reflection. Set the key to zero to skip the probe and use the histogram alone.
 
-- `rtx.tonemap.ue3.meterMeanExponent` (0.5) averages with a power mean, which lies between the arithmetic mean (1) and the geometric mean (toward 0). The window above then gives `L` 0.065 instead of 0.127. Bright exteriors, whose samples mostly clamp, move little. A view with 85% of its samples clamped and the rest at 0.3 is exposed 0.04 stops brighter, and a high-contrast one, such as a shaded alley with 40% clamped and the rest at 0.2, 0.22 stops brighter.
-- `rtx.tonemap.ue3.meterCeilingHeadroom` (1 stop) lets the target rise above the ceiling as `High^2 * exp2(H * (1 - exp(-excess / H)))`, where `excess` is how many stops over `High^2` the key asks for and `H` is the headroom. The target leaves the ceiling with the meter's own slope and approaches `H` stops above it, and the stored exposure is clamped to `[Low^2, High^2 * 2^H]`. Areas bright enough to stay under the ceiling, exteriors among them, never reach it.
+The probe traces 256 fixed, cosine-weighted directions over the upper hemisphere in world space. It estimates the diffuse sky luminance `S` a horizontal white surface would reflect at the camera. It samples the atmosphere's sky lookup table, leaving the solar disc and the visible cloud layer to the image histogram. Looking around at a fixed position keeps the directions unchanged. The measurement depends on the geometry available to ray tracing, including off-screen occluders.
 
-With the defaults, a windowless room at `L` 0.02 moves from `E` 2.72 to 5.0 (+0.9 stops) and the room with the window from 1.97 to 3.56 (+0.85 stops). A dark interior still reads darker than the exterior, as authored, only by less. `meterMeanExponent = 1` with `meterCeilingHeadroom = 0` is the shipped meter.
+The same histogram supplies a reflected-light reading `R`. The meter clips each bin's luminance to 1, averages the square roots and squares the result. This reduces the influence of small highlights. For a positive key `K` up to 1, the reflected-light exposure is `K / R`. The probe bounds this limit to `[K * 0.18 / S, 0.18 / S]` and takes the lower of the limit and the histogram target. The upper end keeps dark reflections from lifting the reference surface above middle grey. The lower end relaxes the limit as skylight fades. With no visible sky the histogram target is unchanged.
 
-While the meter section of the Tonemapping panel is open, the runtime reads the meter back for it: the metered `L`, the exposure the key asks for (noting when that is at the floor, or how many stops over the ceiling), the target after the headroom, and the current `E`. The readout is seven frames old, because its readback ring reads each copy seven frames after it was made. The pass writes these values to texels 1 to 3 of its state texture (`UE3_EXPOSURE_METER_TEXEL_*`), after the exposure in texel 0, which is the only texel the display transform reads. The rule for the ceiling and its headroom is implemented once, in `calcUe3MeterTarget` in `tonemapping_ue3_exposure.h`, which the shader calls and `test_ue3_exposure_meter` checks against the examples above.
+`auto_exposure_sky.comp.slang` writes the sky reading to bin zero. The image histogram uses bins 1 to 255. The reduction clears those bins and the sky reading every frame. A separate texel holds a pending reset across empty frames. `test_auto_exposure` covers percentile cuts, the order of the exposure limits and adaptation in stops.
 
-### Interiors that still read dark
+#### Interiors that still read dark
 
-Start from the meter readout:
+If bright windows dominate the frame, check the percentile range and **Min Average Luminance** first. If the whole room stays dark, check the lighting before raising the exposure ceiling.
 
-- **Over the ceiling with the headroom used up.** The room is darker than any exposure its volume allows. Raise `meterCeilingHeadroom`, or add light.
-- **Under the ceiling and still dark.** Something bright in view sets the exposure. Lower `meterMeanExponent`, or find what is so bright.
-- **On its target and still dark.** The lighting is dark:
-  - A one-sided exterior shell around the rooms blocks the sun through their windows in shadow and NEE rays (see [Direct sun through wrapping-mesh windows](#direct-sun-through-wrapping-mesh-windows)). Tag the shell, or try `rtx.d3d9.ue3AutoCullEnclosingMeshShadowBackfaces`.
-  - Glass that the game alpha blends passes `1 - opacity` of the sun and sky light reaching it in shadow rays, as `rtx.enableDirectAlphaBlendShadows` and `rtx.enableIndirectAlphaBlendShadows` are on by default. Turning them off for a moment shows how much light the windows take.
-  - The game's light fixtures emit nothing unless a replacement material emits (see [Emission from the bake](#emission-from-the-bake)) or the mod places lights there.
+- A one-sided shell can block sunlight through windows. See [Direct sun through wrapping-mesh windows](#direct-sun-through-wrapping-mesh-windows).
+- Alpha-blended glass transmits a fraction of the incoming light. Temporarily disable `rtx.enableDirectAlphaBlendShadows` and `rtx.enableIndirectAlphaBlendShadows` to check how much light the windows block.
+- The game's light fixtures need emissive replacement materials or lights placed by the mod. See [Emission from the bake](#emission-from-the-bake).
 
-`exposureBias` brightens a floor-clamped exterior and a ceiling-clamped interior alike, so their balance stays. If lit walls alone look too dim, reduce **Highlight Recovery** under Faithful Luma. It trades brightness on pale surfaces for more detail in bright whites.
+If only pale walls look too dim, reduce **Highlight Recovery** under Faithful Luma. This brightens the walls at the cost of some texture detail in bright whites.
 
 ### Shipped behaviour
 
-Facts about `TdToneMappingPixelShader.usf` that the transform reproduces (with `rtx.tonemap.ue3.faithfulLuma = False` it is the shipped shader verbatim):
+With `rtx.tonemap.ue3.faithfulLuma = False`, the display transform follows `TdToneMappingPixelShader.usf` with exposure supplied by Remix.
 
 - `saturate(Color * Exposure)` clips each channel at exposed 1.0 before the grade, so anything brighter is flat white and clipped colours shift hue (warm light toward yellow, blue sky toward cyan).
 - `Common.usf` redefines `pow()` as `ClampedPow`, `pow(max(abs(x), 1e-4), y)`. The `abs` folds a base that `SceneShadows` pushed negative back to positive (the shipped shader does not NaN there), and the `1e-4` guard is the entire source of the shipped black floor: the midtone `pow` floors linear at `1e-4` and the gamma `pow` encodes it to `0.01`, i.e. `#020202`.
@@ -347,7 +340,9 @@ When scene-linear overlays are pending, the injection runs in two stages with th
 3. `RtxContext::finishInjectRTX` copies the canvas back, undoes the scale, and runs tone mapping through the blit to the target.
 4. Display overlays replay on the tone-mapped target, and the game's UI draws follow.
 
-Frames without scene-linear overlays inject in a single stage. A frame that ray traces nothing (invalid camera, shaders still compiling) passes the target through the canvas unchanged, so its overlays land where they would without staging. The exposure meter runs in the second stage, so it meters the image with the overlays applied.
+Frames without scene-linear overlays inject in a single stage. A frame that ray traces nothing (invalid camera, shaders still compiling) passes the target through the canvas unchanged, so its overlays land where they would without staging.
+
+Remix normally meters the scene with the scene-linear overlays applied. With DLSS Neural Rendering enabled, Remix meters before the overlays and reuses that reading for tonemapping.
 
 ## UE3 lightmaps are bypassed
 

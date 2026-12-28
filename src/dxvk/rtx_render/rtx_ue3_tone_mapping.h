@@ -21,6 +21,9 @@
 */
 #pragma once
 
+#include <array>
+#include <mutex>
+
 #include "dxvk_format.h"
 #include "dxvk_include.h"
 #include "dxvk_context.h"
@@ -28,10 +31,6 @@
 #include "rtx_options.h"
 
 #include "../util/util_vector.h"
-
-#include <array>
-#include <atomic>
-#include <mutex>
 
 namespace dxvk {
 
@@ -42,10 +41,7 @@ namespace dxvk {
   // segments (FCurveInfo.Ms[16]/Bs[16]) uploaded as two 16x1 LUT textures.
   constexpr uint32_t kUe3CurveSegmentCount = 16;
 
-  // Snapshot of the game's TdToneMapping pass state, captured by the D3D9
-  // layer when the (skipped) native tonemap fullscreen draw is seen. Grade
-  // constants are the pixel shader constants verbatim; curve texels are the
-  // game's baked/blended ColorCurvesK/ColorCurvesM 16x1 LUT contents.
+  // D3D9 captures the game's grade constants and blended colour curves from the skipped TdToneMapping draw.
   struct Ue3ToneMapCapture {
     Vector4 sceneShadowsAndDesaturation = Vector4(0.f, 0.f, 0.f, 1.f); // rgb: shadows, a: (1 - desaturation)
     Vector4 sceneInverseHighLights = Vector4(1.f, 1.f, 1.f, 1.f);
@@ -55,30 +51,16 @@ namespace dxvk {
     Vector4 gammaOverlayColor = Vector4(0.f, 0.f, 0.f, 0.f);
     bool hasConstants = false;
     bool hasCurves = false;
-    // Sampler filter the game bound for the curve LUTs; matched by the shader
+    // The shader matches the filter the game bound for its curve textures.
     bool curvePointFiltering = false;
     std::array<Vector4, kUe3CurveSegmentCount> curveK = {};
     std::array<Vector4, kUe3CurveSegmentCount> curveM = {};
-
-    // The (skipped) TdToneMapExposure pass's constants for the current PostProcessVolume.
-    // ExposureSettings = (Scene_ExposureManual, dt * min(Scene_ExposureSpeedUp, 2.5),
-    // Scene_ExposureLow, Scene_ExposureHigh); the clamps apply to sqrt(E).
-    // MaxDeltaDown = dt * min(Scene_ExposureSpeedDown, 3.0).
-    bool hasExposureSettings = false;
-    Vector4 exposureSettings = Vector4(1.f, 0.f, 0.85f, 1.65f); // PostProcessVolume defaults
-    float maxDeltaDown = 0.f;
   };
 
-  // Which hue the Faithful Luma range compression aims an over-range colour at.
+  // Selects the target hue for over-range colours in Faithful Luma.
   enum class Ue3HueReference : int {
     Scene = 0,         // the scene's hue
     ApprovedLook = 1,  // turned toward the shipped clip's hue by the share of luminance the clip could not show
-  };
-
-  // Where the exposure the display transform applies comes from.
-  enum class Ue3ExposureModel : int {
-    RemixAutoExposure = 0,  // rtx.autoExposure, as for the other tonemappers
-    MirrorsEdgeMeter = 1,   // the game's TdToneMapExposure model on Remix's radiance, with the captured per-volume clamps
   };
 
   // Mirror's Edge (UE3 / TdToneMapping) display transform pass. Replaces the
@@ -96,7 +78,6 @@ namespace dxvk {
       Rc<DxvkImageView> exposureView,
       const Resources::RaytracingOutput& rtOutput,
       bool autoExposureEnabled,
-      float frameTimeMilliseconds,
       bool resetHistory,
       // Applies the srgb_dither pass's dither too, so the caller can skip that pass.
       bool applyDither);
@@ -104,10 +85,10 @@ namespace dxvk {
     // Called on the CS thread (via RtxContext::setUe3ToneMapCapture).
     void onCapture(const Ue3ToneMapCapture& capture, uint32_t frameId);
 
-    // Factor taking Remix's linear radiance into the game's scene units (rtx.tonemap.ue3.exposureBias)
+    // Returns the exposure bias multiplier shared by the HDR overlay canvas and the display transform.
     static float sceneUnitScale();
 
-    // Multiplies the colour of a linear HDR image in place, clamped to the float16 range
+    // Scales a linear HDR image in place and clamps it to the float16 range.
     void dispatchSceneUnitScale(Rc<RtxContext> ctx, const Resources::Resource& color, float scale);
 
     void prewarmShaders(DxvkPipelineManager& pipelineManager) const;
@@ -115,28 +96,13 @@ namespace dxvk {
     void showImguiSettings();
 
   private:
-    // Holds the meter's view of a frame, as read back from the texels of its state texture (UE3_EXPOSURE_METER_TEXEL_*).
-    struct MeterReadout {
-      bool valid = false;
-      float exposure = 0.f;
-      float luminosity = 0.f;
-      float wanted = 0.f;
-      float target = 0.f;
-    };
-
     void createResources(Rc<RtxContext> ctx);
     void uploadMsBsTexels(Rc<RtxContext> ctx,
                           const std::array<Vector4, kUe3CurveSegmentCount>& texelsK,
                           const std::array<Vector4, kUe3CurveSegmentCount>& texelsM);
-    // Copies the meter's state toward the CPU, which reads it kMeterReadbackRing - 1 frames later.
-    void readBackMeter(Rc<RtxContext> ctx);
 
     Resources::Resource m_curveK;
     Resources::Resource m_curveM;
-    // Holds the R32F state of the Mirror's Edge exposure meter, laid out by UE3_EXPOSURE_METER_TEXEL_*.
-    // Its exposure texel is E as the game stores it, which persists across frames for the adaptation.
-    Resources::Resource m_meterExposure;
-    bool m_meterResetPending = true;
 
     // Only surface coverage persists across frames. Recovery uses the current resolved colour.
     std::array<Resources::Resource, 2> m_recoveryHistory;
@@ -145,14 +111,6 @@ namespace dxvk {
     float m_recoveryDetailSize = 0.f;
 
     Rc<DxvkBuffer> m_constants;
-
-    // These run the meter readback on the CS thread while the settings UI asks for it.
-    static constexpr uint32_t kMeterReadbackRing = 8;
-    std::array<Rc<DxvkBuffer>, kMeterReadbackRing> m_meterReadback;
-    uint32_t m_meterReadbackCount = 0;
-    MeterReadout m_meterReadout;
-    // Counts down the frames the readback keeps running. The settings UI refills it each time it is drawn.
-    std::atomic<uint32_t> m_meterReadoutFramesLeft { 0 };
 
     // Last texel payloads uploaded to the GPU curve textures (change detection)
     std::array<Vector4, kUe3CurveSegmentCount> m_uploadedK = {};
@@ -172,51 +130,14 @@ namespace dxvk {
       bool captureHasCurves = false;
       uint32_t captureAgeFrames = 0;
       bool usingCapturedConstants = false;
-      // Exposure meter as dispatched this frame
-      bool usingMeter = false;
-      bool meterClampsFromCapture = false;
-      float meterLow = 0.f;
-      float meterHigh = 0.f;
-      float meterManual = 1.f;
-      float meterSpeedFactorUp = 1.f;
-      float meterSpeedFactorDown = 1.f;
-      float meterHeadroom = 0.f;
-      // Trails the frame by the readback ring, so it can disagree with the clamps above for a few frames after a volume change.
-      MeterReadout meterReadout;
       Ue3ToneMapCapture capturedState;
     };
     mutable std::mutex m_statusMutex;
     Status m_status;
 
     RTX_OPTION("rtx.tonemap.ue3", float, exposureBias, 0.f,
-               "Scene calibration in EV: exp2 of this scales Remix's linear radiance into the game's scene units (exposed 1.0 = display white) before the meter and the grade, so one value serves every area and the per-volume clamps do the rest. With Remix auto exposure it is a bias on top of the auto exposure result, or the exposure itself when auto exposure is disabled.");
-    RTX_OPTION("rtx.tonemap.ue3", Ue3ExposureModel, exposureModel, Ue3ExposureModel::MirrorsEdgeMeter,
-               "Valid values: <RemixAutoExposure=0, MirrorsEdgeMeter=1>. "
-               "MirrorsEdgeMeter runs the game's TdToneMapExposure model on Remix's radiance: every channel clamped at 1.0 (the shipped fixed-point downsample chain), the shipped 0.3/0.59/0.11 luminosity, key 0.25, and sqrt(E) clamped to the Scene_ExposureLow/High captured from the current PostProcessVolume. Those clamps are authored per area and are what holds a bright exterior at its floor while an interior may rise to its ceiling, so the authored per-area exposure carries over. "
-               "Two compensations for path-traced interiors apply on top: a power mean in place of the shipped arithmetic mean (rtx.tonemap.ue3.meterMeanExponent) and headroom above the ceiling (rtx.tonemap.ue3.meterCeilingHeadroom). Adaptation follows Faithful Luma's stops-per-second law. "
-               "RemixAutoExposure uses rtx.autoExposure as the other tonemappers do.");
-    RTX_OPTION("rtx.tonemap.ue3", bool, meterUseCapturedSettings, true,
-               "Mirror's Edge meter: take Scene_ExposureLow/High/Manual from the live capture of the game's exposure pass. When disabled, or while no capture is available, the manual values apply.");
-    RTX_OPTION("rtx.tonemap.ue3", float, manualExposureLow, 0.85f,
-               "Mirror's Edge meter: Scene_ExposureLow when no capture is used; clamps sqrt(E) from below (0.85 is the PostProcessVolume default).");
-    RTX_OPTION("rtx.tonemap.ue3", float, manualExposureHigh, 1.65f,
-               "Mirror's Edge meter: Scene_ExposureHigh when no capture is used; clamps sqrt(E) from above (1.65 is the PostProcessVolume default).");
-    RTX_OPTION("rtx.tonemap.ue3", float, manualExposureManual, 1.0f,
-               "Mirror's Edge meter: Scene_ExposureManual when no capture is used; multiplies the metered exposure.");
-    RTX_OPTION("rtx.tonemap.ue3", float, meterMeanExponent, 0.5f,
-               "Mirror's Edge meter: how much small bright areas, such as a window or a lamp, weigh in the meter's average, from 0.1 to 1. At 1 the meter averages as the game does, and a window in view exposes a path-traced room dark. "
-               "Lower values weigh such areas less, so dim interiors are exposed brighter, while bright exteriors barely change. The value is the exponent of a power mean over the meter's samples, which are clamped at 1.0 as shipped.");
-    RTX_OPTION("rtx.tonemap.ue3", float, meterCeilingHeadroom, 1.0f,
-               "Mirror's Edge meter: how many stops the exposure of a dark area may rise above its volume's Scene_ExposureHigh ceiling. The ceilings were set for the game's baked lighting, and path-traced interiors are darker, so at the ceiling they stay underexposed. "
-               "Past the ceiling, the exposure follows the meter at first and eases toward this limit. 0 is the game's hard ceiling. Areas bright enough to stay under the ceiling, such as exteriors, are unaffected.");
-    RTX_OPTION("rtx.tonemap.ue3", float, meterSpeedToLight, 12.0f,
-               "Mirror's Edge meter: adaptation speed in stops per second while the exposure falls (into light). 12 / 6 feel like an eye; 3 / 1 are typical engine defaults and feel like a camera.");
-    RTX_OPTION("rtx.tonemap.ue3", float, meterSpeedToDark, 6.0f,
-               "Mirror's Edge meter: adaptation speed in stops per second while the exposure rises (into dark).");
-    RTX_OPTION("rtx.tonemap.ue3", float, meterTransitionStops, 1.5f,
-               "Mirror's Edge meter: distance from the target, in stops, inside which the adaptation eases in exponentially with the same slope (time constant = transition / speed).");
-    RTX_OPTION("rtx.tonemap.ue3", bool, meterHonourLevelSpeeds, true,
-               "Mirror's Edge meter: scale the adaptation speeds by the level's Scene_ExposureSpeedUp/Down relative to the engine caps (2.5 / 3.0), recovered from the captured uploads. The PostProcessVolume defaults exceed the caps, so most areas run at full speed; a level that zeroes a speed holds the exposure, as shipped.");
+               "Adjusts exposure in stops before the game's colour grade. Each stop doubles the exposure. "
+               "This bias also applies when Auto Exposure is disabled.");
     RTX_OPTION("rtx.tonemap.ue3", int, captureStaleFrames, 8,
                "Number of frames a live capture of the game's tonemap pass stays fresh. When exceeded (e.g. the game's TdTonemapping is disabled), behavior follows rtx.tonemap.ue3.holdStaleCapture.");
     RTX_OPTION("rtx.tonemap.ue3", bool, holdStaleCapture, true,

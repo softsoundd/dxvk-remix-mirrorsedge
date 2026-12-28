@@ -587,18 +587,14 @@ namespace dxvk {
     execParams.colorTexture.width = colorView->imageInfo().extent.width;
     execParams.colorTexture.height = colorView->imageInfo().extent.height;
 
-    // Optional Exposure texture
-    if (autoExposure.enabled() && autoExposure.getExposureTexture().image != nullptr) {
-      auto exposureView = autoExposure.getExposureTexture().view;
+    const auto& exposureView = inputs[3];
+    if (exposureView != nullptr) {
       execParams.exposureScaleTexture.imageView = exposureView->handle();
       execParams.exposureScaleTexture.image = exposureView->image()->handle();
       execParams.exposureScaleTexture.subresourceRange = exposureView->subresources();
       execParams.exposureScaleTexture.format = exposureView->info().format;
       execParams.exposureScaleTexture.width = exposureView->imageInfo().extent.width;
       execParams.exposureScaleTexture.height = exposureView->imageInfo().extent.height;
-    } else {
-      // Zero out the struct if not used
-      memset(&execParams.exposureScaleTexture, 0, sizeof(execParams.exposureScaleTexture));
     }
 
     // Motion vector texture
@@ -663,6 +659,19 @@ namespace dxvk {
         rtOutput.m_downscaled.compositeOutputExtent);
     } else {
       // XeSS execution successful - removed debug logging to avoid spam
+    }
+
+    // The meter writes the next exposure after upscaling.
+    if (exposureView != nullptr) {
+      barriers.accessImage(
+        exposureView->image(),
+        exposureView->imageSubresources(),
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_ACCESS_SHADER_READ_BIT,
+        exposureView->imageInfo().layout,
+        exposureView->imageInfo().stages,
+        exposureView->imageInfo().access);
     }
 
     // Restore barriers for output texture

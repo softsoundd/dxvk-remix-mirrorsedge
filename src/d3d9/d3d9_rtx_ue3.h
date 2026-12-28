@@ -201,9 +201,6 @@ namespace dxvk {
     int16_t toneMapScaledLumaWeightsReg = -1;    // SceneScaledLuminanceWeights
     int16_t toneMapGammaColorScaleReg = -1;      // GammaColorScaleAndInverse
     int16_t toneMapGammaOverlayReg = -1;         // GammaOverlayColor
-    // TdToneMapExposure pass
-    int16_t exposureSettingsReg = -1;            // ExposureSettings (Manual, dt*SpeedUp, Low, High)
-    int16_t maxDeltaDownReg = -1;                // MaxDeltaDown (dt*SpeedDown)
 
     // The grade and gamma together distinguish TdToneMapping and UberPostProcessBlend
     // from the separate exposure and calibration passes.

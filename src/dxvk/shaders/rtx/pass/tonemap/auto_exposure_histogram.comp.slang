@@ -32,25 +32,6 @@ ConstantBuffer<ToneMappingAutoExposureArgs> cb;
 
 groupshared uint g_localData[EXPOSURE_HISTOGRAM_SIZE];
 
-uint inputToHistogramBucket(const float3 inputColor)
-{
-  const float inputLuminance = calcBt709Luminance(inputColor);
-
-  // Count nearly black pixels in the 0th bucket
-  const float kEpsilon = 0.00001f;
-  if (inputLuminance < kEpsilon)
-  {
-    return 0;
-  }
-
-  const float ev100 = calcLuminanceEV100(inputLuminance);
-  
-  const float normalizedEV = saturate((ev100 - cb.evMinValue) / cb.evRange);
-
-  // Remap exposure to bucket (1, size-1)
-  return uint(normalizedEVToHistogramOffset(normalizedEV));
-}
-
 float centerMeteringWeight(float2 screenUV, float aspect)
 {
   if (!cb.enableCenterMetering)
@@ -58,36 +39,45 @@ float centerMeteringWeight(float2 screenUV, float aspect)
     return 1.f;
   }
 
-  const float weight = saturate(length( (screenUV - vec2(0.5f)) / vec2(1.0f, aspect) ) / cb.centerMeteringSize);
-  return lerp(1.0f, 0.0f, weight);
+  const float radius = length((screenUV - 0.5f) / float2(1.f, aspect));
+  return 1.f - saturate(radius / cb.centerMeteringSize);
 }
 
 [shader("compute")]
-[numthreads(16, 16, 1)]
+[numthreads(EXPOSURE_HISTOGRAM_GROUP_WIDTH, EXPOSURE_HISTOGRAM_GROUP_WIDTH, 1)]
 void main(uint2 threadId : SV_DispatchThreadID, uint linearIndex : SV_GroupIndex)
 {
   g_localData[linearIndex] = 0;
-  
   GroupMemoryBarrierWithGroupSync();
 
   uint2 dimensions;
   InColorBuffer.GetDimensions(dimensions.x, dimensions.y);
-  
   if (all(threadId < dimensions))
   {
-    const float3 inputColor = InColorBuffer[threadId].xyz;
+    const float luminance = calcBt709Luminance(InColorBuffer[threadId].xyz);
+    if (isValidValue(luminance) && luminance >= 1e-5f)
+    {
+      // Center metering changes the sample's vote, leaving its luminance intact.
+      const float weight = centerMeteringWeight((float2(threadId) + 0.5f) / dimensions, float(dimensions.x) / dimensions.y);
+      const uint votes = uint(round(weight * cb.histogramScale));
+      const float normalizedEV = (calcLuminanceEV100(luminance) - cb.evMinValue) / cb.evRange;
+      const float bin = normalizedEVToHistogramOffset(normalizedEV);
 
-    const float3 weightedColor = inputColor * centerMeteringWeight(float2(threadId)/dimensions, (float)dimensions.x/dimensions.y);
-
-    const uint bucketIdx = inputToHistogramBucket(weightedColor);
-    
-    InterlockedAdd(g_localData[bucketIdx], 1);
+      // Split the vote between adjacent bins to avoid visible steps on slowly changing flat surfaces.
+      const uint lower = uint(bin);
+      const uint upperVotes = uint(round(frac(bin) * votes));
+      InterlockedAdd(g_localData[lower], votes - upperVotes);
+      if (upperVotes)
+      {
+        InterlockedAdd(g_localData[lower + 1], upperVotes);
+      }
+    }
   }
 
   GroupMemoryBarrierWithGroupSync();
 
-  uint localBinValue = g_localData[linearIndex];
-  if (localBinValue != 0)
+  const uint localBinValue = g_localData[linearIndex];
+  if (localBinValue)
   {
     InterlockedAdd(OutHistogram[linearIndex], localBinValue);
   }

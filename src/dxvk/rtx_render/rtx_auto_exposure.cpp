@@ -19,25 +19,29 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
-#include "rtx_tone_mapping.h"
-#include "dxvk_device.h"
-#include "dxvk_scoped_annotation.h"
-#include "rtx_render/rtx_shader_manager.h"
-#include "rtx.h"
-#include "rtx/pass/tonemap/tonemapping.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
 
 #include <rtx_shaders/auto_exposure.h>
 #include <rtx_shaders/auto_exposure_histogram.h>
-#include "rtx_imgui.h"
-#include "rtx_render/rtx_debug_view.h"
+#include <rtx_shaders/auto_exposure_sky.h>
 
+#include "dxvk_device.h"
+#include "dxvk_scoped_annotation.h"
+#include "rtx_auto_exposure.h"
+#include "rtx_context.h"
+#include "rtx_debug_view.h"
+#include "rtx_imgui.h"
+#include "rtx_shader_manager.h"
+#include "rtx/pass/common_binding_indices.h"
 #include "rtx/utility/debug_view_indices.h"
 
-static_assert((TONEMAPPING_TONE_CURVE_SAMPLE_COUNT & 1) == 0, "The shader expects a sample count that is a multiply of 2.");
-
 namespace dxvk {
-  // Defined within an unnamed namespace to ensure unique definition across binary
   namespace {
+    constexpr VkClearColorValue kNeutralExposure = { { 1.f } };
+    constexpr float kMinPercentileGap = 1.f;
+
     class AutoExposureHistogramShader : public ManagedShader {
       SHADER_SOURCE(AutoExposureHistogramShader, VK_SHADER_STAGE_COMPUTE_BIT, auto_exposure_histogram)
 
@@ -51,8 +55,7 @@ namespace dxvk {
 
     PREWARM_SHADER_PIPELINE(AutoExposureHistogramShader);
 
-    class AutoExposureShader : public ManagedShader
-    {
+    class AutoExposureShader : public ManagedShader {
       SHADER_SOURCE(AutoExposureShader, VK_SHADER_STAGE_COMPUTE_BIT, auto_exposure)
 
       PUSH_CONSTANTS(ToneMappingAutoExposureArgs)
@@ -61,112 +64,126 @@ namespace dxvk {
         RW_TEXTURE1D(AUTO_EXPOSURE_HISTOGRAM_INPUT_OUTPUT)
         RW_TEXTURE1D(AUTO_EXPOSURE_EXPOSURE_INPUT_OUTPUT)
         RW_TEXTURE2D(AUTO_EXPOSURE_DEBUG_VIEW_OUTPUT)
-        SAMPLER1D(AUTO_EXPOSURE_EC_INPUT)
       END_PARAMETER()
     };
 
     PREWARM_SHADER_PIPELINE(AutoExposureShader);
+
+    class AutoExposureSkyShader : public ManagedShader {
+      SHADER_SOURCE(AutoExposureSkyShader, VK_SHADER_STAGE_COMPUTE_BIT, auto_exposure_sky)
+      BINDLESS_ENABLED()
+      BEGIN_PARAMETER()
+        COMMON_RAYTRACING_BINDINGS
+        RW_TEXTURE1D(AUTO_EXPOSURE_SKY_OUTPUT)
+      END_PARAMETER()
+    };
+
+    PREWARM_SHADER_PIPELINE(AutoExposureSkyShader);
+
+    // A non-finite setting must not contaminate exposure history.
+    float getMeterSetting(const RtxOption<float>& option) {
+      const float value = option.get();
+      return std::isfinite(value) ? value : option.getDefaultValue();
+    }
+
+    std::array<RtxOption<float>*, kExposureCurvePoints> getWeightCurve() {
+      using Meter = DxvkAutoExposure;
+      return { &Meter::exposureWeightCurve0, &Meter::exposureWeightCurve1, &Meter::exposureWeightCurve2,
+               &Meter::exposureWeightCurve3, &Meter::exposureWeightCurve4 };
+    }
+
+    void showMeterSetting(const char* label, RtxOption<float>& option, float step, const char* format) {
+      RemixGui::DragFloat(label, &option, step, option.getMinValue().value(), option.getMaxValue().value(), format, ImGuiSliderFlags_AlwaysClamp);
+    }
+
+    void showMeterRange(const char* lowLabel, RtxOption<float>& low, const char* highLabel, RtxOption<float>& high,
+                        float step, const char* format, float gap = 0.f) {
+      const float lower = low.getMinValue().value();
+      const float upper = high.getMaxValue().value();
+      const float highMin = getMeterSetting(low) + gap;
+      const float lowMax = std::max(highMin, getMeterSetting(high)) - gap;
+
+      // ImGui treats equal drag bounds as unbounded.
+      ImGui::BeginDisabled(lowMax <= lower);
+      RemixGui::DragFloat(lowLabel, &low, step, lower, lowMax, format, ImGuiSliderFlags_AlwaysClamp);
+      ImGui::EndDisabled();
+      ImGui::BeginDisabled(highMin >= upper);
+      RemixGui::DragFloat(highLabel, &high, step, highMin, upper, format, ImGuiSliderFlags_AlwaysClamp);
+      ImGui::EndDisabled();
+    }
   }
-  
+
   DxvkAutoExposure::DxvkAutoExposure(DxvkDevice* device)
-  : CommonDeviceObject(device), m_vkd(device->vkd())  {
-  }
-  
-  DxvkAutoExposure::~DxvkAutoExposure()  {  }
-
-  // Calculate polyline
-  static float lerp(void* data, int i) {
-    float** points = (float**) data;
-    float percent = clamp((float) i / (EXPOSURE_HISTOGRAM_SIZE - 1), 0.f, 0.999f);
-
-    const int kNumPoints = 5;
-
-    float offset = percent * (kNumPoints - 1);
-    int lowerBin = int(offset);
-    float w = offset - lowerBin;
-
-    return *points[lowerBin] * (1.0f - w) + *points[lowerBin + 1] * w;
+  : CommonDeviceObject(device) {
   }
 
-  // This function is used to interpolate data for ImGUI plotting, which requires a void* function signature
-  static float histogramWeight(void* data, int i) {
-    return lerp(data, i);
-  }
+  DxvkAutoExposure::~DxvkAutoExposure() = default;
 
   void DxvkAutoExposure::showImguiSettings() {
-
     RemixGui::Checkbox("Eye Adaptation", &enabledObject());
-    if (enabled()) {
-      ImGui::Indent();
-      RemixGui::Combo("Average Mode", &exposureAverageModeObject(), "Mean\0Median");
+    if (!enabled()) {
+      return;
+    }
 
-      RemixGui::DragFloat("Adaptation Speed", &autoExposureSpeedObject(), 0.001f, 0.f, 100.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-      RemixGui::DragFloat("Min (EV100)", &evMinValueObject(), 0.01f, -24.f, 24.f);
-      RemixGui::DragFloat("Max (EV100)", &evMaxValueObject(), 0.01f, -24.f, 24.f);
+    ImGui::Indent();
+    RemixGui::Combo("Average Mode", &exposureAverageModeObject(), "Mean\0Median\0Trimmed Mean\0");
+    showMeterSetting("Adaptation Speed", autoExposureSpeed, 0.001f, "%.3f");
 
-      RemixGui::Checkbox("Center Weighted Metering", &exposureCenterMeteringEnabledObject());
-      ImGui::BeginDisabled(!exposureCenterMeteringEnabled());
-      RemixGui::DragFloat("Center Metering Size", &centerMeteringSizeObject(), 0.01f, 0.01f, 1.0f);
+    const bool trimmed = exposureAverageMode() == ExposureAverageMode::TrimmedMean;
+    if (trimmed) {
+      showMeterRange("Low Percentile", lowPercentile, "High Percentile", highPercentile, 0.1f, "%.1f", kMinPercentileGap);
+      showMeterSetting("Target Luminance", targetLuminance, 0.001f, "%.3f");
+      showMeterSetting("Min Average Luminance", minAverageLuminance, 0.001f, "%.3f");
+      ImGui::BeginDisabled(RtxOptions::skyMode() != SkyMode::PhysicalAtmosphere);
+      showMeterSetting("Sky Metering Key", skyMeteringKey, 0.001f, "%.3f");
       ImGui::EndDisabled();
+      showMeterRange("Min Exposure (stops)", minExposureStops, "Max Exposure (stops)", maxExposureStops, 0.01f, "%.2f");
+    } else {
+      showMeterSetting("Min (EV100)", evMinValue, 0.01f, "%.2f");
+      showMeterSetting("Max (EV100)", evMaxValue, 0.01f, "%.2f");
+    }
 
-      RemixGui::Checkbox("Exposure Compensation", &useExposureCompensationObject());
+    RemixGui::Checkbox("Center Weighted Metering", &exposureCenterMeteringEnabledObject());
+    ImGui::BeginDisabled(!exposureCenterMeteringEnabled());
+    showMeterSetting("Center Metering Size", centerMeteringSize, 0.01f, "%.2f");
+    ImGui::EndDisabled();
 
-      if (useExposureCompensation()) {
-        ImGui::Indent();
-        const uint32_t kNumPoints = 5;
-        dxvk::RtxOption<float>* splineOptions[] = {
-          &exposureWeightCurve0,
-          &exposureWeightCurve1,
-          &exposureWeightCurve2,
-          &exposureWeightCurve3,
-          &exposureWeightCurve4
-        };
-        float splineValues[kNumPoints];
-        float* splinePoints[kNumPoints];
-        for (int i = 0; i < kNumPoints; i++) {
-          splineValues[i] = splineOptions[i]->get();
-          splinePoints[i] = &splineValues[i];
-        }
-        ImGui::PushID("AE-Spline-lines");
-        ImGui::PlotLines("", &histogramWeight, splinePoints, EXPOSURE_HISTOGRAM_SIZE, 0, "", 0.0f, 1.0f, ImVec2(0, 150.0f));
-        ImGui::PopID();
-        
-        ImGui::Columns(IM_ARRAYSIZE(splinePoints), "splineControls");
-        for (int i = 0; i < IM_ARRAYSIZE(splinePoints); i++) {
-          ImGui::SetColumnWidth(i, 45);
-
-          ImGui::PushID(str::format("AE-Spline", i).c_str());
-          float oldValue = *splinePoints[i];
-          ImGui::VSliderFloat("", ImVec2(25, 72), splinePoints[i], 0.f, 1.f, "");
-          m_isCurveChanged |= oldValue != *splinePoints[i];
-          ImGui::PopID();
-
-          float ev = Lerp(evMinValue(), evMaxValue(), (float) i / (IM_ARRAYSIZE(splinePoints) - 1));
-          ImGui::Text(str::format(ev, "ev").c_str());
-
-          ImGui::NextColumn();
-        }
-        ImGui::Columns(1);
-
-        if (ImGui::Button("Reset")) {
-          for (int i = 0; i < kNumPoints; i++) {
-            splineValues[i] = 1.f;
-          }
-          m_isCurveChanged = true;
-        }
-
-        if (m_isCurveChanged) {
-          for (int i = 0; i < kNumPoints; i++) {
-            splineOptions[i]->setDeferred(splineValues[i]);
-          }
-          m_isCurveChanged = false;
-        }
-        ImGui::Unindent();
+    RemixGui::Checkbox("Exposure Compensation", &useExposureCompensationObject());
+    if (useExposureCompensation()) {
+      ImGui::Indent();
+      const auto points = getWeightCurve();
+      float values[kExposureCurvePoints];
+      for (uint32_t i = 0; i < kExposureCurvePoints; i++) {
+        values[i] = std::clamp(getMeterSetting(*points[i]), 0.f, 1.f);
       }
 
-      RemixGui::Separator();
+      ImGui::PlotLines("##ExposureWeights", values, kExposureCurvePoints, 0, "", 0.f, 1.f, ImVec2(0, 150.f));
+      ImGui::Columns(kExposureCurvePoints, "splineControls");
+      for (uint32_t i = 0; i < kExposureCurvePoints; i++) {
+        ImGui::SetColumnWidth(i, 45);
+        ImGui::PushID(i);
+        if (ImGui::VSliderFloat("##Weight", ImVec2(25, 72), &values[i], 0.f, 1.f, "")) {
+          points[i]->setDeferred(values[i]);
+        }
+        ImGui::PopID();
+
+        const float ev = Lerp(trimmed ? kExposureMinEV : evMinValue(), trimmed ? kExposureMaxEV : evMaxValue(),
+                              float(i) / (kExposureCurvePoints - 1));
+        ImGui::Text("%.1f EV", ev);
+        ImGui::NextColumn();
+      }
+      ImGui::Columns(1);
+
+      if (ImGui::Button("Reset")) {
+        for (auto* pPoint : points) {
+          pPoint->setDeferred(1.f);
+        }
+      }
       ImGui::Unindent();
     }
+
+    RemixGui::Separator();
+    ImGui::Unindent();
   }
 
   void DxvkAutoExposure::createResources(Rc<DxvkContext> ctx) {
@@ -174,172 +191,108 @@ namespace dxvk {
       return;
     }
 
-    DxvkImageCreateInfo desc;
-    desc.type = VK_IMAGE_TYPE_1D;
-    desc.flags = 0;
-    desc.sampleCount = VK_SAMPLE_COUNT_1_BIT;
-    desc.numLayers = 1;
-    desc.mipLevels = 1;
-    desc.stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    desc.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    desc.tiling = VK_IMAGE_TILING_OPTIMAL;
-    desc.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-    DxvkImageViewCreateInfo viewInfo;
-    viewInfo.type = VK_IMAGE_VIEW_TYPE_1D;
-    viewInfo.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    viewInfo.minLevel = 0;
-    viewInfo.numLevels = 1;
-    viewInfo.minLayer = 0;
-    viewInfo.numLayers = 1;
-    viewInfo.format = desc.format;
-
-    desc.extent = VkExtent3D{ 1, 1, 1 };
-
-    viewInfo.format = desc.format = VK_FORMAT_R32_SFLOAT;
-    viewInfo.usage = desc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    m_exposure.image = device()->createImage(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "autoexposure");
-    m_exposure.view = device()->createImageView(m_exposure.image, viewInfo);
-    ctx->changeImageLayout(m_exposure.image, VK_IMAGE_LAYOUT_GENERAL);
-
-    desc.extent = VkExtent3D { EXPOSURE_HISTOGRAM_SIZE, 1, 1 };
-    viewInfo.format = desc.format = VK_FORMAT_R32_UINT;
-    viewInfo.usage = desc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    m_exposureHistogram.image = device()->createImage(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "autoexposure histogram");
-    m_exposureHistogram.view = device()->createImageView(m_exposureHistogram.image, viewInfo);
-    ctx->changeImageLayout(m_exposureHistogram.image, VK_IMAGE_LAYOUT_GENERAL);
-
-    desc.extent = VkExtent3D { EXPOSURE_HISTOGRAM_SIZE, 1, 1 };
-    viewInfo.format = desc.format = VK_FORMAT_R32_SFLOAT;
-    viewInfo.usage = desc.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    m_exposureWeightCurve.image = device()->createImage(desc, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXRenderTarget, "autoexposure weight curve");
-    m_exposureWeightCurve.view = device()->createImageView(m_exposureWeightCurve.image, viewInfo);
-    ctx->changeImageLayout(m_exposureWeightCurve.image, VK_IMAGE_LAYOUT_GENERAL);
-  }
-
-  void DxvkAutoExposure::dispatchAutoExposure(
-    Rc<DxvkContext> ctx,
-    Rc<DxvkSampler> linearSampler,
-    const Resources::RaytracingOutput& rtOutput,
-    const float frameTimeMilliseconds) {
-
-    if (m_resetState || !enabled()) {
-      VkClearColorValue clearColor; 
-      clearColor.float32[0] = clearColor.float32[1] = clearColor.float32[2] = clearColor.float32[3] = exp2f(0.0f);
-
-      VkImageSubresourceRange subRange = {};
-      subRange.layerCount = 1;
-      subRange.levelCount = 1;
-      subRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-
-      ctx->clearColorImage(m_exposure.image, clearColor, subRange);
-
-      clearColor.uint32[0] = clearColor.uint32[1] = clearColor.uint32[2] = clearColor.uint32[3] = 0;
-      ctx->clearColorImage(m_exposureHistogram.image, clearColor, subRange);
-    }
-
-    if (enabled()) {
-      if (useExposureCompensation() && m_isCurveChanged) {
-        float data[EXPOSURE_HISTOGRAM_SIZE];
-
-        const uint32_t kNumPoints = 5;
-        dxvk::RtxOption<float>* splineOptions[] = {
-          &exposureWeightCurve0,
-          &exposureWeightCurve1,
-          &exposureWeightCurve2,
-          &exposureWeightCurve3,
-          &exposureWeightCurve4
-        };
-        float splineValues[kNumPoints];
-        float* splinePoints[kNumPoints];
-        for (int i = 0; i < kNumPoints; i++) {
-          splineValues[i] = splineOptions[i]->get();
-          splinePoints[i] = &splineValues[i];
-        }
-
-        for (int i = 0; i < EXPOSURE_HISTOGRAM_SIZE; i++) {
-          data[i] = histogramWeight(splinePoints, i);
-        }
-
-        const uint32_t rowPitch = EXPOSURE_HISTOGRAM_SIZE * sizeof(float);
-        ctx->updateImage(m_exposureWeightCurve.image,
-                         VkImageSubresourceLayers { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                         VkOffset3D { 0, 0, 0 },
-                         VkExtent3D { EXPOSURE_HISTOGRAM_SIZE, 1, 1 },
-                         (void*) &data[0], rowPitch, rowPitch);
-
-        m_isCurveChanged = false;
-      }
-
-
-      {
-        ScopedGpuProfileZone(ctx, "Histogram");
-        static_cast<RtxContext*>(ctx.ptr())->setFramePassStage(RtxFramePassStage::AutoExposure_Histogram);
-        // Prepare shader arguments
-        ToneMappingAutoExposureArgs pushArgs = {};
-        pushArgs.numPixels = rtOutput.m_finalOutputExtent.width * rtOutput.m_finalOutputExtent.height;
-        // Note: Autoexposure speed is in units per second, so convert from milliseconds to seconds here.
-        // Fall back to the configured constant frame time (or 60 FPS) when the per-frame delta is 0,
-        // so eye adaptation still progresses on frame 0 in deterministic mode and when advanceTime is off.
-        const float fallbackMs = RtxOptions::timeDeltaBetweenFrames() > 0.f ? RtxOptions::timeDeltaBetweenFrames() : 16.6f;
-        const float effectiveFrameTimeMs = frameTimeMilliseconds > 0.0f ? frameTimeMilliseconds : fallbackMs;
-        pushArgs.autoExposureSpeed = autoExposureSpeed() * (0.001f * effectiveFrameTimeMs);
-        pushArgs.evMinValue = evMinValue();
-        pushArgs.evRange = evMaxValue() - evMinValue();
-        pushArgs.debugMode = (ctx->getCommonObjects()->metaDebugView().debugViewIdx() == DEBUG_VIEW_EXPOSURE_HISTOGRAM);
-        pushArgs.enableCenterMetering = exposureCenterMeteringEnabled();
-        pushArgs.centerMeteringSize = centerMeteringSize();
-        pushArgs.averageMode = (uint32_t)exposureAverageMode();
-        pushArgs.useExposureCompensation = useExposureCompensation();
-        ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
-
-        // Calculate histogram
-        ctx->bindResourceView(AUTO_EXPOSURE_HISTOGRAM_INPUT_OUTPUT, m_exposureHistogram.view, nullptr);
-        ctx->bindResourceView(AUTO_EXPOSURE_COLOR_INPUT, rtOutput.m_finalOutput.view(Resources::AccessType::Read), nullptr);
-
-        ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposureHistogramShader::getShader());
-        const VkExtent3D workgroups = util::computeBlockCount(rtOutput.m_finalOutputExtent, VkExtent3D { 16, 16, 1 });
-        ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-      }
-
-      // Calculate avg luminance
-      {
-        ScopedGpuProfileZone(ctx, "Exposure");
-        static_cast<RtxContext*>(ctx.ptr())->setFramePassStage(RtxFramePassStage::AutoExposure_Exposure);
-        DebugView& debugView = ctx->getDevice()->getCommon()->metaDebugView();
-
-        ctx->bindResourceView(AUTO_EXPOSURE_HISTOGRAM_INPUT_OUTPUT, m_exposureHistogram.view, nullptr);
-        ctx->bindResourceView(AUTO_EXPOSURE_EXPOSURE_INPUT_OUTPUT, m_exposure.view, nullptr);
-        ctx->bindResourceView(AUTO_EXPOSURE_DEBUG_VIEW_OUTPUT, debugView.getDebugOutput(), nullptr);
-        ctx->bindResourceView(AUTO_EXPOSURE_EC_INPUT, m_exposureWeightCurve.view, nullptr);
-        ctx->bindResourceSampler(AUTO_EXPOSURE_EC_INPUT, linearSampler);
-        ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposureShader::getShader());
-        ctx->dispatch(1, 1, 1);
-      }
-    }
+    // Upscalers can sample the exposure before the first histogram dispatch.
+    m_exposure = Resources::createImageResource(ctx, "autoexposure", { 1, 1, 1 }, VK_FORMAT_R32_SFLOAT,
+      1, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D, 0, VK_IMAGE_USAGE_STORAGE_BIT, kNeutralExposure);
+    m_exposureHistogram = Resources::createImageResource(ctx, "autoexposure histogram", { EXPOSURE_HISTOGRAM_TEXELS, 1, 1 }, VK_FORMAT_R32_UINT,
+      1, VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D);
   }
 
   void DxvkAutoExposure::dispatch(
     Rc<DxvkContext> ctx,
-    Rc<DxvkSampler> linearSampler,
     const Resources::RaytracingOutput& rtOutput,
     const float frameTimeMilliseconds,
     bool resetHistory) {
 
     ScopedGpuProfileZone(ctx, "Auto Exposure");
-
-    m_resetState |= resetHistory;
-
-    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
-
-    // TODO : set reset on significant camera changes as well
-    if (m_exposureHistogram.image.ptr() == nullptr) {
-      createResources(ctx);
+    createResources(ctx);
+    if (!enabled()) {
+      if (!m_resetState) {
+        const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        ctx->clearColorImage(m_exposure.image, kNeutralExposure, range);
+      }
       m_resetState = true;
+      return;
     }
 
-    dispatchAutoExposure(ctx, linearSampler, rtOutput, frameTimeMilliseconds);
+    RtxContext& rtx = *static_cast<RtxContext*>(ctx.ptr());
+    const ExposureAverageMode mode = exposureAverageMode();
+    const float skyKey = mode == ExposureAverageMode::TrimmedMean && RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere
+      ? getMeterSetting(skyMeteringKey)
+      : 0.f;
 
-    m_resetState = false;
+    ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+    rtx.setFramePassStage(RtxFramePassStage::AutoExposure_Histogram);
+    if (skyKey > 0.f) {
+      ScopedGpuProfileZone(ctx, "Meter Skylight");
+      rtx.bindCommonRayTracingResources(rtOutput);
+      ctx->bindResourceView(AUTO_EXPOSURE_SKY_OUTPUT, m_exposureHistogram.view, nullptr);
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposureSkyShader::getShader());
+      ctx->dispatch(1, 1, 1);
+    }
+    {
+      ScopedGpuProfileZone(ctx, "Histogram");
+
+      ToneMappingAutoExposureArgs pushArgs = {};
+      pushArgs.averageMode = mode;
+      pushArgs.skyMeteringKey = skyKey;
+      pushArgs.resetHistory = resetHistory || m_resetState || m_previousMode != mode;
+      m_resetState = false;
+      m_previousMode = mode;
+
+      // Keep fractional votes in the uint histogram without overflowing even for a uniform frame.
+      const uint32_t numPixels = rtOutput.m_finalOutputExtent.width * rtOutput.m_finalOutputExtent.height;
+      constexpr uint32_t kMaxVotes = 256;
+      pushArgs.histogramScale = float(std::min(kMaxVotes, UINT32_MAX / std::max(numPixels, 1u)));
+
+      // Use the deterministic frame interval (or 60 FPS) when time is paused.
+      const float fallbackMs = RtxOptions::timeDeltaBetweenFrames() > 0.f ? RtxOptions::timeDeltaBetweenFrames() : 16.6f;
+      const float effectiveFrameTimeMs = frameTimeMilliseconds > 0.f ? frameTimeMilliseconds : fallbackMs;
+      pushArgs.autoExposureSpeed = getMeterSetting(autoExposureSpeed) * (0.001f * effectiveFrameTimeMs);
+      if (mode == ExposureAverageMode::TrimmedMean) {
+        pushArgs.evMinValue = kExposureMinEV;
+        pushArgs.evRange = kExposureMaxEV - kExposureMinEV;
+        const float low = getMeterSetting(lowPercentile);
+        pushArgs.lowPercentile = low * 0.01f;
+        pushArgs.highPercentile = std::max(getMeterSetting(highPercentile), low + kMinPercentileGap) * 0.01f;
+        pushArgs.minExposureStops = getMeterSetting(minExposureStops);
+        pushArgs.maxExposureStops = std::max(getMeterSetting(maxExposureStops), pushArgs.minExposureStops);
+        pushArgs.targetLuminance = getMeterSetting(targetLuminance);
+        pushArgs.minAverageLuminance = getMeterSetting(minAverageLuminance);
+      } else {
+        pushArgs.evMinValue = getMeterSetting(evMinValue);
+        pushArgs.evRange = std::max(0.001f, getMeterSetting(evMaxValue) - pushArgs.evMinValue);
+      }
+      pushArgs.debugMode = ctx->getCommonObjects()->metaDebugView().debugViewIdx() == DEBUG_VIEW_EXPOSURE_HISTOGRAM;
+      pushArgs.enableCenterMetering = exposureCenterMeteringEnabled();
+      pushArgs.centerMeteringSize = getMeterSetting(centerMeteringSize);
+      pushArgs.useExposureCompensation = useExposureCompensation();
+      if (pushArgs.useExposureCompensation) {
+        const auto points = getWeightCurve();
+        for (uint32_t i = 0; i < kExposureCurvePoints; i++) {
+          pushArgs.curve[i] = std::clamp(getMeterSetting(*points[i]), 0.f, 1.f);
+        }
+      }
+      ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
+
+      ctx->bindResourceView(AUTO_EXPOSURE_HISTOGRAM_INPUT_OUTPUT, m_exposureHistogram.view, nullptr);
+      ctx->bindResourceView(AUTO_EXPOSURE_COLOR_INPUT, rtOutput.m_finalOutput.view(Resources::AccessType::Read), nullptr);
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposureHistogramShader::getShader());
+      constexpr VkExtent3D kGroupSize = { EXPOSURE_HISTOGRAM_GROUP_WIDTH, EXPOSURE_HISTOGRAM_GROUP_WIDTH, 1 };
+      const VkExtent3D workgroups = util::computeBlockCount(rtOutput.m_finalOutputExtent, kGroupSize);
+      ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+    }
+
+    {
+      ScopedGpuProfileZone(ctx, "Exposure");
+      rtx.setFramePassStage(RtxFramePassStage::AutoExposure_Exposure);
+      DebugView& debugView = ctx->getDevice()->getCommon()->metaDebugView();
+
+      ctx->bindResourceView(AUTO_EXPOSURE_HISTOGRAM_INPUT_OUTPUT, m_exposureHistogram.view, nullptr);
+      ctx->bindResourceView(AUTO_EXPOSURE_EXPOSURE_INPUT_OUTPUT, m_exposure.view, nullptr);
+      ctx->bindResourceView(AUTO_EXPOSURE_DEBUG_VIEW_OUTPUT, debugView.getDebugOutput(), nullptr);
+      ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, AutoExposureShader::getShader());
+      ctx->dispatch(1, 1, 1);
+    }
   }
 }

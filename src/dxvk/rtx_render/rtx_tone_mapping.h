@@ -95,11 +95,6 @@ namespace dxvk {
     bool m_resetState = true;
     bool m_isCurveChanged = true;
 
-    enum class ExposureAverageMode : uint32_t {
-      Mean = 0,
-      Median
-    };
-
     RTX_OPTION("rtx.tonemap", float, exposureBias, 0.f, "The exposure value to use for the global tonemapper when auto exposure is disabled, or a bias multiplier on top of the auto exposure's calculated exposure value.");
     RTX_OPTION("rtx.tonemap", bool, tonemappingEnabled, true, "A flag to enable or disable the global tonemapper's tone curve (and its optional ACES finalization). Only takes effect when the global tonemapper is used; the local tonemapper ignores it. Exposure and color grading still apply when it is disabled.");
     RTX_OPTION("rtx.tonemap", bool, colorGradingEnabled, false, "A flag to enable or disable color grading after the tonemapping pass of the global or local tonemapper, but before gamma correction and dithering (if enabled).");
