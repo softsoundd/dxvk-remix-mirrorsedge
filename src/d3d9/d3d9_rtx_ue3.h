@@ -204,7 +204,43 @@ namespace dxvk {
     // TdToneMapExposure pass
     int16_t exposureSettingsReg = -1;            // ExposureSettings (Manual, dt*SpeedUp, Low, High)
     int16_t maxDeltaDownReg = -1;                // MaxDeltaDown (dt*SpeedDown)
+
+    // The grade and gamma together distinguish TdToneMapping and UberPostProcessBlend
+    // from the separate exposure and calibration passes.
+    bool appliesToneMapping() const {
+      return hasToneMapConstants && hasGammaConstants &&
+             toneMapSceneShadowsReg >= 0 && toneMapGammaColorScaleReg >= 0 && toneMapMidTonesReg >= 0;
+    }
   };
+
+  // The first draw allowed to update the Main camera establishes the view for this frame.
+  struct Ue3MainView {
+    D3DVIEWPORT9 viewport = {};
+    Rc<DxvkImage> sceneImage;
+    bool toneMapped = false;
+
+    void trackPostProcess(const Ue3ShaderFeatureInfo& shader, const D3DVIEWPORT9& passViewport) {
+      // At reduced screen percentages TdToneMapping can cover the entire scene buffer.
+      if (shader.appliesToneMapping() && passViewport.Width >= viewport.Width && passViewport.Height >= viewport.Height) {
+        toneMapped = true;
+      }
+    }
+  };
+
+  inline bool isSceneLinearOverlay(D3D9Format format, const std::optional<Ue3MainView>& mainView) {
+    switch (format) {
+    case D3D9Format::R16F:
+    case D3D9Format::G16R16F:
+    case D3D9Format::A16B16G16R16F:
+    case D3D9Format::R32F:
+    case D3D9Format::G32R32F:
+    case D3D9Format::A32B32G32R32F:
+      // Mirror's Edge keeps display colours in FP16 when another effect such as TdMotionBlur follows.
+      return !mainView.has_value() || !mainView->toneMapped;
+    default:
+      return false;
+    }
+  }
 
   constexpr uint32_t kUe3CurveTexelCount = 16;
   struct Ue3CurveTexels {

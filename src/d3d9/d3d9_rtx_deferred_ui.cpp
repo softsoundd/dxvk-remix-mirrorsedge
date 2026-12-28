@@ -129,20 +129,6 @@ namespace dxvk {
     return desc.CalculateResolutionAgnosticHashAtAspect(16, 9);
   }
 
-  bool D3D9Rtx::isSceneLinearRenderTarget() const {
-    switch (getCurrentRenderTargetFormat()) {
-    case D3D9Format::R16F:
-    case D3D9Format::G16R16F:
-    case D3D9Format::A16B16G16R16F:
-    case D3D9Format::R32F:
-    case D3D9Format::G32R32F:
-    case D3D9Format::A32B32G32R32F:
-      return true;
-    default:
-      return false;
-    }
-  }
-
   // Snapshots a deferred UI draw for replay after injection. Vertex and index ranges are copied, as the
   // game may re-lock its buffers, and multi-stream draws are interleaved into stream 0.
   bool D3D9Rtx::captureDeferredUiDraw(const IndexContext& indexContext,
@@ -383,7 +369,7 @@ namespace dxvk {
       draw.sourceRenderTargetWidth = rtExtent.width;
       draw.sourceRenderTargetHeight = rtExtent.height;
     }
-    draw.sceneLinear = isSceneLinearRenderTarget();
+    draw.sceneLinear = isSceneLinearOverlay(getCurrentRenderTargetFormat(), m_ue3MainView);
 
     m_deferredUiDraws.push_back(std::move(draw));
 
@@ -833,6 +819,7 @@ namespace dxvk {
                                                        : (isEnginePostProcessShader ? 0x2545F4914F6CDD1Dull
                                                                                     : 0x9E3779B97F4A7C15ull));
         if (m_deferredUiLoggedDecisions.insert(logKey).second) {
+          const D3D9Format format = getCurrentRenderTargetFormat();
           const std::string matchedDescription = matchedTextureHash != 0
             ? str::format(" matchedTexture=0x", std::hex, matchedTextureHash, std::dec)
             : std::string(" matchedBy=pixelShaderTag");
@@ -848,8 +835,8 @@ namespace dxvk {
             " prims=", drawContext.PrimitiveCount,
             " ztest=", depthTestDisabled ? 0 : 1,
             " zwrite=", zWriteEnabled ? 1 : 0,
-            " target=", getCurrentRenderTargetFormat(),
-            " domain=", isSceneLinearRenderTarget() ? "sceneLinear" : "display",
+            " target=", format,
+            " domain=", isSceneLinearOverlay(format, m_ue3MainView) ? "sceneLinear" : "display",
             matchedDescription));
         }
 

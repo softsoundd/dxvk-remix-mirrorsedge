@@ -715,26 +715,23 @@ namespace dxvk {
                                   ", rect x=", dstTexelOffsetX, " w=", count, ").")));
   }
 
-  void D3D9Rtx::maybeCaptureUe3ToneMapState() {
-    if (!m_frameOptions.ue3EngineMode) {
-      return;
-    }
-
-    // Only spend effort when the Mirror's Edge tonemapper consumes the capture
-    if (RtxOptions::tonemappingMode() != TonemappingMode::MirrorsEdge) {
-      return;
-    }
-
-    if (!m_parent->UseProgrammablePS() || d3d9State().pixelShader == nullptr) {
+  void D3D9Rtx::trackUe3ToneMapping() {
+    if (!m_frameOptions.ue3EngineMode || !m_parent->UseProgrammablePS() || d3d9State().pixelShader == nullptr) {
       return;
     }
 
     const Ue3ShaderFeatureInfo psInfo = getUe3ShaderFeatureInfo(d3d9State().pixelShader->GetCommonShader());
 
-    // The TdToneMapExposure draw (ExposureSettings + MaxDeltaDown, no curve samplers) precedes
-    // the tonemap draw, so it is recognised ahead of the once-per-frame tonemap gate. Its
-    // constants are the current PostProcessVolume's exposure clamps and speeds, joined into the
-    // tonemap capture below for the Mirror's Edge exposure meter.
+    if (m_ue3MainView.has_value()) {
+      m_ue3MainView->trackPostProcess(psInfo, d3d9State().viewport);
+    }
+
+    if (RtxOptions::tonemappingMode() != TonemappingMode::MirrorsEdge) {
+      return;
+    }
+
+    // TdToneMapExposure supplies the current volume's exposure limits and speeds.
+    // Keep them for the TdToneMapping draw that follows.
     if (psInfo.exposureSettingsReg >= 0 && psInfo.exposureSettingsReg < int16_t(caps::MaxFloatConstantsPS) &&
         psInfo.colorCurvesKSamplerIndex >= caps::MaxTexturesPS) {
       m_ue3ExposureSettings = d3d9State().psConsts.fConsts[psInfo.exposureSettingsReg];
@@ -753,11 +750,8 @@ namespace dxvk {
       return;
     }
 
-    // Only the TdToneMapping pass declares ColorCurvesK/M; require those sampler
-    // indices so UberPostProcessBlend (grade+gamma only) cannot lock out capture.
-    if (!psInfo.hasToneMapConstants || !psInfo.hasGammaConstants ||
-        psInfo.toneMapSceneShadowsReg < 0 || psInfo.toneMapGammaColorScaleReg < 0 ||
-        psInfo.toneMapMidTonesReg < 0 ||
+    // Require the curve samplers so UberPostProcessBlend cannot take the frame's TdToneMapping capture.
+    if (!psInfo.appliesToneMapping() ||
         psInfo.colorCurvesKSamplerIndex >= caps::MaxTexturesPS ||
         psInfo.colorCurvesMSamplerIndex >= caps::MaxTexturesPS) {
       return;
@@ -1004,9 +998,9 @@ namespace dxvk {
 
     m_currentUe3PassType = classifyUe3Pass(drawContext);
 
-    // Capture TdToneMapping state before the draw is ignored below.
+    // Observe the game's display transform before skipping the native pass.
     if (m_currentUe3PassType == Ue3PassType::FullscreenPostProcess) {
-      maybeCaptureUe3ToneMapState();
+      trackUe3ToneMapping();
     }
 
     switch (m_currentUe3PassType) {

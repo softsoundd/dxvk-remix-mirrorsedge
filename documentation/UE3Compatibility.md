@@ -294,20 +294,30 @@ UE3 draws its `MaterialEffect` overlays (damage and health effects, a weapon sco
 
 A render target tag is a resolution-agnostic hash, which still includes the target's aspect ratio. Stock Mirror's Edge allocates its scene buffer at 16:9 whatever the backbuffer's aspect, so when the scene buffer has another aspect, a target in proportion to it also matches its 16:9 hash. Tag scene targets at a 16:9 resolution, as a tag taken at another aspect ratio matches only at that aspect ratio.
 
-Where a captured overlay replays depends on the render target the game drew it into:
+With `rtx.d3d9.deferredUiHdrReplay` enabled, Remix uses the same replay rules for texture and pixel shader tags.
 
-- **Floating-point target** (the HDR `SceneColor`): the game ran the overlay on linear scene colour, before its display transform (the `GammaCorrection` pass, or `TdToneMapping` in Mirror's Edge). With `rtx.d3d9.deferredUiHdrReplay` it replays on Remix's linear HDR image, in the game's scene units, and Remix's tone mapping runs after it, as the game's display transform did.
-- **8-bit target**: the game drew the overlay after its own tone mapping, so it replays on Remix's tone-mapped output.
-
-The one-shot `[RTX-DeferredUI] Deferring overlay draw` log line reports each overlay's `target` format and `domain`.
-
-Replaying a linear overlay on the display-encoded image runs its maths in the wrong space. At display gamma 2.0, a colour gain `k` applied in linear light shows as about `sqrt(k)` on screen, but applied to the encoded image it shows as `k`. It also lands after the range compression, which pushes compressed highlights straight back to 1.0: a tint lifts the whole frame and clips near-white surfaces.
+- **Scene-linear overlays** replay before tone mapping, on the HDR image in the game's scene units. This includes overlays drawn into floating-point targets before UE3 tone maps the main view, such as Reaction Time in Mirror's Edge.
+- **Display overlays** replay on the tone-mapped image. This includes overlays drawn into 8-bit targets and any overlay drawn after UE3 tone maps the main view. In Mirror's Edge, `TdMotionBlur` can keep the fade, health effect or sniper scope in an FP16 buffer that already holds display colours.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `rtx.d3d9.deferredUiReplay` | True | Replay tagged overlays; off suppresses them while ray tracing |
-| `rtx.d3d9.deferredUiHdrReplay` | True | Replay overlays drawn into floating-point targets on the linear HDR image before tone mapping; off replays every overlay on the tone-mapped output |
-| `rtx.d3d9.deferredUiRefreshSceneColor` | True | Before each replayed draw, copy the image the overlay composites over into the scene colour textures it samples |
+| `rtx.d3d9.deferredUiReplay` | True | Replays tagged overlays. Turning this off hides them while ray tracing. |
+| `rtx.d3d9.deferredUiHdrReplay` | True | Replays scene-linear overlays before tone mapping. Turning this off replays all overlays on the tone-mapped image. |
+| `rtx.d3d9.deferredUiRefreshSceneColor` | True | Copies the current image into the scene colour textures each overlay samples, so it sees the results of earlier overlays. |
+
+### Checking the replay order
+
+Remix recognises the grade and gamma constants shared by `TdToneMapping` and `UberPostProcessBlend` in a fullscreen pass at least as large as the frame's main view. This works independently of the selected Remix tonemapper. Without a recorded main view or a recognised tone-mapping pass, the target format determines the replay stage. With `TdTonemapping=False` in Mirror's Edge, floating-point overlays precede the game's final gamma correction and replay in scene-linear colour.
+
+Load `Edge_p?LoadCheckpoint=After_Intro` with `TdTonemapping=True` and compare the one-shot `[RTX-DeferredUI] Deferring overlay draw` lines from separate runs with `TdMotionBlur` on and off. At native resolution, the fade's `target` can switch between `A16B16G16R16F` and `A8R8G8B8`. Check the `domain` for each pixel shader that appears.
+
+| Mirror's Edge effect | Pixel shader (`ps`) | Expected `domain` with blur on or off |
+| --- | --- | --- |
+| Reaction Time | `0x8f3def68761a0d4d` | `sceneLinear` |
+| Sniper scope | `0x95fb947383f3b4a9` | `display` |
+| Fade in | `0x1e91d9fe0ffeecad` | `display` |
+
+Replay order affects the strength of a tint. At display gamma 2.0, a colour gain `k` applied in linear light shows as about `sqrt(k)` on screen. Applied directly to display colours it shows as `k` and can clip highlights that tone mapping has already compressed.
 
 ### How the replay is staged
 
@@ -316,7 +326,7 @@ When scene-linear overlays are pending, the injection runs in two stages with th
 1. `RtxContext::injectRTX` is given an HDR canvas: an `A16B16G16R16F` D3D9 render target the size of the ray traced image, which is the injection target's size unless the main view [covers only part of it](#letterboxed-views-and-resolution-changes). It renders the frame through motion blur, scales `m_finalOutput` into scene units (`exp2(rtx.tonemap.ue3.exposureBias)`, Mirror's Edge tonemapping mode only), copies it into the canvas, and stops before tone mapping.
 2. The D3D9 layer replays the scene-linear overlays onto the canvas. The scene colour refresh copies the canvas into the textures they sample, as UE3's resolve would.
 3. `RtxContext::finishInjectRTX` copies the canvas back, undoes the scale, and runs tone mapping through the blit to the target.
-4. Overlays drawn into 8-bit targets replay on the target, and the game's UI draws follow.
+4. Display overlays replay on the tone-mapped target, and the game's UI draws follow.
 
 Frames without scene-linear overlays inject in a single stage. A frame that ray traces nothing (invalid camera, shaders still compiling) passes the target through the canvas unchanged, so its overlays land where they would without staging. The exposure meter runs in the second stage, so it meters the image with the overlays applied.
 

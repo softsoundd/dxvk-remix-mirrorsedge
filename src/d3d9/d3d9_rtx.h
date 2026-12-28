@@ -659,12 +659,9 @@ namespace dxvk {
                "stable across sessions. Logged once per draw identity, but resolving the geometry hash synchronously "
                "costs a worker sync - leave the list empty in normal use.");
     RTX_OPTION("rtx.d3d9", bool, deferredUiReplay, true,
-               "Replay behavior for deferred UI overlay draws (rtx.deferredUiTextures / rtx.d3d9.deferredUiPixelShaders): "
-               "when enabled, each tagged draw is snapshotted (vertex/index data, shaders, constants, textures, blend "
-               "state) and re-issued on top of the ray-traced image immediately after RTX injection, below any UI the "
-               "game rasterizes afterwards. This preserves the overlay's visual contribution without ending the "
-               "ray-traced scene at the overlay's mid-frame draw position. When disabled, tagged draws are simply "
-               "suppressed before injection (overlays become invisible while ray tracing, but still never break the scene).");
+               "Replays overlays tagged by rtx.deferredUiTextures or rtx.d3d9.deferredUiPixelShaders over the "
+               "ray-traced scene and below the game's UI. Disabling this hides the overlays while ray tracing. "
+               "In either case, tagged overlays never trigger RTX injection.");
     RTX_OPTION("rtx.d3d9", fast_unordered_set, deferredUiPixelShaders, {},
                "Pixel shader bytecode hashes whose draws are treated as deferred UI overlays (see rtx.deferredUiTextures).\n"
                "Prefer this over texture tagging when the overlay samples a render target (e.g. UE3's scene color copy): "
@@ -683,11 +680,9 @@ namespace dxvk {
                "image instead of the stale rasterized scene. The copy runs before each replayed draw, so chained "
                "effects see the previous overlay's output. Disable if a replayed overlay shows artifacts.");
     RTX_OPTION("rtx.d3d9", bool, deferredUiHdrReplay, true,
-               "Replay deferred UI overlays the game drew into a floating-point render target (e.g. UE3 MaterialEffects, "
-               "drawn into the HDR scene colour before the game's display transform) on Remix's linear HDR image, in the "
-               "game's scene units, before tone mapping. Overlays drawn into 8-bit targets replay on the tone-mapped output "
-               "either way. When disabled, every overlay replays on the tone-mapped output, where linear overlay maths runs "
-               "on display-encoded colour: tints brighten the image and clip highlights.");
+               "Replays scene-linear overlays on Remix's HDR image before tone mapping to preserve tints and highlights. "
+               "In UE3, overlays drawn after the game tone maps the main view replay on the display image even if "
+               "the game uses a floating-point target. Disabling this replays all overlays on the tone-mapped image.");
     RTX_OPTION("rtx", bool, enableIndexBufferMemoization, true, "CPU performance optimization, should generally be enabled.  Will reduce main thread time by caching processIndexBuffer operations and reusing when possible, this will come at the expense of some CPU RAM.");
     RTX_OPTION("rtx", bool, poolVertexCaptureBuffers, true,
                "CPU performance optimization (shader vertex capture). Transient capture buffers (those the UE3 static "
@@ -1069,12 +1064,7 @@ namespace dxvk {
     Rc<DxvkImage> m_ue3SceneDepthImage;
     bool m_ue3ForegroundDpgActive = false;
 
-    // Holds the viewport and scene target of the frame's first draw allowed to update the Main camera.
-    // EndFrame resets it only after its fallback injection, which places the ray traced image by it.
-    struct Ue3MainView {
-      D3DVIEWPORT9 viewport = {};
-      Rc<DxvkImage> sceneImage;
-    };
+    // EndFrame keeps the main view through fallback injection so it can place the ray-traced image.
     std::optional<Ue3MainView> m_ue3MainView;
     // Holds the size of the last recorded main view's scene target.
     // It is kept across frames, as draws tagged against scene targets can come before a frame's main view.
@@ -1179,11 +1169,8 @@ namespace dxvk {
     Vector4 m_ue3ExposureSettings = Vector4(0.f, 0.f, 0.f, 0.f);
     float m_ue3MaxDeltaDown = 0.f;
 
-    // Captures the TdToneMapping grade constants + curve texels once per
-    // frame at the (not raytraced) tonemap draw and forwards them to the
-    // renderer; records the TdToneMapExposure constants when that pass is
-    // the current draw.
-    void maybeCaptureUe3ToneMapState();
+    // Overlay ordering follows the game's tone mapping in every Remix tonemapping mode.
+    void trackUe3ToneMapping();
 
     fast_unordered_cache<std::vector<Ue3VsConstantSymbol>> m_ue3VsConstantSymbols;
     // Names the register, e.g. "c12 (LocalToWorld[1])", falling back to the bare register.
@@ -1682,8 +1669,6 @@ namespace dxvk {
     Rc<DxvkImage> getCurrentRenderTargetImage() const;
     Rc<DxvkImage> getCurrentDepthStencilImage() const;
     D3D9Format getCurrentRenderTargetFormat() const;
-    // RT0 has a floating-point format: the game draws linear scene colour into it
-    bool isSceneLinearRenderTarget() const;
 
     struct DrawCallType {
       RtxGeometryStatus status;
