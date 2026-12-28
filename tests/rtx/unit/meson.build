@@ -318,6 +318,11 @@ exe = executable('test_ue3_exposure_meter',  files('test_ue3_exposure_meter.cpp'
 test('test_ue3_exposure_meter', exe, env: test_env)
 tests += exe
 
+exe = executable('test_ue3_faithful_luma',  files('test_ue3_faithful_luma.cpp'),
+  include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
+test('test_ue3_faithful_luma', exe, env: test_env)
+tests += exe
+
 exe = executable('test_instance_description',  files('test_instance_description.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ dxvk_lib ] , win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_instance_description', exe, env: test_env)

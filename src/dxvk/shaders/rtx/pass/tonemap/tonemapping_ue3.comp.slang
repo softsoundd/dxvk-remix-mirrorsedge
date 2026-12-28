@@ -25,6 +25,7 @@
 // so the srgb_dither pass must skip its sRGB conversion when this pass runs.
 
 #include "rtx/pass/tonemap/tonemapping_ue3.h"
+#include "rtx/pass/post_fx/post_fx_motion_blur_geometry_flags.slangh"
 #include "rtx/pass/tonemap/tonemapping.slangh"
 #include "rtx/pass/tonemap/tonemapping_noise.slangh"
 #include "rtx/utility/math.slangh"
@@ -32,6 +33,21 @@
 
 [[vk::binding(TONEMAPPING_UE3_BLUE_NOISE_INPUT)]]
 Texture2DArray BlueNoise;
+
+[[vk::binding(TONEMAPPING_UE3_SURFACE_FLAGS_INPUT)]]
+Texture2D<uint> PrimarySurfaceFlags;
+
+[[vk::binding(TONEMAPPING_UE3_DEPTH_INPUT)]]
+Texture2D<float> PrimaryDepth;
+
+[[vk::binding(TONEMAPPING_UE3_MOTION_INPUT)]]
+Texture2D<float2> PrimaryMotion;
+
+[[vk::binding(TONEMAPPING_UE3_HISTORY_INPUT)]]
+Sampler2D<float> PreviousCoverage;
+
+layout(r8, binding = TONEMAPPING_UE3_HISTORY_OUTPUT)
+RWTexture2D<float> CurrentCoverage;
 
 [[vk::binding(TONEMAPPING_UE3_COLOR_INPUT)]]
 RWTexture2D<float4> InColorBuffer;
@@ -70,33 +86,18 @@ float3 clampedPow(float3 x, float3 e)
   return pow(max(x, kClampedPowGuard), e);
 }
 
-// Faithful Luma: the guard sits far below 8-bit resolution, so black reaches code 0.
+// The Faithful Luma guard sits far below 8-bit resolution so black reaches code 0.
 float3 gradePow(float3 x, float3 e)
 {
-  return (cb.faithfulLuma != 0) ? pow(max(x, 1e-10f), e) : clampedPow(x, e);
+  return cb.faithfulLuma ? pow(max(x, 1e-10f), e) : clampedPow(x, e);
 }
 
 // ---------------------------------------------------------------------------
-// Range compression curves and hue restoration
+// Faithful Luma and hue restoration
 
-static const float kMidGrey = 0.18f;
-
-// Identity below the knee, then an extended-Reinhard shoulder that is C1 at the knee and hits 1.0 at white.
-float3 shoulder(float3 x, float knee, float white)
-{
-  const float range = 1.0f - knee;
-  const float whiteU = (white - knee) / range;
-  const float3 u = max(x - knee, 0.0f) / range;
-  const float3 r = u * (1.0f + u / (whiteU * whiteU)) / (1.0f + u);
-  return min(min(x, knee) + range * r, 1.0f);
-}
-
-// Neutwo (RenoDX, Carlos Lopez, MIT): the Naka-Rushton / Reinhard-style curve x / sqrt(x^2 + 1)
-// with display peak 1 and a white clip c, the input that lands exactly on the peak:
-//   f(x) = c * x / sqrt(x^2 * (c^2 - 1) + c^2)
-// Slope 1 at 0, near-identity at mid grey, asymptotic to x / sqrt(x^2 + 1) as c grows; c = 1 is
-// the hard clip.
-float3 neutwo(float3 x, float clip)
+// The curve has unit slope at black and reaches display white at the clip c.
+// At c = 1 it becomes a hard clip. As c grows it approaches x / sqrt(x^2 + 1).
+float3 faithfulLumaCurve(float3 x, float clip)
 {
   const float cc = clip * clip;
   const float3 xx = x * x;
@@ -111,7 +112,7 @@ float3 applyContrast(float3 c, float contrast)
   {
     return c;
   }
-  const float yContrast = kMidGrey * pow(y / kMidGrey, contrast);
+  const float yContrast = kUe3MidGrey * pow(y / kUe3MidGrey, contrast);
   return c * (yContrast / y);
 }
 
@@ -274,30 +275,74 @@ float3 restoreHue(float3 graded, float3 perChannel)
   return hsvToRgb(hb, s, v);
 }
 
-// Faithful Luma range limiting of the graded (unclipped) colour: the selected per-channel curve,
-// then the hue solve on its result.
-float3 applyRangeCompression(float3 gradedIn)
+float surfaceRecoveryCoverage(int2 p)
 {
-  float3 graded = gradedIn;
-  float3 perChannel;
-
-  if (cb.rangeCompression == UE3_TONEMAP_RANGE_COMPRESSION_FAITHFUL_LUMA_SHOULDER)
+  const float depth = abs(PrimaryDepth[p]);
+  if (!(depth > 0.0f) || depth == abs(cb.missDepth) || motionBlurSurfaceFlagsReadFromGBuffer(PrimarySurfaceFlags[p]).isViewModel)
   {
-    const float knee = clamp(cb.softClipKnee, 0.01f, 0.99f);
-    const float white = max(cb.softClipWhite, 1.01f);
-    perChannel = shoulder(graded, knee, white);
+    return 0.0f;
   }
-  else
+
+  return calcUe3DetailVisibility(cb.detailSize, depth);
+}
+
+// Reproject only geometric coverage. Lighting and exposure stay live.
+float resolveRecoveryCoverage(uint2 pixel)
+{
+  const float2 pos = (float2(pixel) + 0.5f) * cb.outputToGuide.xy + cb.outputToGuide.zw;
+  const int2 base = int2(floor(pos));
+  const float2 f = frac(pos);
+  uint2 size;
+  PrimarySurfaceFlags.GetDimensions(size.x, size.y);
+  const int2 lo = clamp(base, 0, int2(size) - 1);
+  const int2 hi = clamp(base + 1, 0, int2(size) - 1);
+  const float w00 = surfaceRecoveryCoverage(lo);
+  const float w01 = surfaceRecoveryCoverage(int2(hi.x, lo.y));
+  const float w10 = surfaceRecoveryCoverage(int2(lo.x, hi.y));
+  const float w11 = surfaceRecoveryCoverage(hi);
+  float weight = lerp(lerp(w00, w01, f.x), lerp(w10, w11, f.x), f.y);
+
+  if (cb.useRecoveryHistory)
   {
-    // Contrast is applied to the curve's input, and to the white clip so the same scene value
-    // still lands on display white (as RenoDRT does).
-    float clip = max(cb.neutwoWhiteClip, 1.0f);
-    if (cb.neutwoContrast != 1.0f)
+    const int2 nearest = clamp(int2(floor(pos + 0.5f)), lo, hi);
+    const float2 motion = PrimaryMotion[nearest];
+    const float2 prevUv = ((float2(pixel) + 0.5f) * cb.outputToGuide.xy + motion) / float2(size);
+    if (all(prevUv >= 0.0f) && all(prevUv < 1.0f))
     {
-      graded = applyContrast(graded, cb.neutwoContrast);
-      clip = max(kMidGrey * pow(clip / kMidGrey, cb.neutwoContrast), 1.0f);
+      const float low = min(min(w00, w01), min(w10, w11));
+      const float high = max(max(w00, w01), max(w10, w11));
+      const float secondMoment = lerp(lerp(w00 * w00, w01 * w01, f.x), lerp(w10 * w10, w11 * w11, f.x), f.y);
+      weight = resolveUe3RecoveryCoverage(weight, secondMoment, low, high, PreviousCoverage.SampleLevel(prevUv, 0));
     }
-    perChannel = neutwo(graded, clip);
+  }
+
+  CurrentCoverage[pixel] = weight;
+  return weight;
+}
+
+float3 applyFaithfulLuma(float3 graded, uint2 pixel)
+{
+  if (cb.faithfulLumaContrast != 1.0f)
+  {
+    graded = applyContrast(graded, cb.faithfulLumaContrast);
+  }
+
+  const float3 perChannel = faithfulLumaCurve(graded, cb.faithfulLumaWhiteClip);
+  float highlightGain = 1.0f;
+  if (cb.recoveryAmount > 0.0f)
+  {
+    const bool useGuide = cb.detailSize > 0.0f;
+    float amount = cb.recoveryAmount;
+    if (useGuide)
+    {
+      amount *= resolveRecoveryCoverage(pixel);
+    }
+
+    const float luma = dot(perChannel, kLumaWeightsRec709);
+    const float peak = max(perChannel.r, max(perChannel.g, perChannel.b));
+    const float recoveredLuma = calcUe3RecoveredLight(luma, amount, useGuide);
+    const float recoveredPeak = calcUe3RecoveredLight(peak, amount, useGuide);
+    highlightGain = calcUe3HighlightGain(luma, recoveredLuma, recoveredPeak);
   }
 
   float3 color = perChannel;
@@ -321,7 +366,8 @@ float3 applyRangeCompression(float3 gradedIn)
     color = lerp(float3(peakOut), color, lerp(1.0f, keepChroma, cb.highlightDesaturation));
   }
 
-  return color;
+  // A single gain preserves the channel ratios of the fully hue-corrected colour.
+  return color * highlightGain;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,7 +409,7 @@ float3 applyMsBsColorCurves(float3 color)
 
 // ---------------------------------------------------------------------------
 
-float3 applyUe3ToneMapping(float3 linearColor)
+float3 applyUe3ToneMapping(float3 linearColor, uint2 pixel)
 {
   const float3 sceneShadows = cb.sceneShadowsAndDesaturation.rgb;
   const float sceneDesaturation = cb.sceneShadowsAndDesaturation.a; // stored as (1 - desaturation), applied verbatim
@@ -374,12 +420,11 @@ float3 applyUe3ToneMapping(float3 linearColor)
 
   float3 color;
 
-  if (cb.faithfulLuma != 0)
+  if (cb.faithfulLuma)
   {
-    // The shipped grade, minus the clip: the range compression curve takes over the range limiting.
+    // Faithful Luma needs the full range of the graded colour.
     const float3 graded = gradePow(max(hdrColor * cb.sceneInverseHighLights.rgb - sceneShadows, 0.0f), cb.sceneMidTones.rgb);
-
-    color = applyRangeCompression(graded);
+    color = applyFaithfulLuma(graded, pixel);
   }
   else
   {
@@ -417,7 +462,7 @@ void main(uint2 threadId : SV_DispatchThreadID)
   const float3 inputColor = imageLoad(InColorBuffer, threadId).xyz;
 
   const float3 outputColor = ditherTo8Bit(
-    applyUe3ToneMapping(inputColor),
+    applyUe3ToneMapping(inputColor, threadId),
     threadId,
     cb.ditherFrameIndex,
     cb.ditherMode != ditherModeNone,

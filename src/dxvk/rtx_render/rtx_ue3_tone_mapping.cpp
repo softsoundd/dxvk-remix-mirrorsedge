@@ -54,6 +54,11 @@ namespace dxvk {
         CONSTANT_BUFFER(TONEMAPPING_UE3_CONSTANTS_INPUT)
         RW_TEXTURE2D(TONEMAPPING_UE3_COLOR_OUTPUT)
         TEXTURE2DARRAY(TONEMAPPING_UE3_BLUE_NOISE_INPUT)
+        TEXTURE2D(TONEMAPPING_UE3_SURFACE_FLAGS_INPUT)
+        TEXTURE2D(TONEMAPPING_UE3_DEPTH_INPUT)
+        TEXTURE2D(TONEMAPPING_UE3_MOTION_INPUT)
+        SAMPLER2D(TONEMAPPING_UE3_HISTORY_INPUT)
+        RW_TEXTURE2D(TONEMAPPING_UE3_HISTORY_OUTPUT)
       END_PARAMETER()
     };
 
@@ -373,18 +378,48 @@ namespace dxvk {
     // Edge point-filters them, i.e. exact piecewise-segment evaluation)
     args.curvePointSampling = usingCapturedCurves && m_capture.curvePointFiltering;
 
-    // Faithful Luma; the clamps keep every curve monotonic (knee below display white, white
-    // points at or above it)
     args.faithfulLuma = faithfulLuma();
-    args.rangeCompression = uint32_t(rangeCompression());
-    args.neutwoWhiteClip = std::max(neutwoWhiteClip(), 1.f);
-    args.neutwoContrast = std::clamp(neutwoContrast(), 0.1f, 4.f);
-    args.softClipKnee = std::clamp(softClipKnee(), 0.05f, 0.99f);
-    args.softClipWhite = std::max(softClipWhite(), 1.01f);
-    args.huePreservation = std::clamp(huePreservation(), 0.f, 1.f);
-    args.bezoldBruckePerStop = bezoldBruckePerStop();
-    args.hueReference = uint32_t(hueReference());
-    args.highlightDesaturation = std::clamp(highlightDesaturation(), 0.f, 1.f);
+    if (args.faithfulLuma) {
+      setUe3FaithfulLumaParams(args, faithfulLumaWhiteClip(), faithfulLumaContrast(), faithfulLumaHighlightRecovery());
+      args.huePreservation = std::clamp(huePreservation(), 0.f, 1.f);
+      args.bezoldBruckePerStop = bezoldBruckePerStop();
+      args.hueReference = uint32_t(hueReference());
+      args.highlightDesaturation = std::clamp(highlightDesaturation(), 0.f, 1.f);
+    }
+
+    // The shader still needs valid bindings when recovery skips the depth and motion guides.
+    const auto& guides = rtOutput.m_downscaled;
+    const VkExtent3D guideSize = guides.primarySurfaceFlags.view->imageInfo().extent;
+    const VkExtent3D outputSize = outputColorBuffer.view->imageInfo().extent;
+    if (args.recoveryAmount > 0.f) {
+      args.detailSize = std::max(faithfulLumaDetailSizeCm(), 0.f) * 0.01f * rtOutput.m_raytraceArgs.metersToWorldUnitScale;
+    }
+
+    const VkExtent3D historySize = args.detailSize > 0.f ? outputSize : VkExtent3D { 1, 1, 1 };
+    const bool resized = !m_recoveryHistory[0].isValid() ||
+      m_recoveryHistory[0].image->info().extent.width != historySize.width ||
+      m_recoveryHistory[0].image->info().extent.height != historySize.height;
+    if (resized) {
+      Rc<DxvkContext> baseCtx = ctx;
+      for (auto& history : m_recoveryHistory) {
+        history = Resources::createImageResource(baseCtx, "UE3 highlight coverage history", historySize, VK_FORMAT_R8_UNORM);
+      }
+    }
+
+    if (args.detailSize > 0.f) {
+      args.missDepth = rtOutput.m_raytraceArgs.primaryDirectMissLinearViewZ;
+      args.useRecoveryHistory = !resized && !resetHistory && currentFrame == m_recoveryFrame + 1 &&
+        guideSize.width == m_recoveryInputSize.width && guideSize.height == m_recoveryInputSize.height &&
+        args.detailSize == m_recoveryDetailSize;
+
+      float jitter[2];
+      ctx->getSceneManager().getCamera().getJittering(jitter);
+      args.outputToGuide = vec4(float(guideSize.width) / outputSize.width, float(guideSize.height) / outputSize.height,
+                                jitter[0] - 0.5f, jitter[1] - 0.5f);
+    }
+    m_recoveryDetailSize = args.detailSize;
+    m_recoveryFrame = currentFrame;
+    m_recoveryInputSize = { guideSize.width, guideSize.height };
 
     args.ditherMode = applyDither ? DxvkSRGBDither::getShaderDitherMode() : ditherModeNone;
     args.ditherFrameIndex = DxvkSRGBDither::getDitherFrameIndex(device());
@@ -401,7 +436,7 @@ namespace dxvk {
     ctx->writeToBuffer(m_constants, 0, sizeof(ToneMappingUe3Args), &args);
     ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_constants);
 
-    const VkExtent3D workgroups = util::computeBlockCount(outputColorBuffer.view->imageInfo().extent, VkExtent3D { 16, 16, 1 });
+    const VkExtent3D workgroups = util::computeBlockCount(outputSize, VkExtent3D { 16, 16, 1 });
 
     ctx->bindResourceView(TONEMAPPING_UE3_COLOR_INPUT, inputColorBuffer.view, nullptr);
     ctx->bindResourceView(TONEMAPPING_UE3_EXPOSURE_INPUT, exposureViewToBind, nullptr);
@@ -412,6 +447,12 @@ namespace dxvk {
     ctx->bindResourceBuffer(TONEMAPPING_UE3_CONSTANTS_INPUT, DxvkBufferSlice(m_constants, 0, m_constants->info().size));
     ctx->bindResourceView(TONEMAPPING_UE3_COLOR_OUTPUT, outputColorBuffer.view, nullptr);
     ctx->bindResourceView(TONEMAPPING_UE3_BLUE_NOISE_INPUT, ctx->getResourceManager().getBlueNoiseTexture(ctx), nullptr);
+    ctx->bindResourceView(TONEMAPPING_UE3_SURFACE_FLAGS_INPUT, guides.primarySurfaceFlags.view, nullptr);
+    ctx->bindResourceView(TONEMAPPING_UE3_DEPTH_INPUT, guides.primaryLinearViewZ.view, nullptr);
+    ctx->bindResourceView(TONEMAPPING_UE3_MOTION_INPUT, guides.primaryScreenSpaceMotionVector.view, nullptr);
+    ctx->bindResourceView(TONEMAPPING_UE3_HISTORY_INPUT, m_recoveryHistory[currentFrame & 1].view, nullptr);
+    ctx->bindResourceSampler(TONEMAPPING_UE3_HISTORY_INPUT, linearSampler);
+    ctx->bindResourceView(TONEMAPPING_UE3_HISTORY_OUTPUT, m_recoveryHistory[(currentFrame & 1) ^ 1].view, nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, Ue3ToneMappingShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
 
@@ -532,18 +573,14 @@ namespace dxvk {
     RemixGui::Checkbox("Faithful Luma", &faithfulLumaObject());
     if (faithfulLuma()) {
       ImGui::Indent();
-      ImGui::TextWrapped("Shipped grade, gamma and curves; the per-channel clip at exposed 1.0 becomes a range compression curve with its hue solved in OKLab, and black reaches code 0.");
+      ImGui::TextWrapped("Compresses highlights and corrects hue in OKLab. The game's grade, gamma and colour curves still apply.");
 
-      RemixGui::Combo("Range Compression", &rangeCompressionObject(), "Neutwo (compresses from mid grey, asymptotic headroom)\0Faithful Luma Shoulder (identity to the knee, white at 3x)\0");
-      ImGui::Indent();
-      if (rangeCompression() == Ue3RangeCompression::Neutwo) {
-        RemixGui::DragFloat("White Clip", &neutwoWhiteClipObject(), 0.1f, 1.f, 100.f, "%.1f", ImGuiSliderFlags_Logarithmic);
-        RemixGui::DragFloat("Contrast", &neutwoContrastObject(), 0.005f, 0.5f, 2.f);
-      } else {
-        RemixGui::DragFloat("Soft Clip Knee", &softClipKneeObject(), 0.005f, 0.05f, 0.99f);
-        RemixGui::DragFloat("Soft Clip White", &softClipWhiteObject(), 0.01f, 1.01f, 16.f);
+      RemixGui::DragFloat("White Clip", &faithfulLumaWhiteClipObject(), 0.1f, 1.f, 100.f, "%.1f", ImGuiSliderFlags_Logarithmic);
+      RemixGui::DragFloat("Contrast", &faithfulLumaContrastObject(), 0.005f, 0.5f, 2.f);
+      RemixGui::DragFloat("Highlight Recovery (stops)", &faithfulLumaHighlightRecoveryObject(), 0.01f, 0.f, 1.f);
+      if (faithfulLumaHighlightRecovery() > 0.f) {
+        RemixGui::DragFloat("Recovery Detail Size (cm)", &faithfulLumaDetailSizeCmObject(), 0.1f, 0.f, 100.f, "%.1f");
       }
-      ImGui::Unindent();
 
       RemixGui::DragFloat("Hue Preservation", &huePreservationObject(), 0.01f, 0.f, 1.f);
       RemixGui::DragFloat("Bezold-Brucke Per Stop (deg)", &bezoldBruckePerStopObject(), 0.05f, 0.f, 10.f);
@@ -551,7 +588,7 @@ namespace dxvk {
       RemixGui::DragFloat("Highlight Desaturation", &highlightDesaturationObject(), 0.01f, 0.f, 1.f);
       ImGui::Unindent();
     } else {
-      ImGui::TextWrapped("Faithful Luma disabled: verbatim shipped TdToneMapping (per-channel clip at exposed 1.0 with its hue shifts, black floor at #020202).");
+      ImGui::TextWrapped("The shipped TdToneMapping shader clips each channel at exposed 1.0 and sets the black floor to #020202.");
     }
 
     RemixGui::Separator();

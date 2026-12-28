@@ -75,12 +75,6 @@ namespace dxvk {
     ApprovedLook = 1,  // turned toward the shipped clip's hue by the share of luminance the clip could not show
   };
 
-  // Which curve limits the graded colour to the display range under Faithful Luma.
-  enum class Ue3RangeCompression : int {
-    Neutwo = 0,                // x / sqrt(x^2 + 1) family (RenoDX form), compresses from mid grey, asymptotic headroom
-    FaithfulLumaShoulder = 1,  // identity below the knee, extended Reinhard to the white point (the reference shaders' curve)
-  };
-
   // Where the exposure the display transform applies comes from.
   enum class Ue3ExposureModel : int {
     RemixAutoExposure = 0,  // rtx.autoExposure, as for the other tonemappers
@@ -143,6 +137,13 @@ namespace dxvk {
     // Its exposure texel is E as the game stores it, which persists across frames for the adaptation.
     Resources::Resource m_meterExposure;
     bool m_meterResetPending = true;
+
+    // Only surface coverage persists across frames. Recovery uses the current resolved colour.
+    std::array<Resources::Resource, 2> m_recoveryHistory;
+    uint32_t m_recoveryFrame = ~0u;
+    VkExtent2D m_recoveryInputSize = {};
+    float m_recoveryDetailSize = 0.f;
+
     Rc<DxvkBuffer> m_constants;
 
     // These run the meter readback on the CS thread while the settings UI asks for it.
@@ -225,30 +226,36 @@ namespace dxvk {
     RTX_OPTION("rtx.tonemap.ue3", bool, applyCapturedOverlayColor, true,
                "Apply the captured GammaOverlayColor engine constant (engine-side screen fades) in the tone map. Disable if fades are double-applied by replayed overlay draws.");
 
-    // Faithful Luma: the shipped shader changed only where it loses information.
     RTX_OPTION("rtx.tonemap.ue3", bool, faithfulLuma, true,
-               "Faithful Luma: keeps the shipped grade, gamma and curve math and replaces the per-channel hard clip at exposed 1.0 with a range compression curve (rtx.tonemap.ue3.rangeCompression) whose hue shift is corrected in OKLab, so bright surfaces keep their texture and saturated colours keep their hue while light sources still blow out to white; the shipped pow() guard is dropped so black reaches code 0. "
-               "When disabled the transform is the shipped TdToneMapping verbatim: clipped channels shift hue and black floors at #020202.");
-    RTX_OPTION("rtx.tonemap.ue3", Ue3RangeCompression, rangeCompression, Ue3RangeCompression::Neutwo,
-               "Faithful Luma: the curve that limits the graded colour to the display range, applied per channel before the OKLab hue solve. Valid values: <Neutwo=0, FaithfulLumaShoulder=1>. "
-               "Neutwo is the x / sqrt(x^2 + 1) family in RenoDX's display-peak / white-clip form: slope 1 at black, near-identity at mid grey, compressing gradually from there with headroom many stops past display white, which suits path-traced radiance. "
-               "FaithfulLumaShoulder is the reference shaders' curve: identity below Soft Clip Knee and an extended Reinhard reaching white at Soft Clip White, so below the knee the image is the shipped image. It is sized for the game's own scene range.");
-    RTX_OPTION("rtx.tonemap.ue3", float, neutwoWhiteClip, 100.0f,
-               "Faithful Luma, Neutwo: graded value that lands exactly on display white; everything above is white. Large values approach the asymptotic curve (100 is RenoDX's neutral SDR default); lower values give hot sources a true white sooner; 1 is the shipped hard clip.");
-    RTX_OPTION("rtx.tonemap.ue3", float, neutwoContrast, 1.0f,
-               "Faithful Luma, Neutwo: power around mid grey (0.18) applied to luminance before the curve, with chromaticity kept, as RenoDX's contrast grade does. The white clip is raised by the same power, as in RenoDRT, so the same scene value still lands on display white. 1 = none.");
-    RTX_OPTION("rtx.tonemap.ue3", float, softClipKnee, 0.8f,
-               "Faithful Luma, shoulder: graded value where the shoulder starts; below it the image is the shipped image. 0.8 puts exposed white at 242/255; lower buys highlight room with content the shipped clip showed unclipped.");
-    RTX_OPTION("rtx.tonemap.ue3", float, softClipWhite, 3.0f,
-               "Faithful Luma, shoulder: graded value that reaches display white; everything above is white, as the clip made it. 3.0 is the 99th percentile of sunlit diffuse white measured in the game.");
+               "Enables Faithful Luma to preserve bright surface detail and correct hue in OKLab. "
+               "Keeps the game's grade, gamma and colour curves and lets black reach zero. "
+               "Disable to use the shipped TdToneMapping shader with its hard clip and #020202 black floor.");
+    RTX_OPTION("rtx.tonemap.ue3", float, faithfulLumaWhiteClip, 100.0f,
+               "Sets the graded value that reaches display white in Faithful Luma. "
+               "Lower values turn bright sources white sooner. Set to 1 for a hard clip.");
+    RTX_OPTION("rtx.tonemap.ue3", float, faithfulLumaContrast, 1.0f,
+               "Adjusts Faithful Luma contrast around mid grey (0.18) while preserving colour ratios. "
+               "The white clip follows the same contrast adjustment. Set to 1 for no change.");
+    RTX_OPTION("rtx.tonemap.ue3", float, faithfulLumaHighlightRecovery, 0.8f,
+               "Brings out detail on bright surfaces by slightly darkening pale highlights. "
+               "Ranges from 0 (off) to 1 stop. Leaves exposure and White Clip unchanged.");
+    RTX_OPTION("rtx.tonemap.ue3", float, faithfulLumaDetailSizeCm, 10.0f,
+               "Sets the feature width in centimetres used to fade highlight recovery with distance. "
+               "Larger values extend recovery farther into the scene. The sky and first-person models keep their original brightness. "
+               "Set to 0 to use a uniform curve everywhere, including the sky and first-person models.");
     RTX_OPTION("rtx.tonemap.ue3", float, huePreservation, 1.0f,
-               "Faithful Luma: how far the curve's per-channel hue shift is replaced by the target hue (the scene's OKLab hue, adjusted by Bezold-Brucke Per Stop and Hue Reference). Only the hue moves; the curve's peak channel and saturation are kept. 0 = shipped-style shifts, smoothed; 1 = the target hue.");
+               "Controls how closely Faithful Luma matches the target hue in OKLab. "
+               "Set to 0 to keep the curve's hue or 1 to match the target. The correction preserves peak brightness and saturation.");
     RTX_OPTION("rtx.tonemap.ue3", float, bezoldBruckePerStop, 1.5f,
-               "Faithful Luma: degrees of OKLab hue the target turns per stop the curve darkened the colour, toward yellow (between the purplish-red and green invariant hues) or blue (between green and purplish red), the way brightness turns perceived hue. 0 matches the input hue exactly.");
+               "Shifts the target hue towards yellow or blue as the curve darkens a colour. "
+               "Sets the shift in degrees of OKLab hue per stop. Set to 0 to disable this shift.");
     RTX_OPTION("rtx.tonemap.ue3", Ue3HueReference, hueReference, Ue3HueReference::ApprovedLook,
-               "Faithful Luma: which hue an over-range colour aims at. Valid values: <Scene=0, ApprovedLook=1>. Scene aims at the scene's hue. ApprovedLook turns the target toward the hue the shipped clip gave the colour by the share of its luminance that lay above display white, discounted by the chroma the clip kept: the levels were lit and graded through the clip, so its hue is part of the approved look. Displayable colours, lights blown to white and skies are barely affected; strongly over-range saturated paint takes a fraction of the clip's turn.");
+               "Selects the hue reference for Faithful Luma. Valid values: <Scene=0, ApprovedLook=1>. "
+               "Scene uses the scene's hue. ApprovedLook shifts bright saturated colours towards the hue of the game's clipped result. "
+               "The shift grows with the fraction of luminance above display white and decreases with the chroma left after clipping.");
     RTX_OPTION("rtx.tonemap.ue3", float, highlightDesaturation, 0.0f,
-               "Faithful Luma: desaturate over-range colours to the chroma the shipped clip left them (the saturation of min(graded, 1)), toward the peak channel so hue and the curve's brightness are kept. 0 keeps the light's tint; 1 makes shipped whites white. Saturated colours and anything at or below 1.0 are unaffected.");
+               "Reduces saturation in highlights towards the game's clipped result while preserving hue and peak brightness. "
+               "Set to 0 to keep the light's tint or 1 to restore the game's white highlights.");
 
     // Manual grade constants, used when captured constants are unavailable or disabled
     RTX_OPTION("rtx.tonemap.ue3", Vector3, manualSceneShadows, Vector3(0.f, 0.f, 0.f),

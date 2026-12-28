@@ -240,7 +240,7 @@ Start from the meter readout:
   - Glass that the game alpha blends passes `1 - opacity` of the sun and sky light reaching it in shadow rays, as `rtx.enableDirectAlphaBlendShadows` and `rtx.enableIndirectAlphaBlendShadows` are on by default. Turning them off for a moment shows how much light the windows take.
   - The game's light fixtures emit nothing unless a replacement material emits (see [Emission from the bake](#emission-from-the-bake)) or the mod places lights there.
 
-`exposureBias` is not the fix for a dark interior: it brightens a floor-clamped exterior and a ceiling-clamped interior alike, so their balance stays. The range compression shapes how bright lit walls look at a given exposure. Neutwo, the default, compresses from mid grey up, so exposed 0.5 and 0.8 encode to 171 and 202 where the shipped clip gave 180 and 228, while `FaithfulLumaShoulder` keeps the shipped values below its knee (0.8).
+`exposureBias` brightens a floor-clamped exterior and a ceiling-clamped interior alike, so their balance stays. If lit walls alone look too dim, reduce **Highlight Recovery** under Faithful Luma. It trades brightness on pale surfaces for more detail in bright whites.
 
 ### Shipped behaviour
 
@@ -254,39 +254,58 @@ Facts about `TdToneMappingPixelShader.usf` that the transform reproduces (with `
 
 ### Faithful Luma
 
-Path-traced radiance is unbounded where the original renderer clipped at exposed 1.0, so `rtx.tonemap.ue3.faithfulLuma` is on by default. It keeps the shipped grade, gamma and curve math and changes the shipped shader only where it loses information:
+**Faithful Luma** is on by default. It compresses bright path-traced colours into the display range while keeping the game's grade, gamma and colour curves. Turn it off to restore the shipped `TdToneMapping` shader.
 
-- **Range compression.** The shipped grade is applied without its clip, then the per-channel clip is replaced by a per-channel curve chosen with `rangeCompression`:
-  - `Neutwo` (default) is the `x / sqrt(x^2 + 1)` family in RenoDX's display-peak / white-clip form, `f(x) = c * x / sqrt(x^2 * (c^2 - 1) + c^2)` with `c = neutwoWhiteClip`: slope 1 at black, near-identity at mid grey, compressing gradually from there and exactly white at `c` (100 by default, effectively the asymptotic curve; lower values give hot sources a true white sooner). `neutwoContrast` is a power around mid grey applied to luminance before the curve, with chromaticity kept, as RenoDX's contrast grade does. The white clip is raised by the same power, as in RenoDRT, so the same scene value still lands on display white. The curve spends its compression from mid grey up, which suits path-traced radiance: Remix's sky and lights run far past the 3x white the game's raster scene rarely exceeded.
-  - `FaithfulLumaShoulder` is the reference shaders' curve, sized for the game's own range: identity below `softClipKnee` (0.8), slope-continuous at it, exactly 1.0 at `softClipWhite` (3.0), white above, so below the knee the image is the shipped image. All of its compression sits in the last two stops.
-
-  Encoded 8-bit values at gamma 2.0 for the same exposed value:
-
-  | Exposed | Shipped clip | Shoulder (0.8 / 3.0) | Neutwo (clip 100) |
-  | ---: | ---: | ---: | ---: |
-  | 0.18 | 108 | 108 | 107 |
-  | 0.50 | 180 | 180 | 171 |
-  | 1.00 | 255 | 242 | 214 |
-  | 2.00 | 255 | 252 | 241 |
-  | 4.00 | 255 | 255 | 251 |
-  | 8.00 | 255 | 255 | 254 |
-
+- **Range compression.** Faithful Luma maps each graded channel with `f(x) = c * x / sqrt(x^2 * (c^2 - 1) + c^2)`, where `c` is the white clip. The curve has unit slope at black, stays close to the input at mid grey and reaches display white at `c`. The default white clip of 100 approximates `x / sqrt(x^2 + 1)`. Lower values bring bright light sources to white sooner.
+- **Contrast.** `faithfulLumaContrast` raises luminance to a power around mid grey (0.18) before compression, keeping chromaticity fixed. The white clip uses the same power so the same scene value still reaches display white.
+- **[Highlight recovery](#highlight-recovery).** Faithful Luma reserves more contrast for bright surfaces and fades recovery with distance.
 - **Hue.** A per-channel curve compresses the peak channel most and shifts hue the way the clip did, only less. The curve's value (peak channel) and saturation (floor over peak) are kept and its HSV hue is solved so the result's OKLab hue matches a target. Within one sextant this is the reference shaders' middle-channel solve; solving the HSV hue keeps it continuous where two channels cross, where a middle-channel solve clamps at the floor and jumps (banding on saturated colours). The target is the scene's hue turned by the Bezold-Brucke shift a dimmer rendering needs (`bezoldBruckePerStop`, degrees per stop the curve darkened the colour, toward yellow or blue by hue region) and, with `hueReference = ApprovedLook` (default), part of the way toward the hue the shipped clip gave the colour, weighted by the share of its luminance above display white that the clip could not show, discounted by the chroma the clip kept. `huePreservation` blends from the curve's own result (0) to the target (1). Neutrals are unchanged, and light sources still blow out to white as their floor channel climbs the curve.
 - **Highlight desaturation** (`highlightDesaturation`, default 0). Over-range colours are desaturated toward their peak channel until their saturation is no higher than `min(graded, 1)` would have had, i.e. the chroma the shipped clip left them. At 1, a sunlit white with every channel over 1.0 is white as shipped rather than the colour of the light; saturated colours and anything at or below 1.0 are unaffected.
 - **Black.** The shipped `1e-4` guard is dropped from the midtone and gamma `pow`, so black reaches code 0. Only encoded values below `0.01` change.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `rtx.tonemap.ue3.faithfulLuma` | True | Master toggle; off is the shipped shader verbatim |
-| `rtx.tonemap.ue3.rangeCompression` | Neutwo | Neutwo = compresses from mid grey with asymptotic headroom; FaithfulLumaShoulder = identity to the knee, white at the white point |
-| `rtx.tonemap.ue3.neutwoWhiteClip` | 100 | Neutwo: graded value that lands exactly on display white; 1 is the shipped hard clip |
-| `rtx.tonemap.ue3.neutwoContrast` | 1.0 | Neutwo: power around mid grey on luminance before the curve |
-| `rtx.tonemap.ue3.softClipKnee` | 0.8 | Shoulder: graded value where it starts; identity below |
-| `rtx.tonemap.ue3.softClipWhite` | 3.0 | Shoulder: graded value that reaches display white |
+| `rtx.tonemap.ue3.faithfulLuma` | True | Use Faithful Luma with hue correction. Disable for the shipped shader. |
+| `rtx.tonemap.ue3.faithfulLumaWhiteClip` | 100 | Graded value that reaches display white. Set to 1 for a hard clip. |
+| `rtx.tonemap.ue3.faithfulLumaContrast` | 1.0 | Power applied to luminance around mid grey before compression |
+| `rtx.tonemap.ue3.faithfulLumaHighlightRecovery` | 0.8 | Recovery budget in stops for bright surfaces, from 0 (off) to 1 |
+| `rtx.tonemap.ue3.faithfulLumaDetailSizeCm` | 10 | Feature width in centimetres for the distance fade. Set to 0 for uniform recovery. |
 | `rtx.tonemap.ue3.huePreservation` | 1.0 | At 0, skip hue correction and keep the curve's per-channel result. At 1, use the target hue. Highlight desaturation applies independently. |
 | `rtx.tonemap.ue3.bezoldBruckePerStop` | 1.5 | Degrees of OKLab hue per stop of curve darkening; 0 disables |
 | `rtx.tonemap.ue3.hueReference` | ApprovedLook | Scene = the scene's hue; ApprovedLook = turned toward the clip's hue by the luminance share the clip could not show |
 | `rtx.tonemap.ue3.highlightDesaturation` | 0.0 | Desaturate over-range colours to the chroma the shipped clip left them |
+
+#### Highlight recovery
+
+**Highlight Recovery** gives bright surfaces more texture contrast without changing the exposure meter or the game's colour curves. The default of 0.8 stops makes pale highlights slightly darker. Reduce it if lit walls look too dim. Set it to 0 to use the base curve alone. A White Clip of 1 also disables recovery.
+
+**Recovery Detail Size** sets the width of a feature the camera should still be able to resolve. At the default of 10 cm, recovery applies fully out to about 86 m of view depth and fades out by 344 m. Larger values extend both distances. The sky and first-person models keep the original curve. Set the size to 0 to use a different, uniform curve everywhere, including the sky and hands.
+
+These neutral examples use full coverage, an identity grade, gamma 2.0 and a Faithful Luma white clip of 100. The values are 8-bit codes before the per-map colour curves.
+
+| Exposed | Shipped clip | Faithful Luma, recovery off | Faithful Luma, 0.8 stops |
+| ---: | ---: | ---: | ---: |
+| 0.18 | 108 | 107 | 107 |
+| 0.50 | 180 | 171 | 169 |
+| 1.00 | 255 | 214 | 201 |
+| 1.40 | 255 | 230 | 214 |
+| 1.60 | 255 | 235 | 219 |
+| 2.00 | 255 | 241 | 227 |
+| 4.00 | 255 | 251 | 245 |
+| 8.00 | 255 | 254 | 252 |
+
+**Streaming and mesh LODs.** Recovery uses the resolved colour. Textured and constant surfaces get the same response at the same colour and coverage. There is no separate albedo lookup or sharpening step. Changes to the rendered colour, lighting or silhouette can still be visible when a texture streams in or the mesh changes.
+
+**Coverage history.** The shader estimates angular width from the reference width and absolute view depth. Coverage falls smoothly from one at four arcminutes to zero at one arcminute. The shader reconstructs coverage from a jitter-corrected 2×2 footprint and reprojects the previous frame's coverage using motion vectors. It clamps history to the footprint's range and one standard deviation around the mean, then blends in one eighth of the current sample. Inside the fade, a tolerance of up to five R8 steps absorbs small changes in mesh depth. The tolerance falls to zero at full coverage and at excluded pixels.
+
+Two R8 history textures cost about 16 MiB at 3840 × 2160. A camera cut, resize, frame gap or change in reference width resets history. Uniform recovery and disabled recovery skip the full-size textures.
+
+**Highlight response.** The shader starts with the linear Rec. 709 luminance `Y` and peak channel `P` of the Faithful Luma result. The recovery budget `s` is limited to the smaller of `log2(White Clip)` before and after contrast. For each value `x` in `Y` and `P`, the shader subtracts one of the following amounts.
+
+- With a positive reference width, `coverage * (1 - 2^(-2s)) * 0.21 * x^8 / (x^8 + 0.04) * (1 - x^14)`
+- With a reference width of zero, `(1 - 2^(-2s)) * x^4 * (1 - x^8)`
+
+Let `Yr` and `Pr` be the recovered luminance and peak. To keep the transition from saturated colours to white smooth, `calcUe3HighlightGain` averages `clamp(Pr - a * (1 - Y), Yr, Y)` over `a` from 1/8 to 3/8. Two quadratic corrections evaluate the average without extra samples. Neutrals get `Yr`. Vivid colours retain their brightness where the recovered peak allows it. The shader applies a single gain after hue correction and highlight desaturation, preserving RGB ratios before the game's overlay, gamma and colour curves.
 
 ## Deferred overlays
 
