@@ -1,20 +1,23 @@
 #pragma once
 
-#include "d3d9_state.h"
-#include "d3d9_rtx_ue3.h"
-#include "../dxvk/dxvk_buffer.h"
-#include "../dxvk/dxvk_shader.h"
-#include "../util/util_threadpool.h"
-
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <mutex>
-#include <vector>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <vector>
+
+#include "d3d9_state.h"
+#include "d3d9_rtx_ue3.h"
+#include "../dxvk/dxvk_buffer.h"
+#include "../dxvk/dxvk_shader.h"
+#include "../util/config/config.h"
+#include "../util/util_env.h"
+#include "../util/util_threadpool.h"
 
 namespace dxvk {
   struct D3D9BufferSlice;
@@ -55,9 +58,27 @@ namespace dxvk {
     RTX_OPTION("rtx", bool, useVertexCapturedNormals, true, "When enabled, vertex normals are read from the input assembler and used in raytracing.  This doesn't always work as normals can be in any coordinate space, but can help sometimes.");
     RTX_OPTION("rtx", bool, useVertexCapturedTexcoords, false, "When enabled, vertex shader output texcoords always override input texcoords from the vertex declaration. Enable for games where the vertex shader applies meaningful UV transformations that should be used for ray tracing (e.g. animated UVs via shader constants).");
     RTX_OPTION("rtx", bool, useWorldMatricesForShaders, true, "When enabled, Remix will utilize the world matrices being passed from the game via D3D9 fixed function API, even when running with shaders.  Sometimes games pass these matrices and they are useful, however for some games they are very unreliable, and should be filtered out.  If you're seeing precision related issues with shader vertex capture, try disabling this setting.");
-    RTX_OPTION("rtx.d3d9", bool, ue3EngineMode, false,
-               "Master toggle for Unreal Engine 3 D3D9 compatibility. Also defaults rtx.zUp to True, UE3 being a "
-               "Z-up engine, unless a config file sets it explicitly.");
+
+    static bool isMirrorsEdgeExecutable(const std::string& exeName) {
+      return Config::toLower(exeName) == "mirrorsedge.exe";
+    }
+
+    static bool isMirrorsEdgeEnabled(bool ue3Enabled = ue3EngineMode()) {
+      // The bridge reports the parent game's executable even when a test overrides the application profile.
+      static const bool kIsMirrorsEdge = isMirrorsEdgeExecutable(env::getExeName());
+      return ue3Enabled && kIsMirrorsEdge;
+    }
+
+    static void ue3EngineModeOnChange(DxvkDevice*) {
+      // Limit the resolved mode without changing the value stored in a shared configuration.
+      RtxOptions::tonemappingMode.setMaxValue(isMirrorsEdgeEnabled() ? TonemappingMode::MirrorsEdge : TonemappingMode::Local);
+    }
+
+    RTX_OPTION_ARGS("rtx.d3d9", bool, ue3EngineMode, false,
+                    "Enables Unreal Engine 3 compatibility and its developer menu controls. "
+                    "Defaults rtx.zUp to True unless a configuration file sets it explicitly.",
+                    args.onChangeCallback = &ue3EngineModeOnChange);
+
     RTX_OPTION("rtx.d3d9", bool, autoRaytracedRenderTargetFromFullscreenComposite, false,
                "D3D9 compat: auto-detect an offscreen render target being used as the main scene (sampled in a fullscreen composite pass) "
                "and treat it as a raytraced render target to capture the correct geometry in games that upscale/composite to the backbuffer.");
@@ -235,8 +256,9 @@ namespace dxvk {
                "Texture hashes for which VS-captured texcoords should be overridden with IA (input assembler) texcoords. "
                "Useful as a compatibility fallback when certain textures appear stretched due to incorrect VS texcoord capture.");
     RTX_OPTION("rtx.d3d9", bool, ue3AutoCullEnclosingMeshShadowBackfaces, false,
-               "UE3 compat: on shadow/NEE visibility rays, ignore inward backfaces of one-sided opaque meshes whose object AABB contains the camera.\n"
-               "For wrapping building shells around BSP interiors. Gated by rtx.d3d9.ue3AutoCullEnclosingMeshMinExtentMeters / MaxExtentMeters. Requires rtx.d3d9.ue3EngineMode. Off by default; geometry tagging is more precise.");
+               "Lets sunlight through one-sided building shells that enclose the camera in UE3. "
+               "Shadow rays ignore backfaces within the specified mesh size range. "
+               "Tag individual meshes for finer control.");
     RTX_OPTION("rtx.d3d9", float, ue3AutoCullEnclosingMeshMinExtentMeters, 2.0f,
                "Minimum world-space mesh extent (meters) for rtx.d3d9.ue3AutoCullEnclosingMeshShadowBackfaces. "
                "Keeps thin floor slabs and billboard cards from being treated as enclosing shells.");
@@ -248,64 +270,36 @@ namespace dxvk {
                "This overrides the player model tag on a shared weapon's first-person copy. "
                "Requires UE3 engine mode. Enable view models to use the view model camera.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableFrustumCulling, false,
-               "Mirror's Edge: patch the game so its renderer skips the per-primitive view frustum test and draws "
-               "every primitive within its cull distance, keeping geometry outside the camera's view in the ray "
-               "traced scene for shadows, reflections and indirect light. Costs CPU time in both the game and Remix; "
-               "rtx.d3d9.ue3FrustumBypassMaxDistanceMeters limits it. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Keeps off-screen geometry in Mirror's Edge for shadows, reflections and indirect lighting. "
+               "This costs CPU time in the game and Remix. Limit the cost with rtx.d3d9.ue3FrustumBypassMaxDistanceMeters. "
+               "Game patches require MirrorsEdge.exe, UE3 mode and ray tracing.");
     RTX_OPTION_ARGS("rtx.d3d9", float, ue3FrustumBypassMaxDistanceMeters, 0.f,
-               "Mirror's Edge: with rtx.d3d9.ue3DisableFrustumCulling, keep primitives outside the camera's view "
-               "only within this distance of the camera, or 0 to keep all of them. Measured like UE3's cull "
-               "distances, which scale with the field of view. Saves CPU time in the game and Remix at the cost of "
-               "far off-screen geometry, which rtx.antiCulling.object.enable can retain once it has been seen.",
-               args.minValue = 0.f);
+                    "Limits how far from the camera Mirror's Edge draws off-screen geometry with frustum culling disabled. "
+                    "The distance in metres scales with the field of view. Zero keeps all geometry within the game's cull distance. "
+                    "Anti-Culling can retain distant objects after they leave the view.",
+                    args.minValue = 0.f);
     RTX_OPTION_ARGS("rtx.d3d9", float, ue3FrustumBypassMinRadiusMeters, 0.f,
-               "Mirror's Edge: with rtx.d3d9.ue3FrustumBypassMaxDistanceMeters set, also keep primitives outside "
-               "the camera's view whose bounding sphere has at least this radius at any distance, such as the "
-               "buildings that fill distant reflections, or 0 to keep none by size.",
-               args.minValue = 0.f);
+                    "Keeps large objects such as buildings in Mirror's Edge reflections beyond the off-screen distance limit. "
+                    "Set the minimum bounding sphere radius in metres. Zero disables this exception.",
+                    args.minValue = 0.f);
     RTX_OPTION("rtx.d3d9", bool, ue3ShowThirdPersonModel, false,
-               "Mirror's Edge: patch the game so the third-person body and weapon meshes (Mesh3p) also draw in the "
-               "first-person view. The game otherwise hides them from the player's own camera and keeps them only "
-               "for its shadows and reflections; drawn, they become Remix player-model geometry (rtx.playerModel*). "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Draws the third-person body and weapon in first person in Mirror's Edge. "
+               "Tag them as player model geometry so they cast shadows and appear in reflections.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableOcclusionQueries, false,
-               "Mirror's Edge: patch the game to stop issuing hardware occlusion queries, as its toggleocclusion "
-               "console command does. Remix answers them as unoccluded while ray tracing, so they only cost a "
-               "bounding box draw per tested primitive, and with DirectionalLightmaps a depth prepass. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Skips hardware occlusion queries in Mirror's Edge. This saves a draw per tested object "
+               "and a depth prepass when directional lightmaps are enabled.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableSceneCaptures, false,
-               "Mirror's Edge: patch the game to stop updating scene capture probes, as \"show scenecapture\" does. "
-               "Each capture renders the scene again into a texture Remix ignores, the whole level with "
-               "rtx.d3d9.ue3DisableFrustumCulling. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Stops Mirror's Edge from rendering the scene again for capture probes that Remix ignores.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableDynamicShadows, false,
-               "Mirror's Edge: patch the game to stop rendering its dynamic shadows, the shadow depths and their "
-               "projections, as \"show dynamicshadows\" does. Remix ignores these draws. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Skips the dynamic shadow passes in Mirror's Edge. Remix traces its own shadows.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableDynamicLighting, false,
-               "Mirror's Edge: patch the game to skip its per-light passes, modulated shadows and lighting-only post "
-               "process effects, which \"viewmode unlit\" also skips; base pass shaders are unchanged. Remix ignores "
-               "these draws. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Skips per-light passes, modulated shadows and lighting-only post-processing in Mirror's Edge. "
+               "The base pass keeps its original shaders.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableVelocityPass, false,
-               "Mirror's Edge: patch the game to skip the velocity pass its motion blur reads, as MotionBlur=False "
-               "does. Remix computes its own motion vectors and ignores these draws. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Skips the velocity pass used for motion blur in Mirror's Edge. Remix computes its own motion vectors.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableDistortion, false,
-               "Mirror's Edge: patch the game to skip its distortion pass, as Distortion=False does. The pass draws "
-               "every mesh that has a distortion material a second time, with a separate pixel shader, and Remix would "
-               "ray trace those draws as extra copies of the meshes, under material hashes that replacements authored "
-               "with distortion off do not match. "
-               "Applied inside the game process by the bridge client, only while rtx.d3d9.ue3EngineMode and ray "
-               "tracing are enabled; see documentation/UE3Compatibility.md, \"Game executable patches\".");
+               "Skips the distortion pass in Mirror's Edge. This prevents duplicate meshes with different material hashes "
+               "from appearing in the ray-traced scene.");
     RTX_OPTION("rtx.d3d9", bool, conservativeOcclusionQueries, false,
                "Answer hardware occlusion queries with conservative results suited to path tracing instead "
                "of GPU-measured raster visibility: readbacks return immediately with full-backbuffer "
@@ -438,32 +432,21 @@ namespace dxvk {
                "vertex-shader-constants hash component is recombined live so served hashes are bit-identical to a "
                "fresh compute.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3GeometryMemoSelfCheckFrames, 0,
-               "UE3 compat diagnostics: correctness check for rtx.d3d9.ue3StaticGeometryHashMemoization. Every N "
-               "frames, draws that would be served from the geometry hash / bounding box memo are hashed in full "
-               "instead; a geometry worker compares each hash component and the bounding box with the memoized "
-               "entry and logs [GeometryHashMemoCheck] for the first 20 mismatches, naming the differing components. "
-               "A mismatch means a buffer write reached the geometry without refreshing the buffer's content "
-               "generation. The fresh result replaces the entry. 0 = off.");
+               "Checks cached UE3 geometry hashes and bounding boxes against fresh results every N frames. "
+               "The log records the first 20 mismatches under [GeometryHashMemoCheck]. Zero disables the check.");
     RTX_OPTION("rtx.d3d9", bool, ue3ExactVertexCapture, true,
-               "UE3 compat: capture positions from the register the vertex shader multiplies by ViewProjectionMatrix "
-               "rather than by unprojecting its clip-space output. Unprojecting divides by a quantity built from the "
-               "difference of two numbers the size of view depth, so its error grows with the square of distance and "
-               "makes distant meshes shear and swim as the camera moves; reading back the untransformed value the "
-               "shader computed carries no such term. Requires the shader's oPos transform to be recognised and its "
-               "matrix register to match the CTAB ViewProjectionMatrix symbol, which together prove the register "
-               "holds a world position; draws failing either check fall back to unprojecting "
-               "(see rtx.d3d9.ue3RequireExactVertexCapture).");
+               "Reads UE3 world positions before projection to keep distant meshes stable as the camera moves. "
+               "If Remix cannot identify the position register, it tries the input assembler or reconstructs positions from clip space.");
     RTX_OPTION("rtx.d3d9", bool, ue3RequireExactVertexCapture, false,
-               "UE3 compat: drop draws from the ray-traced scene when neither exact position source applies, rather "
-               "than falling back to clip-space reconstruction. This makes distance-dependent vertex distortion "
-               "impossible rather than merely rare, at the cost of losing any geometry the exact paths do not cover. "
-               "Enable rtx.d3d9.ue3LogCapturePrecision for a session first to enumerate which draws would be dropped.");
+               "Drops UE3 geometry that requires clip-space reconstruction. "
+               "Enable rtx.d3d9.ue3LogCapturePrecision first to check which draws would disappear.");
     RTX_OPTION("rtx.d3d9", Ue3CapturePositionSourceOverride, ue3VertexCaptureSourceOverride, Ue3CapturePositionSourceOverride::Auto,
-               "UE3 compat diagnostics: force every vertex-capture draw onto one position source. 0 picks the most "
-               "accurate applicable source (default), 1 forces the shader's pre-projection register, 2 forces "
-               "input-assembler positions, 3 forces clip-space reconstruction. Toggling between 0 and 3 on a long "
-               "outdoor view is the direct A/B for distance-dependent distortion. Forcing a source a draw does not "
-               "qualify for falls back to reconstruction rather than producing wrong geometry.");
+               "Selects the position source for UE3 vertex capture to diagnose distortion on distant meshes.\n"
+               "0: Auto selects the most accurate available source.\n"
+               "1: Pre-Projection Register reads world positions from the shader.\n"
+               "2: Input Assembler reads object positions from static meshes.\n"
+               "3: Clip Reconstruction unprojects the shader output.\n"
+               "Unavailable sources fall back to clip reconstruction. Hardware-instanced draws always use the input assembler.");
     RTX_OPTION("rtx.d3d9", bool, ue3NativeLocalMeshVertexCapture, true,
                "UE3 compat: allow input-assembler object-space positions to be used directly for conservative static "
                "LocalVertexFactory draws. This is the second-choice exact source, used for shaders whose oPos "
@@ -582,61 +565,43 @@ namespace dxvk {
                "sample count, semantic/expression flags, final score, and the winning stages. Use this to diagnose draws "
                "where the wrong texture (e.g. a normal or specular map) is chosen as the ray-traced albedo.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3CompositeMaxResolution, 4096,
-               "UE3 compat (rtx.ue3CompositeMaterialTextures): the largest side of a composite material bake, in texels. "
-               "A bake covers one repeat of every layer at the density of its finest one, so a material that tiles a "
-               "128px detail texture 32 times per repeat needs 4096 to keep that layer sharp. Lower values trade its "
-               "detail for memory.");
+               "Limits the longest side of a UE3 composite bake in texels. Lower values save memory but soften fine detail.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3CompositeVramBudgetMB, 1024,
-               "UE3 compat: video memory kept for composite material bakes. Above it, bakes no draw has used for 120 "
-               "frames are released at the end of a frame, oldest first, and bake again when next drawn.");
+               "Sets the video memory budget for UE3 composite bakes. When over budget, Remix releases bakes unused for "
+               "120 frames, starting with the oldest. They bake again when next drawn.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3CompositeMaxBakesPerFrame, 2,
-               "UE3 compat: composite material re-bakes run per frame, such as those of streamed-in mips. The surface "
-               "keeps rendering its earlier bake meanwhile. A material's first bake is not limited by this, and runs as "
-               "soon as the material is drawn.");
+               "Limits how many UE3 materials can refresh their bakes per frame as textures stream in. "
+               "Materials keep their previous bake while waiting. The first bake runs immediately.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3CompositeLiveBakeMaxResolution, 2048,
-               "UE3 compat: the largest side of a live composite material bake, in texels. A tagged material that animates, "
-               "such as one that pans its textures, bakes live, re-rendering its bake in place every frame from the game's "
-               "current constants, so it bakes smaller than a still material would.");
+               "Limits the longest side of an animated UE3 composite bake in texels. Smaller bakes cost less to refresh each frame.");
     RTX_OPTION("rtx.d3d9", uint32_t, ue3CompositeLiveBakeTexelsPerFrame, 16777216,
-               "UE3 compat: texels of live composite material bakes re-rendered per frame. When the live bakes drawn need "
-               "more, the ones re-rendered longest ago go first, so they all slow evenly whichever order they are drawn in. "
-               "0 keeps every live bake as it first rendered.");
+               "Limits how many texels Remix updates each frame for animated UE3 materials. "
+               "Remix refreshes the oldest bakes first. Zero freezes each bake after the first frame.");
     RTX_OPTION("rtx.d3d9", bool, ue3CompositeEmission, false,
-               "UE3 compat: keeps the emission a composite material bake separates from its colour, the unlit part of the "
-               "game's output, as the surface's emissive texture, and exports it in captures. The bake takes it out of the "
-               "albedo either way. UE3 materials emit for lights, but also for lifts that fake bounce light, which a path "
-               "tracer would add to its own, so emission is best authored per material in the Toolkit. Turning this on for "
-               "a capture gives a material's lights as a starting point.");
+               "Uses the emission separated from a UE3 composite bake for lighting and captures. "
+               "This can double the indirect light on materials that simulate bounced light. "
+               "Remix removes emission from the albedo either way.");
     RTX_OPTION_ARGS("rtx.d3d9", float, ue3CompositeEmissiveIntensity, 1.0f,
-                    "UE3 compat: scale on the emission composite bakes keep while rtx.d3d9.ue3CompositeEmission is on. "
-                    "It is also scaled by rtx.emissiveIntensity.",
+                    "Scales the emission from UE3 composite bakes when Keep Emission is enabled. "
+                    "The global rtx.emissiveIntensity multiplier also applies.",
                     args.flags = RtxOptionFlags::InvalidatesDrawcallTranslation);
     RTX_OPTION("rtx.d3d9", bool, ue3LogCompositeMaterials, false,
-               "UE3 compat diagnostics: logs [UE3-Composite] lines. Each material tagged in rtx.ue3CompositeMaterialTextures "
-               "logs its layers with their tiling and the repeat and size of its bake, or why it cannot be baked. Every "
-               "other material logs once if it is built from layers at different tilings, which makes it a candidate for "
-               "the list. Bakes log their size and memory as they run and as they are released.");
+               "Logs UE3 composite layers, tiling, bake sizes and memory use under [UE3-Composite]. "
+               "Also reports why a tagged material cannot bake and suggests other materials to tag.");
     RTX_OPTION("rtx.d3d9", bool, ue3FlowLayers, true,
-               "UE3 compat: renders the normal detail a material moves over its surface as a flow layer, at the speed the "
-               "game moves it. Normal maps the material pans are blended into the surface normal by the material's own "
-               "mask. A panned texture that blends between two normal maps blends the surface's own normal towards the "
-               "second. Remix does not otherwise shade with the game's normal maps, so without it that detail stands still. "
-               "The layer applies over a Toolkit-authored material too, unless that material authors a flow layer of its own "
-               "or turns it off. See \"Flow layers\" in UE3Compatibility.md.");
+               "Reproduces moving normal maps and animated blends between normal maps in UE3. "
+               "Toolkit materials can replace or disable the game's flow layer.");
     RTX_OPTION("rtx.d3d9", float, ue3FlowLayerStrength, 1.0f,
-               "UE3 compat: scales how far a flow layer's samples tilt the surface normal. 1 tilts it as far as the game's "
-               "normal maps do.");
+               "Scales how far a UE3 flow layer tilts the surface normal. One matches the game.");
     RTX_OPTION("rtx.d3d9", float, ue3FlowLayerRoughness, 0.15f,
-               "UE3 compat: the roughness a surface without a Toolkit-authored material takes where its flow layer's mask is "
-               "1. A game material that pans its normal maps often shows them through a reflection, which the rough default "
-               "of a legacy material would blur away. Negative keeps the surface's own roughness, as a blend between two "
-               "normal maps always does.");
+               "Sets roughness where the UE3 flow mask is fully active. Lower values sharpen reflections. "
+               "A negative value keeps the surface roughness. Toolkit materials and blends between normal maps always keep their own roughness.");
     RTX_OPTION("rtx.d3d9", fast_unordered_set, ue3FlowLayerExcludedTextures, {},
-               "UE3 compat: materials whose flow layer is not rendered, by material, textureSet+shader or albedo pick hash.");
+               "Disables the game's UE3 flow layer on matching materials. Tag the selected albedo texture in the developer menu "
+               "or specify a material hash or texture set and shader hash in the configuration.");
     RTX_OPTION("rtx.d3d9", bool, ue3LogFlowLayers, false,
-               "UE3 compat diagnostics: logs [UE3-Flow] lines. Each pixel shader that pans a texture logs whether it has a "
-               "flow layer, with its samples, their weights, any blend and its mask, or why not. Each material then logs the "
-               "speeds it measured once they settle, and why a layer is not rendered.");
+               "Logs how Remix identifies UE3 flow layers under [UE3-Flow]. Enable before the first draw to capture shader analysis. "
+               "Includes sample weights, masks, measured speeds and reasons for skipping a layer.");
     RTX_OPTION("rtx.d3d9", bool, ue3LogCapturePrecision, false,
                "UE3 compat: log vertex capture precision diagnostics - the resolved position source per unique "
                "(vertex shader, vertex factory) with the reason any draw fell back to clip-space reconstruction, "
@@ -973,13 +938,13 @@ namespace dxvk {
     }
 
   private: 
-    // Is read by the dev menu, which libdxvk builds without this class's sources, so it lives in the header.
+    // The developer menu links against libdxvk without the D3D9 sources.
     inline static std::mutex s_ue3FlowStatusMutex;
     inline static fast_unordered_cache<Ue3FlowLayerStatus> s_ue3FlowStatus;
     static void publishUe3FlowLayerStatus(const Ue3FlowLayerStatus& status);
 
-    // Written on the bridge message channel's thread: the active mask in bits 0-15, the not-found
-    // mask in bits 16-31, and whether any answer has arrived.
+    // The bridge thread publishes both masks in one update for the developer menu.
+    // Bits 0-15 identify active patches and bits 16-31 identify missing patches.
     static constexpr uint64_t kUe3GamePatchAnswered = 1ull << 63;
     inline static std::atomic<uint64_t> s_ue3GamePatchStatus { 0 };
 

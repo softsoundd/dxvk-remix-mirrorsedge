@@ -19,10 +19,10 @@ All UE3-specific behaviour sits behind one `rtx.d3d9.ue3EngineMode` toggle, whic
 - Camera, transforms and vertex positions are read exactly from UE3's shaders, and only base-pass geometry is ray traced.
 - Material hashes are stable per [MaterialInstanceConstant](https://docs.unrealengine.com/udk/Three/MaterialInstanceConstant.html), whatever the lightmap setting or texture streaming state.
 - Albedo selection is deterministic, UV transforms are resolved, and layered materials can render a [bake of their own shader](documentation/UE3Compatibility.md#composite-materials).
-- Particle colour, fading decals and panned normal detail are reproduced.
+- Remix reproduces particle colour, fading decals, panned normal detail and material tints such as [Runner Vision](documentation/UE3Compatibility.md#runner-vision).
 - Instanced foliage and debris are split per instance, and first-person arms and weapons become view-model geometry.
 - Tagged [mid-frame overlays](documentation/UE3Compatibility.md#deferred-overlays) (fades, damage, scopes) are replayed over the ray-traced image, and letterboxed and resized views are placed correctly.
-- Mirror's Edge also gets Runner Vision highlights, in-memory game patches, per-map settings and a [tonemapper](documentation/UE3Compatibility.md#mirrors-edge-tonemapper-and-colour-curves) that combines Remix Auto Exposure with the game's colour grading and curves.
+- Only `MirrorsEdge.exe` in UE3 mode gets in-memory game patches, [per-map settings](documentation/UE3Compatibility.md#per-map-settings) and a [tonemapper](documentation/UE3Compatibility.md#mirrors-edge-tonemapper-and-colour-curves) that combines Remix Auto Exposure with the game's colour grading and curves.
 
 Implementation notes and debugging guidance live in [documentation/UE3Compatibility.md](documentation/UE3Compatibility.md).
 
@@ -67,9 +67,8 @@ show fog
 
 4. Under the dev menu's `Rendering > Mirror's Edge Game Patches` section, there are the following settings (on by default):
 
-    **Third-person model support** - Mirror's Edge hides the third-person player model in the default first-person camera state, which would leave Remix unable to cast shadows or reflect the character as you'd expect in a raytraced scenario. The runtime can patch the game in memory so the third-person model is always drawn. Make sure you have the runtime's `rtx.conf` file which has the necessary player/viewmodel hashes pre-tagged so this renders properly.
-    
-    **Disabled frustum culling** - UE3 employs frustum culling in native C++ land, so geometry outside the camera's view never reaches Remix and results in missing reflections and shadows. The runtime can patch the game in memory so these primitives are always inside the view. Doing this looks nicer compared to relying on Remix's anti-culling system, but note that performance will take a hit! The `Off-Screen Max Distance`/`Off-Screen Min Radius` settings beneath it can win some of that back by leaving far, small off-screen geometry culled.
+    - **Show Third-Person Model** lets Remix see the player's body and weapon in first person. Check that `rtx.conf` has the [player and view model](documentation/UE3Compatibility.md#first-person-and-the-player-model) hashes tagged.
+    - **Disable Game Frustum Culling** keeps off-screen geometry in the scene at a cost in CPU time. Use **Off-Screen Max Distance** and **Off-Screen Min Radius** to cull small, distant objects.
 
 ### 3) Acknowledgements
 - sambow23 for their [physically based sky implementation](https://github.com/sambow23/dxvk-remix-gmod/tree/atmos).

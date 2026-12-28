@@ -1,6 +1,23 @@
 # UE3 compatibility notes
 
-Implementation notes and debugging guidance for the UE3-specific behaviour that sits behind `rtx.d3d9.ue3EngineMode`. Most of it applies to any UE3 game. The sections on the [Mirror's Edge tonemapper](#mirrors-edge-tonemapper-and-colour-curves), [Runner Vision](#runner-vision), [game executable patches](#game-executable-patches) and [per-map settings](#per-map-settings) cover features specific to Mirror's Edge. See the [README](../README.md) for what the fork changes and how to set Mirror's Edge up.
+See the [README](../README.md) for Mirror's Edge setup. This guide covers the developer menu, how the runtime handles UE3 draws and how to diagnose rendering issues.
+
+## Developer menu
+
+The Mirror's Edge profile enables `rtx.d3d9.ue3EngineMode` by default. In other UE3 games, set it to `True` in `rtx.conf` to show the shared controls.
+
+- In **Game Setup > Step 1: Categorize Textures**, use **UE3 Composite Material** to [bake layered materials](#composite-materials) and **Exclude UE3 Flow Layer** to [disable moving normal detail](#flow-layers) on selected materials.
+- In **Game Setup > Step 2: Parameter Tuning**, open **Shader Support (Experimental)** for [position capture](#exact-vertex-position-capture) and [geometry hash checks](#verifying-the-geometry-hash-memo). **View Model** includes [Foreground Range](#depth-priority-and-contact-shadows).
+- In **Rendering**, **Geometry** can [automatically cull shadow backfaces](#direct-sun-through-wrapping-mesh-windows) and **Player Model** includes [Auto-Detect Mesh Sections](#first-person-and-the-player-model). **UE3 Composite Materials** and **UE3 Flow Layers** list the affected materials and their settings.
+
+In `MirrorsEdge.exe` with UE3 mode enabled, **Rendering** also includes [Mirror's Edge Game Patches](#game-executable-patches), [Mirror's Edge Map Settings](#per-map-settings) and the [Mirror's Edge tonemapper](#mirrors-edge-tonemapper-and-colour-curves).
+
+### Checking game detection
+
+Remix compares the game executable name with `MirrorsEdge.exe`, ignoring case. Under the bridge, `env::getExeName()` identifies the parent game process. Renaming the executable or loading the profile in a different game leaves the game-specific controls hidden.
+
+- In another UE3 game, enable UE3 mode. Check that the shared controls appear, both Mirror's Edge panels stay hidden and **Tonemapping Mode** offers only **Global** and **Local**.
+- With UE3 mode off, check that the UE3 categories disappear from both the texture picker and the split category list. Albedo tags and general player model controls should remain available.
 
 ## Skipped passes
 
@@ -71,7 +88,7 @@ Some titles recompute a draw's transform every frame even for still geometry, so
 | `rtx.d3d9.ue3ExactVertexCapture` | True | Read the pre-projection position register where the transform is recognised |
 | `rtx.d3d9.ue3NativeLocalMeshVertexCapture` | True | Otherwise use input-assembler positions for conservative static `Local` meshes |
 | `rtx.d3d9.ue3RequireExactVertexCapture` | False | Drop draws that would unproject |
-| `rtx.d3d9.ue3VertexCaptureSourceOverride` | 0 | Force one position source for every draw. 0: Auto, 1: Pre-projection, 2: Input assembler, 3: Clip reconstruction |
+| `rtx.d3d9.ue3VertexCaptureSourceOverride` | Auto (0) | Select the position source for vertex capture. 0: Auto, 1: Pre-Projection Register, 2: Input Assembler, 3: Clip Reconstruction |
 | `rtx.d3d9.ue3LogCapturePrecision` | False | Log the resolved source per vertex shader and factory |
 | `rtx.d3d9.ue3StaticLocalMeshVertexCaptureCache` | False (True in the Mirror's Edge profile) | Reuse static meshes' captures on later frames |
 | `...WarmupFrames` / `...BudgetMiB` / `...MaxEntries` / `...RetentionFrames` | 2 / 256 / 16384 / 600 | The cache's admission, memory and staleness bounds |
@@ -174,11 +191,7 @@ Other UE3 titles may upload a different `LocalToWorld` every frame for every dra
 
 ## Mirror's Edge tonemapper and colour curves
 
-The Mirror's Edge game profile selects this mode by default. Elsewhere, select "Mirror's Edge (UE3)" under Tonemapping in the developer menu, or set:
-
-```
-rtx.tonemappingMode = 2
-```
+The Mirror's Edge profile selects **Mirror's Edge (UE3)** (`rtx.tonemappingMode = 2`) by default under **Rendering > Post-Processing > Tonemapping**. In other games or with UE3 mode off, Remix treats mode 2 as **Local** and leaves the configuration unchanged.
 
 This mode applies [Remix Auto Exposure](#exposure) to the path-traced HDR image. It then applies the game's per-channel `SceneHighLights` / `SceneShadows` / `SceneMidTones` grade, desaturation, overlay, display gamma and per-map colour curves. The final sRGB pass skips its own conversion because the output is already display-encoded. Dithering still applies.
 
@@ -265,7 +278,7 @@ With `rtx.tonemap.ue3.faithfulLuma = False`, the display transform follows `TdTo
 | `rtx.tonemap.ue3.faithfulLumaDetailSizeCm` | 10 | Feature width in centimetres for the distance fade. Set to 0 for uniform recovery. |
 | `rtx.tonemap.ue3.huePreservation` | 1.0 | At 0, skip hue correction and keep the curve's per-channel result. At 1, use the target hue. Highlight desaturation applies independently. |
 | `rtx.tonemap.ue3.bezoldBruckePerStop` | 1.5 | Degrees of OKLab hue per stop of curve darkening; 0 disables |
-| `rtx.tonemap.ue3.hueReference` | ApprovedLook | Scene = the scene's hue; ApprovedLook = turned toward the clip's hue by the luminance share the clip could not show |
+| `rtx.tonemap.ue3.hueReference` | Approved Look (1) | Scene (0) keeps the scene's hue. Approved Look (1) shifts it towards the clipped hue as more luminance exceeds display white. |
 | `rtx.tonemap.ue3.highlightDesaturation` | 0.0 | Desaturate over-range colours to the chroma the shipped clip left them |
 
 #### Highlight recovery
@@ -733,6 +746,8 @@ Some UE3 materials move their normal detail over the surface. A canal can pan a 
 
 `rtx.d3d9.ue3FlowLayers` (on by default) finds that motion in the pixel shader and renders it as a flow layer, at the speed the game moves it. Panned normal maps scroll over the surface, blended into its shading normal under the material's own mask. A panned blend moves the surface's normal towards the second normal map wherever its weight is high. Where the mask is 1, a surface with panned normal maps and no Toolkit material also takes `rtx.d3d9.ue3FlowLayerRoughness` (0.15). The game often shows panned normal maps through a reflection, which the default roughness of a legacy material would blur away.
 
+To remove the game's flow layer from a surface, tag its albedo texture as **Exclude UE3 Flow Layer**. This affects every material that uses that texture as its albedo. To narrow the match, use the material hash or textureSet+shader hash in `rtx.d3d9.ue3FlowLayerExcludedTextures` in place of the texture hash.
+
 ### Finding the layer
 
 A pixel shader's flow layer is decided from its bytecode once. A candidate is a read of a material 2D texture (`Texture2D_*`) that reaches the colour neither as a colour nor as an opacity, through a coordinate that is an exact affine of an interpolant offset by a constant register. Each read is a sample of its own, with its own coordinate, since a material can pan one normal map several ways: a spillway material reads its ripple map at (1, 2) and (1.15, 1) repeats per UV, panned by c8 and c9. Symbolic evaluation then finds the last normalisation that the candidates reach only linearly. That is usually `CalcMaterialParameters` normalising the material normal, though a material can normalise its own expression first. There each candidate has to arrive as a vector times a weight, with its channels in any order: a two-channel map read as `.wy`, with z rebuilt or constant, qualifies. A squared sample, or one that passes through a normalisation of its own, does not.
@@ -979,7 +994,7 @@ Several Mirror's Edge behaviours that matter to Remix are decided inside the gam
 | `rtx.d3d9.ue3DisableVelocityPass` | False (True in the Mirror's Edge profile) | No velocity pass, as with `MotionBlur=False` |
 | `rtx.d3d9.ue3DisableDistortion` | False (True in the Mirror's Edge profile) | No distortion pass, as with `Distortion=False` |
 
-None is requested outside `rtx.d3d9.ue3EngineMode`, nor while ray tracing is disabled, so the rasterised image Remix shows then is the game's own. All are under Rendering > Mirror's Edge Game Patches in the developer menu, each with its status.
+Check each patch's status under **Rendering > Mirror's Edge Game Patches**. Remix requests patches only for `MirrorsEdge.exe` with UE3 mode and ray tracing enabled. Turning off ray tracing reverts the patches.
 
 ### Request and status
 
@@ -1046,7 +1061,7 @@ Games hide the view model during scoped zoom through raster tricks that ray trac
 | `rtx.playerModel.viewModelContactShadows` | False | Blend first-person ground contact into the third-person shadow across the fade distance |
 | `rtx.playerModel.autoDetectHeldEquipment` | True | Treat the world copy of view-model meshes as player model |
 | `rtx.playerModel.heldEquipmentMaxDistance` | 200 | Farthest held-equipment candidate from the camera |
-| `rtx.playerModel.autoDetectMeshSections` | True | Treat the untagged sections of a mostly tagged mesh as player model, and ignore its tags on other meshes |
+| `rtx.playerModel.autoDetectMeshSections` | True | In UE3 mode, treat the untagged sections of a mostly tagged mesh as player model and ignore its tags on other meshes |
 | `rtx.viewModel.hideBelowFovDegrees` | 0 | Hide the view model below this vertical FOV; 0 disables |
 | `rtx.viewModel.maxNearPlane` | 0 | Hide the view model while the near plane exceeds this; unreliable when mods rewrite the near plane |
 | `rtx.d3d9.ue3ForegroundDpgIsViewModel` | True | Classify foreground draws as view models in UE3 engine mode |
@@ -1093,7 +1108,7 @@ In Mirror's Edge, while a map is loaded, the runtime applies that map's settings
 | `rtx.d3d9.ue3MapSettings` | True | Detects the loaded map and applies its settings file |
 | `rtx.d3d9.ue3MapSettingsDirectory` | `rtx-remix/maps` | Folder of the settings files, relative to the game's working directory (`Binaries`) |
 
-Both only take effect in `rtx.d3d9.ue3EngineMode`. Rendering > Mirror's Edge Map Settings in the developer menu shows the detected map and its file.
+Remix polls the bridge for the map only in `MirrorsEdge.exe` with UE3 mode and **Apply Per-Map Settings** enabled. **Rendering > Mirror's Edge Map Settings** shows the detected map and its file.
 
 ### Map files
 
@@ -1127,7 +1142,9 @@ Each file is an option layer at priority 1000: above `rtx.conf`, and below Remix
 
 ### Editing a map's settings
 
-Edit This Map's Settings, in the same panel, sends the developer menu's changes to the current map's file instead of `rtx.conf`, user settings (graphics preferences) aside, so Sky Tuning tunes the sun for that map only. A banner at the top of the menu names the file, and Save writes it, creating it and its folder for a map that had none. The toggle stays on across map loads, each map's changes going to its own file. Unsaved changes are kept when their map unloads and restored when it loads again, until the game exits, and a file edited by hand is read again whenever its map loads.
+Turn on **Edit This Map's Settings** to send developer menu changes such as **Sky Tuning** to the current map's file. The banner names the file. **Save** creates it if needed. Graphics preferences still go to `user.conf`.
+
+The toggle stays on across map loads. Remix reads each map's file when it loads and restores any unsaved edits for that map. Save your edits before exiting the game or changing **Settings Folder**. Both discard unsaved map edits.
 
 The routing is `RtxOptionLayerTarget`'s two-argument constructor, which `ImGUI::showMainMenu` passes the map's layer while it is being edited.
 

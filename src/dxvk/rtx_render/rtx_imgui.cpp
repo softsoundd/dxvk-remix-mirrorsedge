@@ -148,12 +148,15 @@ namespace RemixGui {
 
   // Build a full tooltip for an RtxOption, including layer info and blocking warnings.
   // Non-template implementation to avoid code bloat from template instantiations in the header.
-  std::string BuildRtxOptionTooltip(dxvk::RtxOptionImpl* impl) {
+  std::string BuildRtxOptionTooltip(dxvk::RtxOptionImpl* impl, const char* pDescription) {
     if (!impl) {
       return "";
     }
 
-    std::string result = impl->getDescription() ? impl->getDescription() : "";
+    if (pDescription == nullptr) {
+      pDescription = impl->getDescription();
+    }
+    std::string result = pDescription ? pDescription : "";
 
     if (!result.empty()) {
       result += "\n\n";

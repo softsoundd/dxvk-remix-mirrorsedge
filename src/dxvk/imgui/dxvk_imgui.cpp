@@ -177,8 +177,7 @@ namespace dxvk {
   // D3D9 threads add and release textures while the render thread draws the UI.
   std::mutex g_imguiGlobalVariablesMutex;
 
-  // Lightmaps the runtime recognised without user tagging; shown as belonging to the lightmap
-  // category so they neither clutter the uncategorized list nor look untagged.
+  // The picker groups automatically detected lightmaps with manually tagged ones.
   fast_unordered_set g_autoTaggedLightmapTextures;
   std::mutex g_autoTaggedLightmapTexturesMutex; // protects g_autoTaggedLightmapTextures
 
@@ -192,10 +191,9 @@ namespace dxvk {
     const char* displayName;
     RtxOption<fast_unordered_set>* textureSetOption;
     uint32_t featureFlagMask = ImGUI::kTextureFlagsDefault;
-    bool bufferToggle;
   };
 
-  std::vector<RtxTextureOption> rtxTextureOptions = {
+  const std::vector<RtxTextureOption> kTextureOptions = {
     {"uitextures", "UI Texture", &RtxOptions::uiTexturesObject()},
     {"deferreduitextures", "Deferred UI Texture (overlay)", &RtxOptions::deferredUiTexturesObject()},
     {"worldspaceuitextures", "World Space UI Texture", &RtxOptions::worldSpaceUiTexturesObject()},
@@ -228,11 +226,20 @@ namespace dxvk {
     {"smoothnormalstextures","Smooth Normals (optional)", &RtxOptions::smoothNormalsTexturesObject()},
     {"preferredalbedotextures","Prefer As Albedo (optional)", &RtxOptions::preferredAlbedoTexturesObject()},
     {"neveralbedotextures","Never Albedo (optional)", &RtxOptions::neverAlbedoTexturesObject()},
-    {"ue3compositematerialtextures","UE3 Composite Material (optional)", &RtxOptions::ue3CompositeMaterialTexturesObject()}
   };
 
-  // Geometry-hash categories (no thumbnails) — prefer when the first- and third-person meshes share materials.
-  // Sky stays out: skyBoxGeometries still matches the asset-hash rule, not topology.
+  static const std::vector<RtxTextureOption>& getTextureOptions() {
+    static const auto kUe3TextureOptions = [] {
+      auto categories = kTextureOptions;
+      categories.push_back({ "ue3compositematerialtextures", "UE3 Composite Material (optional)", &RtxOptions::ue3CompositeMaterialTexturesObject() });
+      categories.push_back({ "ue3flowlayerexcludedtextures", "Exclude UE3 Flow Layer (optional)", &D3D9Rtx::ue3FlowLayerExcludedTexturesObject() });
+      return categories;
+    }();
+    return D3D9Rtx::ue3EngineMode() ? kUe3TextureOptions : kTextureOptions;
+  }
+
+  // Geometry tags distinguish first-person and third-person meshes that share materials.
+  // Sky tags use the asset hash rule, so they cannot use these topology hashes.
   std::vector<RtxTextureOption> rtxGeometryOptions = {
     {"viewmodelgeometries", "View Model Geometry (optional)", &RtxOptions::viewModelGeometriesObject()},
     {"playermodelgeometries", "Player Model Geometry (optional)", &RtxOptions::playerModelGeometriesObject()},
@@ -511,6 +518,20 @@ namespace dxvk {
     } else {
       // Drop DLSS item if unsupported.
       return upscalerNoDLSSCombo;
+    }
+  }
+
+  static void showTonemappingMode(bool mirrorsEdge) {
+    auto& option = RtxOptions::tonemappingModeObject();
+    RemixGui::RtxOptionUxWrapper wrapper(&option);
+    if (!mirrorsEdge) {
+      wrapper.pDescription = "Global applies one curve to the image. Local adapts to each region to preserve highlight and shadow detail.";
+    }
+    const char* pModes = mirrorsEdge ? "Global\0Local\0Mirror's Edge (UE3)\0" : "Global\0Local\0";
+    TonemappingMode mode = option.get();
+    if (RemixGui::Combo("Tonemapping Mode", &mode, pModes)) {
+      RemixGui::CheckRtxOptionPopups(&option);
+      option.setDeferred(mode);
     }
   }
 
@@ -1077,9 +1098,11 @@ namespace dxvk {
   }
 
   void ImGUI::showMainMenu(const Rc<DxvkContext>& ctx) {
-    // Target rtx.conf layer for developer menu changes, or the current map's settings file while it is being edited
-    const RtxOptionLayer* mapEditLayer = ctx->getCommonObjects()->metaUe3MapSettings().getEditLayer();
-    RtxOptionLayerTarget layerTarget(RtxOptionEditTarget::User, mapEditLayer);
+    // Map edits redirect developer settings only. User preferences still go to user.conf.
+    const RtxOptionLayer* pMapEditLayer = D3D9Rtx::isMirrorsEdgeEnabled()
+      ? ctx->getCommonObjects()->metaUe3MapSettings().getEditLayer()
+      : nullptr;
+    RtxOptionLayerTarget layerTarget(RtxOptionEditTarget::User, pMapEditLayer);
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(m_windowOnRight ? viewport->Size.x - m_windowWidth : 0.f, viewport->Pos.y));
@@ -1102,11 +1125,11 @@ namespace dxvk {
       
       RemixGui::Separator();
 
-      if (mapEditLayer != nullptr) {
-        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.0f, 1.0f), "Editing %s", mapEditLayer->getFilePath().c_str());
+      if (pMapEditLayer != nullptr) {
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.0f, 1.0f), "Editing %s", pMapEditLayer->getFilePath().c_str());
         RemixGui::SetTooltipToLastWidgetOnHover(
-          "Changes in this menu go to the current map's settings file instead of rtx.conf, so they apply on this map only.\n"
-          "User settings still go to user.conf. Turn this off under Rendering > Mirror's Edge Map Settings.");
+          "Developer edits apply to this map only. Graphics preferences still go to user.conf. "
+          "Turn off Edit This Map's Settings under Rendering > Mirror's Edge Map Settings to edit rtx.conf.");
         RemixGui::Separator();
       }
 
@@ -1594,7 +1617,7 @@ namespace dxvk {
       }
       
       // For each category, show which layers add/remove this hash
-      for (const auto& category : rtxTextureOptions) {
+      for (const auto& category : getTextureOptions()) {
         if (!category.textureSetOption) {
           continue;
         }
@@ -1637,7 +1660,7 @@ namespace dxvk {
 
     float computeTexturePopupLabelColumnWidth(uint32_t textureFeatureFlags) {
       float maxWidth = 0.0f;
-      for (const auto& rtxOption : rtxTextureOptions) {
+      for (const auto& rtxOption : getTextureOptions()) {
         if ((rtxOption.featureFlagMask & textureFeatureFlags) != rtxOption.featureFlagMask) {
           continue;
         }
@@ -1722,7 +1745,7 @@ namespace dxvk {
 
     RtxOption<fast_unordered_set>* findTextureSetByUniqueId(const char* uniqueId) {
       if (uniqueId) {
-        for (RtxTextureOption& category : rtxTextureOptions) {
+        for (const RtxTextureOption& category : getTextureOptions()) {
           if (strcmp(category.uniqueId, uniqueId) == 0) {
             return category.textureSetOption;
           }
@@ -1876,8 +1899,7 @@ namespace dxvk {
             if (texHash != kEmptyHash) {
               ImGui::Separator();
               ImGui::TextUnformatted("Texture Categories");
-              for (auto& rtxOption : rtxTextureOptions) {
-                rtxOption.bufferToggle = rtxOption.textureSetOption->containsHash(texHash);
+              for (const auto& rtxOption : getTextureOptions()) {
                 if ((rtxOption.featureFlagMask & textureFeatureFlags) != rtxOption.featureFlagMask) {
                   continue;
                 }
@@ -1893,7 +1915,8 @@ namespace dxvk {
                   displayName = std::string(rtxOption.displayName) + " [!]";
                 }
 
-                const bool toggleChanged = RemixGui::Checkbox(displayName.c_str(), &rtxOption.bufferToggle);
+                bool selected = rtxOption.textureSetOption->containsHash(texHash);
+                const bool toggleChanged = RemixGui::Checkbox(displayName.c_str(), &selected);
                 const bool showTooltip = ImGui::IsItemHovered();
 
                 if (toggleChanged) {
@@ -1911,7 +1934,7 @@ namespace dxvk {
               ImGui::Separator();
               ImGui::TextUnformatted("Geometry Categories");
               for (auto& geoOption : rtxGeometryOptions) {
-                geoOption.bufferToggle = geoOption.textureSetOption->containsHash(geoHash);
+                bool selected = geoOption.textureSetOption->containsHash(geoHash);
 
                 bool hasBlockingLayer = false;
                 const RtxOptionLayer* targetLayer = geoOption.textureSetOption->getTargetLayer();
@@ -1924,7 +1947,7 @@ namespace dxvk {
                   displayName = std::string(geoOption.displayName) + " [!]";
                 }
 
-                const bool toggleChanged = RemixGui::Checkbox(displayName.c_str(), &geoOption.bufferToggle);
+                const bool toggleChanged = RemixGui::Checkbox(displayName.c_str(), &selected);
                 const bool showTooltip = ImGui::IsItemHovered();
 
                 if (toggleChanged) {
@@ -2005,7 +2028,8 @@ namespace dxvk {
     bool isListFiltered = false;
     RtxTextureOption listRtxOption{};
 
-    for (auto rtxOption : rtxTextureOptions) {
+    const auto& textureOptions = getTextureOptions();
+    for (const auto& rtxOption : textureOptions) {
       if (strcmp(rtxOption.uniqueId, uniqueId) == 0) {
         listRtxOption = rtxOption;
         isListFiltered = true;
@@ -2047,7 +2071,7 @@ namespace dxvk {
         }
       } else {
         textureHasSelection = autoTaggedLightmap;
-        for (const auto rtxOption : rtxTextureOptions) {
+        for (const auto& rtxOption : textureOptions) {
           if (textureHasSelection) {
             break;
           }
@@ -2137,7 +2161,7 @@ namespace dxvk {
 
           // show additional info
           std::string rtxTextureSelection;
-          for (auto& rtxOption : rtxTextureOptions) {
+          for (const auto& rtxOption : textureOptions) {
             if (rtxOption.textureSetOption->containsHash(texHash)) {
               if (rtxTextureSelection.empty()) {
                 rtxTextureSelection = "\n";
@@ -2313,11 +2337,12 @@ namespace dxvk {
 
       const RtxOption<fast_unordered_set>* selected = nullptr;
       if (onlySelected) {
-        const auto found = std::find_if(rtxTextureOptions.begin(), rtxTextureOptions.end(),
+        const auto& textureOptions = getTextureOptions();
+        const auto found = std::find_if(textureOptions.begin(), textureOptions.end(),
           [&](const RtxTextureOption& o) {
             return strcmp(o.uniqueId, uniqueId) == 0;
           });
-        if (found == rtxTextureOptions.end() || !found->textureSetOption) {
+        if (found == textureOptions.end() || !found->textureSetOption) {
           assert(0);
           return {};
         }
@@ -2541,12 +2566,14 @@ namespace dxvk {
 
       separator();
 
+      const auto& textureOptions = getTextureOptions();
+
       // One-time migration button: only show if there are texture hashes incorrectly stored in user.conf
       {
         const RtxOptionLayer* userLayer = RtxOptionLayer::getUserLayer();
         bool hasTexturesInUserConf = false;
         if (userLayer) {
-          for (const auto& rtxOption : rtxTextureOptions) {
+          for (const auto& rtxOption : textureOptions) {
             if (rtxOption.textureSetOption && rtxOption.textureSetOption->hasValueInLayer(userLayer)) {
               hasTexturesInUserConf = true;
               break;
@@ -2572,7 +2599,7 @@ namespace dxvk {
               "After clicking, use 'Save rtx.conf Layer' to write changes to disk.")) {
             RtxOptionLayer* rtxConfLayer = RtxOptionLayer::getRtxConfLayer();
             if (rtxConfLayer) {
-              for (auto& rtxOption : rtxTextureOptions) {
+              for (const auto& rtxOption : textureOptions) {
                 if (rtxOption.textureSetOption) {
                   rtxOption.textureSetOption->moveLayerValue(userLayer, rtxConfLayer);
                 }
@@ -2641,7 +2668,7 @@ namespace dxvk {
           showLegacyGui(Uncategorized, "Uncategorized", "Textures that are not assigned to any category");
           spacing();
         }
-        for (const RtxTextureOption& category : rtxTextureOptions) {
+        for (const RtxTextureOption& category : textureOptions) {
           std::string categoryTooltip = buildTextureCategoryTooltip(category);
           showLegacyGui(category.uniqueId, category.displayName, categoryTooltip.c_str());
         }
@@ -2754,12 +2781,14 @@ namespace dxvk {
         RemixGui::Checkbox("Capture Normals from Shader", &D3D9Rtx::useVertexCapturedNormalsObject());
         RemixGui::Checkbox("Capture Texcoords from Shader", &D3D9Rtx::useVertexCapturedTexcoordsObject());
         RemixGui::Checkbox("Pool Vertex Capture Buffers", &D3D9Rtx::poolVertexCaptureBuffersObject());
-        RemixGui::Separator();
-        RemixGui::Checkbox("Exact Position Capture (UE3)", &D3D9Rtx::ue3ExactVertexCaptureObject());
-        RemixGui::Checkbox("Require Exact Position Capture (UE3)", &D3D9Rtx::ue3RequireExactVertexCaptureObject());
-        RemixGui::Combo("Position Source Override (UE3)", &D3D9Rtx::ue3VertexCaptureSourceOverrideObject(),
-                        "Auto\0Pre-Projection Register\0Input Assembler\0Clip Reconstruction\0");
-        RemixGui::DragInt("Self-Check Memoized Geometry Hashes Every N Frames (UE3, 0 = off)", &D3D9Rtx::ue3GeometryMemoSelfCheckFramesObject(), 1.f, 0, 100000);
+        if (D3D9Rtx::ue3EngineMode()) {
+          RemixGui::Separator();
+          RemixGui::Checkbox("Exact Position Capture (UE3)", &D3D9Rtx::ue3ExactVertexCaptureObject());
+          RemixGui::Checkbox("Require Exact Position Capture (UE3)", &D3D9Rtx::ue3RequireExactVertexCaptureObject());
+          RemixGui::Combo("Position Source Override (UE3)", &D3D9Rtx::ue3VertexCaptureSourceOverrideObject(),
+                          "Auto\0Pre-Projection Register\0Input Assembler\0Clip Reconstruction\0");
+          RemixGui::DragInt("UE3 Geometry Hash Check Interval (frames)", &D3D9Rtx::ue3GeometryMemoSelfCheckFramesObject(), 1.f, 0, 100000);
+        }
         RemixGui::Separator();
         RemixGui::Checkbox("Use World Transforms", &D3D9Rtx::useWorldMatricesForShadersObject());
         ImGui::Unindent();
@@ -2781,12 +2810,14 @@ namespace dxvk {
       if (RemixGui::CollapsingHeader("Sky Tuning", collapsingHeaderClosedFlags)) {
         ImGui::Indent();
 
-        const std::string mapFilePath = ctx->getCommonObjects()->metaUe3MapSettings().getActiveFilePath();
-        if (!mapFilePath.empty()) {
-          ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.0f, 1.0f), "Map settings: %s", mapFilePath.c_str());
-          RemixGui::SetTooltipToLastWidgetOnHover(
-            "This map's settings file applies over rtx.conf, so the settings it contains take its values here.\n"
-            "To tune them for this map, turn on Edit This Map's Settings under Rendering > Mirror's Edge Map Settings.");
+        if (D3D9Rtx::isMirrorsEdgeEnabled()) {
+          const std::string mapFilePath = ctx->getCommonObjects()->metaUe3MapSettings().getActiveFilePath();
+          if (!mapFilePath.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.0f, 1.0f), "Map settings: %s", mapFilePath.c_str());
+            RemixGui::SetTooltipToLastWidgetOnHover(
+              "This file overrides rtx.conf for the current map. To edit it, enable Edit This Map's Settings "
+              "under Rendering > Mirror's Edge Map Settings.");
+          }
         }
 
         // Sky mode selection.
@@ -4297,21 +4328,23 @@ namespace dxvk {
       if (RemixGui::CollapsingHeader("Auto Exposure", collapsingHeaderClosedFlags))
         common->metaAutoExposure().showImguiSettings();
 
-      if (RemixGui::CollapsingHeader("Tonemapping", collapsingHeaderClosedFlags))
-      {
+      if (RemixGui::CollapsingHeader("Tonemapping", collapsingHeaderClosedFlags)) {
         RemixGui::SliderInt("User Brightness", &RtxOptions::userBrightnessObject(), 0, 100, "%d");
         RemixGui::DragFloat("User Brightness EV Range", &RtxOptions::userBrightnessEVRangeObject(), 0.5f, 0.f, 10.f, "%.1f");
         RemixGui::Separator();
-        RemixGui::Combo("Tonemapping Mode", &RtxOptions::tonemappingModeObject(), "Global\0Local\0Mirror's Edge (UE3)\0");
-        if (RtxOptions::tonemappingMode() == TonemappingMode::Global) {
-          common->metaToneMapping().showImguiSettings();
-        } else if (RtxOptions::tonemappingMode() == TonemappingMode::MirrorsEdge) {
+        const bool mirrorsEdge = D3D9Rtx::isMirrorsEdgeEnabled();
+        showTonemappingMode(mirrorsEdge);
+
+        const TonemappingMode mode = RtxOptions::tonemappingMode();
+        if (mirrorsEdge && mode == TonemappingMode::MirrorsEdge) {
           common->metaUe3ToneMapping().showImguiSettings();
         } else {
-          common->metaLocalToneMapping().showImguiSettings();
-        }
-        // Color grading applies after the global or local tonemapper. The Mirror's Edge tonemapper grades with the game's curves instead.
-        if (RtxOptions::tonemappingMode() != TonemappingMode::MirrorsEdge) {
+          if (mode == TonemappingMode::Global) {
+            common->metaToneMapping().showImguiSettings();
+          } else {
+            common->metaLocalToneMapping().showImguiSettings();
+          }
+
           RemixGui::Separator();
           RemixGui::Checkbox("Color Grading Enabled", &DxvkToneMapping::colorGradingEnabledObject());
           if (DxvkToneMapping::colorGradingEnabled()) {
@@ -4321,14 +4354,15 @@ namespace dxvk {
             RemixGui::DragFloat3("Color Balance", &DxvkToneMapping::colorBalanceObject(), 0.01f, 0.f, 1.f);
             ImGui::Unindent();
           }
-        }
-        if (RtxOptions::showLegacyACESOption()) {
-          RemixGui::Separator();
-          RemixGui::Checkbox("Use Legacy ACES", &RtxOptions::useLegacyACESObject());
-          if (!RtxOptions::useLegacyACES()) {
-            ImGui::Indent();
-            ImGui::TextWrapped("WARNING: Non-legacy ACES is currently experimental and the implementation is a subject to change.");
-            ImGui::Unindent();
+
+          if (RtxOptions::showLegacyACESOption()) {
+            RemixGui::Separator();
+            RemixGui::Checkbox("Use Legacy ACES", &RtxOptions::useLegacyACESObject());
+            if (!RtxOptions::useLegacyACES()) {
+              ImGui::Indent();
+              ImGui::TextWrapped("WARNING: Non-legacy ACES is currently experimental and the implementation is a subject to change.");
+              ImGui::Unindent();
+            }
           }
         }
       }
@@ -4353,10 +4387,12 @@ namespace dxvk {
 
       RemixGui::Checkbox("Enable Triangle Culling (Globally)", &RtxOptions::enableCullingObject());
       RemixGui::Checkbox("Enable Triangle Culling (Override Secondary Rays)", &RtxOptions::enableCullingInSecondaryRaysObject());
-      RemixGui::Checkbox("UE3 Auto Cull Enclosing Mesh Shadow Backfaces", &D3D9Rtx::ue3AutoCullEnclosingMeshShadowBackfacesObject());
-      if (D3D9Rtx::ue3AutoCullEnclosingMeshShadowBackfaces()) {
-        RemixGui::DragFloat("UE3 Auto Cull Min Extent (m)", &D3D9Rtx::ue3AutoCullEnclosingMeshMinExtentMetersObject(), 0.1f, 0.0f, 1000.0f, "%.2f");
-        RemixGui::DragFloat("UE3 Auto Cull Max Extent (m)", &D3D9Rtx::ue3AutoCullEnclosingMeshMaxExtentMetersObject(), 1.0f, 1.0f, 10000.0f, "%.1f");
+      if (D3D9Rtx::ue3EngineMode()) {
+        RemixGui::Checkbox("UE3 Auto Cull Enclosing Mesh Shadow Backfaces", &D3D9Rtx::ue3AutoCullEnclosingMeshShadowBackfacesObject());
+        if (D3D9Rtx::ue3AutoCullEnclosingMeshShadowBackfaces()) {
+          RemixGui::DragFloat("UE3 Auto Cull Min Extent (m)", &D3D9Rtx::ue3AutoCullEnclosingMeshMinExtentMetersObject(), 0.1f, 0.0f, 1000.0f, "%.2f");
+          RemixGui::DragFloat("UE3 Auto Cull Max Extent (m)", &D3D9Rtx::ue3AutoCullEnclosingMeshMaxExtentMetersObject(), 1.0f, 1.0f, 10000.0f, "%.1f");
+        }
       }
       RemixGui::Separator();
       RemixGui::DragInt("Min Prims in Dynamic BLAS", &RtxOptions::minPrimsInDynamicBLASObject(), 1.f, 100, 0);
@@ -4525,7 +4561,7 @@ namespace dxvk {
       ImGui::Unindent();
     }
 
-    if (D3D9Rtx::ue3EngineMode() &&
+    if (D3D9Rtx::isMirrorsEdgeEnabled() &&
         RemixGui::CollapsingHeader("Mirror's Edge Game Patches", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
       const Ue3GamePatchStatus patchStatus = D3D9Rtx::getUe3GamePatchStatus();
@@ -4544,59 +4580,38 @@ namespace dxvk {
         }
         return "Off";
       };
-      const auto showPatch = [&patchStatusText](const char* label, RtxOption<bool>& option, const uint32_t bit, const char* tooltip) {
-        RemixGui::Checkbox(label, &option);
-        if (ImGui::IsItemHovered()) {
-          RemixGui::SetTooltipUnformatted(tooltip);
-        }
+      const auto showPatch = [&patchStatusText](const char* pLabel, RtxOption<bool>& option, const uint32_t bit) {
+        RemixGui::Checkbox(pLabel, &option);
         ImGui::Text("Status: %s", patchStatusText(option.get(), bit));
       };
 
-      ImGui::Text("Scene Coverage:");
-      showPatch("Disable Game Frustum Culling", D3D9Rtx::ue3DisableFrustumCullingObject(), kGamePatchDisableFrustumCulling,
-        "Patches the game so its renderer draws every primitive within its cull distance, not just those in the\n"
-        "camera's view, keeping off-screen geometry in the ray traced scene for shadows, reflections and indirect light.\n"
-        "Costs CPU time in the game and in Remix.");
+      ImGui::TextUnformatted("Scene Coverage");
+      showPatch("Disable Game Frustum Culling", D3D9Rtx::ue3DisableFrustumCullingObject(), kGamePatchDisableFrustumCulling);
       ImGui::Indent();
       ImGui::BeginDisabled(!D3D9Rtx::ue3DisableFrustumCulling());
       RemixGui::DragFloat("Off-Screen Max Distance (m)", &D3D9Rtx::ue3FrustumBypassMaxDistanceMetersObject(), 1.0f, 0.0f, 10000.0f, "%.0f");
-      RemixGui::SetTooltipToLastWidgetOnHover(
-        "Keeps off-screen primitives only within this distance of the camera; 0 keeps all of them.\n"
-        "What it drops leaves the ray traced scene unless Anti-Culling retains it.");
       ImGui::BeginDisabled(D3D9Rtx::ue3FrustumBypassMaxDistanceMeters() <= 0.f);
       RemixGui::DragFloat("Off-Screen Min Radius (m)", &D3D9Rtx::ue3FrustumBypassMinRadiusMetersObject(), 1.0f, 0.0f, 10000.0f, "%.0f");
-      RemixGui::SetTooltipToLastWidgetOnHover("Also keeps off-screen primitives with at least this bounding radius, at any distance; 0 keeps none by size.");
       ImGui::EndDisabled();
       ImGui::EndDisabled();
-      if (D3D9Rtx::ue3FrustumBypassMaxDistanceMeters() > 0.f) {
-        ImGui::Text("Limit Status: %s", patchStatusText(D3D9Rtx::ue3DisableFrustumCulling(), kGamePatchLimitFrustumBypass));
+      if (D3D9Rtx::ue3DisableFrustumCulling() && D3D9Rtx::ue3FrustumBypassMaxDistanceMeters() > 0.f) {
+        ImGui::Text("Limit Status: %s", patchStatusText(true, kGamePatchLimitFrustumBypass));
       }
       ImGui::Unindent();
-      showPatch("Show Third-Person Model", D3D9Rtx::ue3ShowThirdPersonModelObject(), kGamePatchShowThirdPersonModel,
-        "Patches the game so it also draws the third-person body and weapon in first person, for Remix to use as\n"
-        "player-model geometry in shadows and reflections.");
+      showPatch("Show Third-Person Model", D3D9Rtx::ue3ShowThirdPersonModelObject(), kGamePatchShowThirdPersonModel);
 
       ImGui::Separator();
-      ImGui::Text("Raster-Only Passes:");
-      RemixGui::SetTooltipToLastWidgetOnHover("Passes the game renders that ray tracing has no use for.");
-      showPatch("Disable Occlusion Queries", D3D9Rtx::ue3DisableOcclusionQueriesObject(), kGamePatchDisableOcclusionQueries,
-        "Stops the game issuing hardware occlusion queries, like its toggleocclusion command.");
-      showPatch("Disable Scene Captures", D3D9Rtx::ue3DisableSceneCapturesObject(), kGamePatchDisableSceneCaptures,
-        "Stops the game updating scene capture probes, like \"show scenecapture\".");
-      showPatch("Disable Dynamic Shadows", D3D9Rtx::ue3DisableDynamicShadowsObject(), kGamePatchDisableDynamicShadows,
-        "Stops the game rendering its dynamic shadows, like \"show dynamicshadows\".");
-      showPatch("Disable Dynamic Lighting", D3D9Rtx::ue3DisableDynamicLightingObject(), kGamePatchDisableDynamicLighting,
-        "Skips the game's per-light passes, modulated shadows and lighting-only post process effects, as\n"
-        "\"viewmode unlit\" does but without changing base pass shaders.");
-      showPatch("Disable Velocity Pass", D3D9Rtx::ue3DisableVelocityPassObject(), kGamePatchDisableVelocityPass,
-        "Skips the velocity pass the game's motion blur reads, like MotionBlur=False.");
-      showPatch("Disable Distortion", D3D9Rtx::ue3DisableDistortionObject(), kGamePatchDisableDistortion,
-        "Skips the game's distortion pass, like Distortion=False. The pass draws distortion meshes a second time,\n"
-        "with a separate shader, which Remix would ray trace as extra copies under different material hashes.");
+      ImGui::TextUnformatted("Raster-Only Passes");
+      showPatch("Disable Occlusion Queries", D3D9Rtx::ue3DisableOcclusionQueriesObject(), kGamePatchDisableOcclusionQueries);
+      showPatch("Disable Scene Captures", D3D9Rtx::ue3DisableSceneCapturesObject(), kGamePatchDisableSceneCaptures);
+      showPatch("Disable Dynamic Shadows", D3D9Rtx::ue3DisableDynamicShadowsObject(), kGamePatchDisableDynamicShadows);
+      showPatch("Disable Dynamic Lighting", D3D9Rtx::ue3DisableDynamicLightingObject(), kGamePatchDisableDynamicLighting);
+      showPatch("Disable Velocity Pass", D3D9Rtx::ue3DisableVelocityPassObject(), kGamePatchDisableVelocityPass);
+      showPatch("Disable Distortion", D3D9Rtx::ue3DisableDistortionObject(), kGamePatchDisableDistortion);
       ImGui::Unindent();
     }
 
-    if (D3D9Rtx::ue3EngineMode() &&
+    if (D3D9Rtx::isMirrorsEdgeEnabled() &&
         RemixGui::CollapsingHeader("Mirror's Edge Map Settings", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
       common->metaUe3MapSettings().showImguiSettings();
@@ -4606,8 +4621,7 @@ namespace dxvk {
     if (D3D9Rtx::ue3EngineMode() &&
         RemixGui::CollapsingHeader("UE3 Composite Materials", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
-      ImGui::TextWrapped("Materials tagged \"UE3 Composite Material\" in the texture list render a bake of their own "
-                         "pixel shader over one repeat of all their layers, instead of their albedo pick.");
+      ImGui::TextWrapped("Tag textures as UE3 Composite Material to bake one repeat of the material's layers with its own pixel shader.");
       RemixGui::DragInt("Max Bake Resolution", &D3D9Rtx::ue3CompositeMaxResolutionObject(), 16.f, 64, 8192, "%d", sliderFlags);
       RemixGui::DragInt("VRAM Budget (MB)", &D3D9Rtx::ue3CompositeVramBudgetMBObject(), 16.f, 0, 16384, "%d", sliderFlags);
       RemixGui::DragInt("Max Re-bakes Per Frame", &D3D9Rtx::ue3CompositeMaxBakesPerFrameObject(), 0.1f, 1, 16, "%d", sliderFlags);
@@ -4616,7 +4630,9 @@ namespace dxvk {
       RemixGui::DragInt("Live Bake Texels Per Frame", &D3D9Rtx::ue3CompositeLiveBakeTexelsPerFrameObject(),
                         65536.f, 0, 67108864, "%d", sliderFlags);
       RemixGui::Checkbox("Keep Emission", &D3D9Rtx::ue3CompositeEmissionObject());
-      RemixGui::DragFloat("Emissive Intensity", &D3D9Rtx::ue3CompositeEmissiveIntensityObject(), 0.01f, 0.f, 1000.f);
+      if (D3D9Rtx::ue3CompositeEmission()) {
+        RemixGui::DragFloat("Emissive Intensity", &D3D9Rtx::ue3CompositeEmissiveIntensityObject(), 0.01f, 0.f, 1000.f);
+      }
       RemixGui::Checkbox("Log Composite Materials", &D3D9Rtx::ue3LogCompositeMaterialsObject());
 
       const std::vector<Ue3CompositeBaker::Status> bakes = Ue3CompositeBaker::getStatus();
@@ -4641,19 +4657,18 @@ namespace dxvk {
     if (D3D9Rtx::ue3EngineMode() &&
         RemixGui::CollapsingHeader("UE3 Flow Layers", collapsingHeaderClosedFlags)) {
       ImGui::Indent();
-      ImGui::TextWrapped("The normal detail a material moves over its surface renders as a flow layer, at the speed the game "
-                         "moves it: normal maps it pans, blended into the surface normal by its own mask, or a panned texture "
-                         "that blends the surface normal towards another normal map.");
+      ImGui::TextWrapped("Reproduces moving normal detail such as ripples on water. "
+                         "Tag an albedo texture as Exclude UE3 Flow Layer to disable the effect on matching materials.");
       RemixGui::Checkbox("Enable Flow Layers", &D3D9Rtx::ue3FlowLayersObject());
+      ImGui::BeginDisabled(!D3D9Rtx::ue3FlowLayers());
       RemixGui::DragFloat("Strength", &D3D9Rtx::ue3FlowLayerStrengthObject(), 0.01f, 0.f, 4.f);
-      RemixGui::SetTooltipToLastWidgetOnHover("Scales how far the flow layer tilts the surface normal. 1 matches the game.");
       RemixGui::DragFloat("Roughness", &D3D9Rtx::ue3FlowLayerRoughnessObject(), 0.01f, -1.f, 1.f);
-      RemixGui::SetTooltipToLastWidgetOnHover(
-        "The roughness a surface without a Toolkit-authored material takes where the flow layer's mask is 1.\n"
-        "Negative keeps the surface's own roughness, as a blend between two normal maps always does.");
+      ImGui::EndDisabled();
       RemixGui::Checkbox("Log Flow Layers", &D3D9Rtx::ue3LogFlowLayersObject());
 
-      for (const D3D9Rtx::Ue3FlowLayerStatus& layer : D3D9Rtx::getUe3FlowLayerStatus()) {
+      const auto layers = D3D9Rtx::getUe3FlowLayerStatus();
+      ImGui::Text("Materials detected this session: %zu", layers.size());
+      for (const auto& layer : layers) {
         std::string speeds;
         for (uint32_t i = 0; i < layer.sampleCount && i < layer.velocities.size(); i++) {
           speeds += str::format(i == 0 ? "" : ", ", "(", layer.velocities[i].x, ", ", layer.velocities[i].y, ") x", layer.weights[i]);
@@ -4683,7 +4698,9 @@ namespace dxvk {
           "(no ViewModel camera), such as cutscenes. Auto Primary Space Body Distance is a separate rule.");
       }
       RemixGui::Checkbox("Create Virtual Instances", &RtxOptions::PlayerModel::enableVirtualInstancesObject());
-      RemixGui::Checkbox("Auto-Detect Mesh Sections", &RtxOptions::PlayerModel::autoDetectMeshSectionsObject());
+      if (D3D9Rtx::ue3EngineMode()) {
+        RemixGui::Checkbox("Auto-Detect Mesh Sections", &RtxOptions::PlayerModel::autoDetectMeshSectionsObject());
+      }
       if (RemixGui::CollapsingHeader("Calibration", collapsingHeaderClosedFlags)) {
         ImGui::Indent();
         RemixGui::DragFloat("Backward Offset", &RtxOptions::PlayerModel::backwardOffsetObject(), 0.01f, 0.f, 100.f);

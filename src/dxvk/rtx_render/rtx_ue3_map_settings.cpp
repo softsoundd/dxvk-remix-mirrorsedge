@@ -19,8 +19,11 @@
 * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 * DEALINGS IN THE SOFTWARE.
 */
-#include "rtx_ue3_map_settings.h"
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 
+#include "rtx_ue3_map_settings.h"
 #include "rtx_bridge_message_channel.h"
 #include "rtx_imgui.h"
 #include "rtx_option_layer.h"
@@ -31,31 +34,28 @@
 #include "../util/util_game_map.h"
 #include "../util/util_string.h"
 
-#include <algorithm>
-#include <chrono>
-#include <filesystem>
-
 namespace dxvk {
 
   namespace {
-    // Above rtx.conf and below Remix Logic's default, so a map's file overrides rtx.conf and a Logic layer can
-    // still override the map's file.
+    // Map files override rtx.conf. The default Remix Logic layer can still override map files.
     constexpr uint32_t kUe3MapLayerPriority = 1000;
     constexpr auto kQueryInterval = std::chrono::milliseconds(250);
     constexpr auto kQueryRetryInterval = std::chrono::seconds(2);
 
-    // The CS thread's queries and the bridge client's answers, which arrive on the message channel's thread.
+    // The CS thread queries the map and the message channel thread receives the answers.
     struct BridgeMap {
       std::mutex mutex;
       bool answered = false;
       Ue3MapStatus status = Ue3MapStatus::NoMap;
       std::string name;
       uint32_t hash = 0;
-      // The name of a new map, as its chunks arrive
+
+      // Keep the previous name until all chunks of the new name arrive.
       std::string pending;
       size_t pendingLength = 0;
       uint32_t pendingHash = 0;
       bool receiving = false;
+
       bool queryInFlight = false;
       std::chrono::steady_clock::time_point queryTime;
       std::chrono::steady_clock::time_point answerTime;
@@ -129,8 +129,8 @@ namespace dxvk {
           map = bridge.name;
         }
       }
-      // Not sent under the mutex: the channel holds its own while it runs the answer handlers, which take this one.
-      // A query lost before the channel's handshake completes is repeated after the retry interval.
+
+      // Release the map mutex before sending. The answer handlers take it while holding the channel mutex.
       if (queryDue) {
         BridgeMessageChannel::get().send(kUe3MapQueryMsgName, heldHash, 0);
       }
@@ -142,21 +142,19 @@ namespace dxvk {
       return (directory.empty() ? std::filesystem::path(fileName) : std::filesystem::path(directory) / fileName).generic_string();
     }
 
-    // Requests are resolved here rather than by RtxOptionManager::applyPendingValues, so a layer's file values are
-    // in place before its unsaved values go over them. Expects the update mutex to be held.
+    // Apply the file before restoring unsaved edits. The caller holds the update mutex.
     void setLayerEnabled(RtxOptionLayer& layer, const bool enabled) {
       layer.requestEnabled(enabled);
       layer.resolvePendingRequests();
       layer.applyPendingChanges();
     }
 
-    // Leaves the layer holding exactly the values it had when its map unloaded, so values removed from it since
-    // its file was read stay removed and hash sets are not merged with the file's. Expects the update mutex to be
-    // held.
+    // Replace the file values so deleted settings and removed hashes stay deleted.
+    // The caller holds the update mutex.
     void restoreLayerValues(const RtxOptionLayer& layer, const Config& values) {
       const auto globalRtxOptions = RtxOptionImpl::getGlobalOptionMap();
       for (const auto& [hash, pOption] : *globalRtxOptions) {
-        // RtxOptionManager::writeOptions leaves these out of the values, so the file's stand.
+        // The snapshot omits NoSave options, so keep their file values.
         if ((pOption->getFlags() & static_cast<uint32_t>(RtxOptionFlags::NoSave)) != 0) {
           continue;
         }
@@ -166,8 +164,7 @@ namespace dxvk {
       layer.onLayerValueChanged();
     }
 
-    // A map file must not switch map settings or UE3 mode off, which would unload the map file on the next frame
-    // and so switch them on again.
+    // A map file that disables itself would reload on the next frame.
     void removeSwitchesFromLayer(const RtxOptionLayer& layer) {
       RtxOptionImpl* const switches[] = {
         &D3D9Rtx::ue3EngineModeObject(),
@@ -195,7 +192,7 @@ namespace dxvk {
   }
 
   void Ue3MapSettings::onFrameEnd() {
-    const bool active = D3D9Rtx::ue3EngineMode() && ue3MapSettings();
+    const bool active = D3D9Rtx::isMirrorsEdgeEnabled() && ue3MapSettings();
     const std::string map = active ? pollBridge() : std::string();
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -315,16 +312,11 @@ namespace dxvk {
   }
 
   void Ue3MapSettings::showImguiSettings() {
-    // These switch the map's file on and off, so they never go into it.
+    // Store these controls in rtx.conf so a map file cannot unload itself.
     RtxOptionLayerTarget rtxConfTarget(RtxOptionEditTarget::User, nullptr);
 
     RemixGui::Checkbox("Apply Per-Map Settings", &ue3MapSettingsObject());
-    RemixGui::SetTooltipToLastWidgetOnHover(
-      "Applies the current map's settings file, named after the map in the folder below, over rtx.conf while the\n"
-      "map is loaded. The bridge client reads the map's name inside the game.");
-    // Committed on Enter: every change of folder reloads the map files and drops their unsaved changes.
     RemixGui::InputText("Settings Folder", &ue3MapSettingsDirectoryObject(), ImGuiInputTextFlags_EnterReturnsTrue);
-    RemixGui::SetTooltipToLastWidgetOnHover("Folder of the per-map settings files, relative to the game's working directory.");
 
     bool answered;
     Ue3MapStatus status;
@@ -371,7 +363,7 @@ namespace dxvk {
     const std::string path = mapFilePath(m_directory, m_map);
     ImGui::TextWrapped("Settings file: %s", path.c_str());
     if (m_layer == nullptr) {
-      ImGui::TextWrapped("Not found, so rtx.conf applies on this map. Editing this map's settings creates it.");
+      ImGui::TextWrapped("No file yet. Enable Edit This Map's Settings and save your changes to create it.");
     } else if (!m_fileExists) {
       ImGui::Text("Not saved yet");
     }
@@ -381,9 +373,8 @@ namespace dxvk {
       m_editRequested = editRequested;
     }
     RemixGui::SetTooltipToLastWidgetOnHover(
-      "Sends the developer menu's changes to this map's settings file instead of rtx.conf, so they apply on this map\n"
-      "only: the Sky Tuning sun elevation, rotation and illuminance, for example. User settings (graphics\n"
-      "preferences) still go to user.conf. Stays on across map loads, editing each map's own file.");
+      "Directs developer edits to the current map. Use Save to write its file. "
+      "This stays on across map loads. Graphics preferences still go to user.conf.");
 
     if (m_layer == nullptr) {
       return;

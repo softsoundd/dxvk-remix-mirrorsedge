@@ -905,7 +905,7 @@ namespace dxvk {
   void D3D9Rtx::updateUe3GamePatchRequest() {
     uint32_t request = 0;
     uint32_t limits = 0;
-    if (m_frameOptions.ue3EngineMode && m_frameOptions.enableRaytracing) {
+    if (isMirrorsEdgeEnabled(m_frameOptions.ue3EngineMode) && m_frameOptions.enableRaytracing) {
       const std::pair<bool, GamePatchBits> patches[] = {
         { ue3DisableFrustumCulling(), kGamePatchDisableFrustumCulling },
         { ue3ShowThirdPersonModel(), kGamePatchShowThirdPersonModel },

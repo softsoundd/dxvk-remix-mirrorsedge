@@ -23,6 +23,7 @@
 #include <exception>
 #include <iostream>
 
+#include "../../../src/d3d9/d3d9_rtx.h"
 #include "../../../src/dxvk/rtx_render/rtx_option_manager.h"
 #include "../../../src/dxvk/rtx_render/rtx_pathtracer_gbuffer.h"
 #include "../../../src/dxvk/rtx_render/rtx_resources.h"
@@ -36,6 +37,37 @@ namespace dxvk {
       if (!condition) {
         throw DxvkError(message);
       }
+    }
+
+    void testMirrorsEdgeOptions() {
+      require(D3D9Rtx::isMirrorsEdgeExecutable("MiRrOrSeDgE.EXE"), "Game detection must ignore case");
+      for (const char* pName : { "MirrorsEdgeCatalyst.exe", "NotMirrorsEdge.exe", "MirrorsEdge.exe.bak", "" }) {
+        require(!D3D9Rtx::isMirrorsEdgeExecutable(pName), "Game detection must match the complete executable name");
+      }
+
+      const auto* pLayer = RtxOptionLayer::getRtxConfLayer();
+      auto& mode = RtxOptions::tonemappingModeObject();
+      const bool mirrorsEdge = D3D9Rtx::isMirrorsEdgeExecutable(env::getExeName());
+      mode.setDeferred(TonemappingMode::MirrorsEdge, pLayer);
+      for (bool ue3 : { true, false, true }) {
+        D3D9Rtx::ue3EngineMode.setDeferred(ue3, pLayer);
+        RtxOptionManager::applyPendingValues(nullptr, false);
+        const bool enabled = ue3 && mirrorsEdge;
+        require(D3D9Rtx::isMirrorsEdgeEnabled() == enabled, "Mirror's Edge requires both the game executable and UE3 mode");
+        require(mode() == (enabled ? TonemappingMode::MirrorsEdge : TonemappingMode::Local), "Unexpected tonemapping fallback");
+        const auto* pStored = mode.getGenericValue(pLayer);
+        require(pStored && pStored->i == static_cast<int>(TonemappingMode::MirrorsEdge), "Fallback changed the configured mode");
+      }
+
+      for (const auto sharedMode : { TonemappingMode::Global, TonemappingMode::Local }) {
+        mode.setDeferred(sharedMode, pLayer);
+        RtxOptionManager::applyPendingValues(nullptr, false);
+        require(mode() == sharedMode, "Global and Local must remain available in UE3 mode");
+      }
+      D3D9Rtx::ue3EngineMode.disableLayerValue(pLayer);
+      mode.disableLayerValue(pLayer);
+      RtxOptionManager::applyPendingValues(nullptr, false);
+      std::cout << "Mirror's Edge option availability: PASSED" << std::endl;
     }
 
     void testAovRequestsPreserveUserOptions() {
@@ -120,6 +152,7 @@ int main() {
     dxvk::RtxOptionImpl::setInitialized(true);
     dxvk::RtxOptionManager::markOptionsWithCallbacksDirty();
     dxvk::RtxOptionManager::applyPendingValues(nullptr, true);
+    dxvk::testMirrorsEdgeOptions();
     dxvk::testAovRequestsPreserveUserOptions();
     dxvk::testGbufferPSRMode();
   } catch (const dxvk::DxvkError& error) {

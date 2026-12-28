@@ -21,45 +21,42 @@
 */
 #pragma once
 
-#include "rtx_common_object.h"
-#include "rtx_option.h"
-#include "../util/config/config.h"
-
 #include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 
+#include "rtx_common_object.h"
+#include "rtx_option.h"
+#include "../util/config/config.h"
+
 namespace dxvk {
 
   class RtxOptionLayer;
 
-  // Mirror's Edge: a settings file per map. The bridge client reads the name of the map the game has loaded, and
-  // that map's file is applied as an option layer above rtx.conf while it is loaded.
-  // See documentation/UE3Compatibility.md, "Per-map settings".
+  // The bridge identifies the current map in Mirror's Edge. Its option layer takes priority over rtx.conf.
+  // See the Per-map settings section of documentation/UE3Compatibility.md.
   class Ue3MapSettings : public CommonDeviceObject {
   public:
     RTX_OPTION("rtx.d3d9", bool, ue3MapSettings, true,
-               "Mirror's Edge: apply a settings file per map. The bridge client reads the name of the map the game has "
-               "loaded, and while that map is loaded <rtx.d3d9.ue3MapSettingsDirectory>/<map>.conf is applied over "
-               "rtx.conf, so settings such as the Physical Atmosphere sun can differ per map. Only active in "
-               "rtx.d3d9.ue3EngineMode; see documentation/UE3Compatibility.md, \"Per-map settings\".");
+               "Applies a separate settings file for each map in Mirror's Edge while UE3 mode is enabled. "
+               "Values in the map file override rtx.conf until the map unloads.");
     RTX_OPTION("rtx.d3d9", std::string, ue3MapSettingsDirectory, "rtx-remix/maps",
-               "Mirror's Edge: folder of the per-map settings files, relative to the game's working directory. Each is "
-               "named after the map's package in lowercase, e.g. edge_p.conf for the Prologue or tdmainmenu.conf for "
-               "the main menu.");
+               "Sets the folder for Mirror's Edge map files relative to the game's working directory. "
+               "Each file uses the lowercase map name, such as edge_p.conf for the Prologue. "
+               "Save your map edits first. Changing folders discards unsaved changes to all maps.");
 
     explicit Ue3MapSettings(DxvkDevice* device);
     ~Ue3MapSettings();
 
-    // CS thread, at the end of every frame before the option layers are applied.
+    // Runs on the CS thread before the option layers are applied at the end of each frame.
     void onFrameEnd();
 
-    // The current map's layer while its settings are being edited, otherwise null. Developer menu edits of options
-    // other than user settings go to it instead of rtx.conf.
+    // Returns the current map's layer while editing its settings.
+    // Returns null when edits go to rtx.conf.
     const RtxOptionLayer* getEditLayer() const;
 
-    // The file of the current map's layer, or empty while no map file applies.
+    // Returns an empty path when no map file applies.
     std::string getActiveFilePath() const;
 
     void showImguiSettings();
@@ -71,17 +68,18 @@ namespace dxvk {
 
     std::atomic<bool> m_editRequested { false };
 
-    // Guards everything below; the CS thread switches maps while the ImGui thread shows them.
+    // The CS thread switches maps while the ImGui thread reads the active layer.
     mutable std::mutex m_mutex;
     std::string m_map;
     std::string m_directory;
     RtxOptionLayer* m_layer = nullptr;
     bool m_fileExists = false;
     bool m_editing = false;
-    // Every layer acquired this session by map. A layer is only disabled when its map unloads, so a pointer the
-    // ImGui thread holds stays valid.
+
+    // Keep inactive layers alive so pointers held by the ImGui thread remain valid.
     std::unordered_map<std::string, RtxOptionLayer*> m_layers;
-    // A disabled layer loses its values, so unsaved changes wait here until their map is loaded again.
+
+    // Disabling a layer clears its values. Restore unsaved edits when the map reloads.
     std::unordered_map<std::string, Config> m_unsavedValues;
   };
 

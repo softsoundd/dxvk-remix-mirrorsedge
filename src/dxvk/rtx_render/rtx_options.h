@@ -207,14 +207,10 @@ namespace dxvk {
                   "Use this to override the albedo sampler inference for D3D9 shader path draws where the heuristics pick "
                   "the wrong texture (e.g. a specular or normal map is selected instead of the intended diffuse).");
     RTX_OPTION("rtx", fast_unordered_set, ue3CompositeMaterialTextures, {},
-                  "UE3 compat: materials rendered from a bake of their own pixel shader rather than from one picked texture. "
-                  "A tag matches the draw's material hash, its textureSet+shader hash, its albedo pick or any texture layer of "
-                  "the material. Use it for materials built from several texture layers at different tilings, or a texture "
-                  "tinted by material constants, which no single picked texture can stand in for. The surface's UV transform "
-                  "becomes the bake's repeat, which captures and replacements are authored over, so a replacement authored "
-                  "against the pick's tiling has to be re-authored. A tint mask whose tiling would lengthen the repeat is "
-                  "blended in at render time, and is missing from captures. Material and texture hashes do not change. "
-                  "Requires rtx.d3d9.ue3EngineMode. See documentation/UE3Compatibility.md, \"Composite materials\".");
+               "Bakes a UE3 material's pixel shader when one albedo texture cannot reproduce its layers or tint. "
+               "Tag a material, texture set and shader, albedo pick or any texture layer. "
+               "The bake changes the UV repeat used for captures and replacements. Check existing replacements after tagging. "
+               "See the Composite materials section of documentation/UE3Compatibility.md.");
     RTX_OPTION("rtx", fast_unordered_set, skyBoxTextures, {},
                   "Textures on draw calls used for the sky or are otherwise intended to be very far away from the camera at all times (no parallax).\n"
                   "Any draw calls using a texture in this list will be treated as sky and rendered as such in a manner different from typical geometry.");    
@@ -257,7 +253,7 @@ namespace dxvk {
     RTX_OPTION("rtx", fast_unordered_set, playerModelGeometries, {},
                   "Topology-stable geometry hashes (indices + geometry descriptor) for third-person player model draw calls.\n"
                   "Use when the third-person mesh shares materials with the first-person one.\n"
-                  "The untagged sections of a mostly tagged mesh follow it (rtx.playerModel.autoDetectMeshSections).");
+                  "In UE3 mode, rtx.playerModel.autoDetectMeshSections can include untagged sections of the same mesh.");
     RTX_OPTION("rtx", fast_unordered_set, playerModelBodyGeometries, {},
                   "Topology-stable geometry hashes (indices + geometry descriptor) identifying the player model body/root position.\n"
                   "Geometry-based equivalent of rtx.playerModelBodyTextures; implies the player-model category.\n"
@@ -550,11 +546,8 @@ namespace dxvk {
                  "Maximum distance (world units) from the camera for autoDetectHeldEquipment candidates.\n"
                  "Guards against classifying a distant duplicate when the real held copy is absent (e.g. culled).");
       RTX_OPTION("rtx.playerModel", bool, autoDetectMeshSections, true,
-                 "Settles player-model tags per mesh. A mesh with most of its sections tagged is the player's, and its untagged\n"
-                 "sections are player model too. On any other mesh, a tagged section that shares its geometry or material with\n"
-                 "the player's mesh stays world geometry, so another character's matching eyes or teeth still render.\n"
-                 "Meshes are told apart by the static index buffer they draw from, so this only applies in rtx.d3d9.ue3EngineMode;\n"
-                 "see \"First person and the player model\" in documentation/UE3Compatibility.md.");
+                 "Treats a UE3 mesh as the player model when most sections are tagged. "
+                 "Other characters keep shared features such as eyes and teeth visible even when those sections match a player tag.");
       RTX_OPTION("rtx.playerModel", float, backwardOffset, 0.f, "");
       RTX_OPTION("rtx.playerModel", float, horizontalDetectionDistance, 34.f, "");
       RTX_OPTION("rtx.playerModel", float, verticalDetectionDistance, 64.f, "");
@@ -1407,12 +1400,11 @@ namespace dxvk {
                "Should only be set to false for debugging purposes if the partial DDS loader's logic is suspected to be incorrect to compare against GLI's implementation.");
 
     RTX_OPTION("rtx", TonemappingMode, tonemappingMode, TonemappingMode::Local,
-               "The tonemapping type to use, 0 for Global, 1 for Local (Default), 2 for Mirror's Edge (UE3).\n"
-               "Global tonemapping tonemaps the image with respect to global parameters, usually based on statistics about the rendered image as a whole.\n"
-               "Local tonemapping on the other hand uses more spatially-local parameters determined by regions of the rendered image rather than the whole image.\n"
-               "Local tonemapping can result in better preservation of highlights and shadows in scenes with high amounts of dynamic range whereas global tonemapping may have to comprimise between over or underexposure.\n"
-               "Mirror's Edge (UE3) combines Remix Auto Exposure with the game's per-channel grade, display gamma and per-map colour curves. "
-               "The rtx.tonemap.ue3.* options control exposure bias, Faithful Luma and colour grading.");
+               "Selects how Remix maps scene brightness to the display.\n"
+               "0: Global applies the same curve across the image.\n"
+               "1: Local adapts to each region to preserve detail in highlights and shadows. This is the default.\n"
+               "2: Mirror's Edge (UE3) combines Remix Auto Exposure with the game's colour grade, gamma and map curves. "
+               "This mode requires MirrorsEdge.exe and UE3 mode. Other configurations use Local for this value.");
     RTX_OPTION("rtx", bool, useLegacyACES, true,
                "Use a luminance-only approximation of ACES that over-saturates the highlights. If false, use a refined ACES transform that converts between color spaces with more precision.");
     RTX_OPTION("rtx", bool, showLegacyACESOption, false,

@@ -72,11 +72,6 @@ namespace RemixGui {
   // Adds a tooltip to the imguiCommand and returns boolean result from the passed in imguiCommand
 #define IMGUI_ADD_TOOLTIP(imguiCommand, tooltip) RemixGui::addTooltipAndPassthroughValue((imguiCommand), tooltip)
 
-  // Build a full tooltip for an RtxOption, including layer info and blocking warnings.
-  // This is a non-template function to avoid code bloat from template instantiations.
-  // Declared here, implemented in rtx_imgui.cpp.
-  IMGUI_API std::string BuildRtxOptionTooltip(dxvk::RtxOptionImpl* impl);
-
   // Macro for the common body of RtxOption widget wrappers.
   // widgetCall: the widget call expression using 'value' variable (e.g., DragFloat(label, &value, args...))
 #define IMGUI_RTXOPTION_WIDGET(widgetCall) \

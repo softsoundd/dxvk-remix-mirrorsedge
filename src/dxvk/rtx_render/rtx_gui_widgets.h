@@ -31,8 +31,8 @@
 #include <utility>
 
 namespace RemixGui {
-  // Forward declaration
-  std::string BuildRtxOptionTooltip(dxvk::RtxOptionImpl* impl);
+  // A filtered widget can describe its available choices while keeping layer and reset information.
+  IMGUI_API std::string BuildRtxOptionTooltip(dxvk::RtxOptionImpl* impl, const char* pDescription = nullptr);
   void SetTooltipUnformatted(const char* text);
 
   // RAII wrapper for per-row UX around an RtxOption<T>.
@@ -40,6 +40,7 @@ namespace RemixGui {
   template <typename T>
   struct RtxOptionUxWrapper {
     dxvk::RtxOption<T>* option = nullptr;
+    const char* pDescription = nullptr;
     ImGuiWindow* window = nullptr;
     const ImGuiStyle* style = nullptr;
 
@@ -202,7 +203,7 @@ namespace RemixGui {
 
           if (!tooltipAlreadyShown) {
             // Only build the tooltip when actually hovering (BuildRtxOptionTooltip is expensive)
-            std::string tooltipText = RemixGui::BuildRtxOptionTooltip(option);
+            std::string tooltipText = RemixGui::BuildRtxOptionTooltip(option, pDescription);
             RemixGui::SetTooltipUnformatted(tooltipText.c_str());
           }
         }

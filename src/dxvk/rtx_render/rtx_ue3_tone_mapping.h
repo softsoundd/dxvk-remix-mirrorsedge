@@ -59,14 +59,12 @@ namespace dxvk {
 
   // Selects the target hue for over-range colours in Faithful Luma.
   enum class Ue3HueReference : int {
-    Scene = 0,         // the scene's hue
-    ApprovedLook = 1,  // turned toward the shipped clip's hue by the share of luminance the clip could not show
+    Scene = 0,
+    ApprovedLook = 1,
   };
 
-  // Mirror's Edge (UE3 / TdToneMapping) display transform pass. Replaces the
-  // Global/Local tonemappers when rtx.tonemappingMode selects it. Outputs
-  // display-encoded color (gamma + colour curves applied), so the final
-  // srgb_dither pass must skip its linear -> sRGB conversion for this mode.
+  // The Mirror's Edge tonemapper applies display gamma and colour curves.
+  // The final dither pass must skip its linear to sRGB conversion.
   class DxvkUe3ToneMapping : public CommonDeviceObject {
   public:
     explicit DxvkUe3ToneMapping(DxvkDevice* device);
@@ -112,25 +110,25 @@ namespace dxvk {
 
     Rc<DxvkBuffer> m_constants;
 
-    // Last texel payloads uploaded to the GPU curve textures (change detection)
+    // Skip uploads while the curve texels stay the same.
     std::array<Vector4, kUe3CurveSegmentCount> m_uploadedK = {};
     std::array<Vector4, kUe3CurveSegmentCount> m_uploadedM = {};
     bool m_hasUploadedMsBs = false;
 
-    // Captured game state (CS thread only)
+    // Only the CS thread accesses the live capture.
     Ue3ToneMapCapture m_capture;
     bool m_hasCapture = false;
     uint32_t m_captureFrameId = 0;
 
-    // Status snapshot for the ImGui thread
+    // The ImGui thread reads a snapshot so it can display the capture without blocking rendering.
     struct Status {
+      Ue3ToneMapCapture capturedState;
       bool usingCapturedCurves = false;
       bool captureSeen = false;
       bool captureFresh = false;
       bool captureHasCurves = false;
       uint32_t captureAgeFrames = 0;
       bool usingCapturedConstants = false;
-      Ue3ToneMapCapture capturedState;
     };
     mutable std::mutex m_statusMutex;
     Status m_status;
@@ -139,13 +137,15 @@ namespace dxvk {
                "Adjusts exposure in stops before the game's colour grade. Each stop doubles the exposure. "
                "This bias also applies when Auto Exposure is disabled.");
     RTX_OPTION("rtx.tonemap.ue3", int, captureStaleFrames, 8,
-               "Number of frames a live capture of the game's tonemap pass stays fresh. When exceeded (e.g. the game's TdTonemapping is disabled), behavior follows rtx.tonemap.ue3.holdStaleCapture.");
+               "Sets how many frames a captured grade and colour curves stay current after the last capture.");
     RTX_OPTION("rtx.tonemap.ue3", bool, holdStaleCapture, true,
-               "Keep using the last captured curves and grade constants when the capture goes stale (e.g. loading screens, or the game's tonemap pass temporarily stopping) instead of snapping back to identity curves and manual constants. New captures always replace the held state.");
+               "Keeps the last captured grade and curves when the game stops updating them, such as during loading screens. "
+               "Disable to use manual grading and identity curves once the capture expires.");
     RTX_OPTION("rtx.tonemap.ue3", bool, useCapturedConstants, true,
-               "Use the grade constants (shadows/highlights/midtones/desaturation/display gamma) captured live from the game's tonemap pass when available. When disabled (or stale), the manual rtx.tonemap.ue3.manual* options are used instead.");
+               "Uses the game's captured grade and display gamma while the capture is current or held. "
+               "Otherwise the manual settings apply. Captured colour curves work independently.");
     RTX_OPTION("rtx.tonemap.ue3", bool, applyCapturedOverlayColor, true,
-               "Apply the captured GammaOverlayColor engine constant (engine-side screen fades) in the tone map. Disable if fades are double-applied by replayed overlay draws.");
+               "Applies the game's screen fades with the captured grade. Disable if replayed overlays apply the same fade twice.");
 
     RTX_OPTION("rtx.tonemap.ue3", bool, faithfulLuma, true,
                "Enables Faithful Luma to preserve bright surface detail and correct hue in OKLab. "
@@ -171,26 +171,26 @@ namespace dxvk {
                "Shifts the target hue towards yellow or blue as the curve darkens a colour. "
                "Sets the shift in degrees of OKLab hue per stop. Set to 0 to disable this shift.");
     RTX_OPTION("rtx.tonemap.ue3", Ue3HueReference, hueReference, Ue3HueReference::ApprovedLook,
-               "Selects the hue reference for Faithful Luma. Valid values: <Scene=0, ApprovedLook=1>. "
-               "Scene uses the scene's hue. ApprovedLook shifts bright saturated colours towards the hue of the game's clipped result. "
-               "The shift grows with the fraction of luminance above display white and decreases with the chroma left after clipping.");
+               "Selects the target hue for bright colours in Faithful Luma.\n"
+               "0: Scene preserves the original hue.\n"
+               "1: Approved Look shifts saturated highlights towards the hue of the game's clipped result.");
     RTX_OPTION("rtx.tonemap.ue3", float, highlightDesaturation, 0.0f,
                "Reduces saturation in highlights towards the game's clipped result while preserving hue and peak brightness. "
                "Set to 0 to keep the light's tint or 1 to restore the game's white highlights.");
 
-    // Manual grade constants, used when captured constants are unavailable or disabled
+    // Manual grading applies when the captured grade is unavailable or disabled.
     RTX_OPTION("rtx.tonemap.ue3", Vector3, manualSceneShadows, Vector3(0.f, 0.f, 0.f),
-               "Manual Scene_Shadows grade (subtracted after the highlights scale). UE3 default is 0.");
+               "Subtracts a value from each colour channel after highlight scaling to adjust the black point.");
     RTX_OPTION("rtx.tonemap.ue3", Vector3, manualSceneHighLights, Vector3(1.f, 1.f, 1.f),
-               "Manual Scene_HighLights grade (scene color is scaled by its reciprocal). UE3 default is 1.");
+               "Divides each colour channel by its highlight value. Larger values darken that channel.");
     RTX_OPTION("rtx.tonemap.ue3", Vector3, manualSceneMidTones, Vector3(1.f, 1.f, 1.f),
-               "Manual Scene_MidTones grade (per-channel pow exponents). UE3 default is 1.");
+               "Adjusts midtones per channel. Values above one darken midtones and values below one brighten them.");
     RTX_OPTION("rtx.tonemap.ue3", float, manualSceneDesaturation, 0.f,
-               "Manual Scene_Desaturation grade in [0, 1]. UE3 default is 0 (no desaturation).");
+               "Reduces colour saturation from zero for full colour to one for greyscale.");
     RTX_OPTION("rtx.tonemap.ue3", float, manualDisplayGamma, 2.0f,
-               "Manual display gamma for the final encode. Mirror's Edge maps its brightness slider midpoint to 2.0 (not stock UE3's 2.2).");
+               "Sets display gamma. The midpoint of the brightness slider in Mirror's Edge corresponds to 2.0.");
     RTX_OPTION("rtx.tonemap.ue3", Vector3, manualGammaColorScale, Vector3(1.f, 1.f, 1.f),
-               "Manual GammaColorScale applied before the display gamma encode.");
+               "Scales each colour channel before applying display gamma.");
   };
 
 }

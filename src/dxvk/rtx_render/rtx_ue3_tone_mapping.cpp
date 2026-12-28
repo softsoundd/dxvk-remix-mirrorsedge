@@ -198,7 +198,8 @@ namespace dxvk {
       const Vector3 highLights = manualSceneHighLights();
       const Vector3 midTones = manualSceneMidTones();
       const float desaturation = std::clamp(manualSceneDesaturation(), 0.f, 1.f);
-      // The shipped TdToneMapping desaturation weights; the game's grade was authored against them
+
+      // The game uses these luminance weights for desaturation.
       const Vector3 lumaWeights = Vector3(0.3f, 0.59f, 0.11f);
       const Vector3 gammaColorScale = manualGammaColorScale();
 
@@ -221,8 +222,8 @@ namespace dxvk {
     args.enableAutoExposure = autoExposureEnabled;
     args.exposureFactor = sceneUnitScale() * exp2f(RtxOptions::calcUserEVBias());
     args.applyColorCurves = usingCapturedCurves;
-    // Match the sampler filter the game bound for the curve LUTs (Mirror's
-    // Edge point-filters them, i.e. exact piecewise-segment evaluation)
+
+    // Point filtering selects one curve segment without blending it with its neighbours.
     args.curvePointSampling = usingCapturedCurves && m_capture.curvePointFiltering;
 
     args.faithfulLuma = faithfulLuma();
@@ -303,7 +304,6 @@ namespace dxvk {
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, Ue3ToneMappingShader::getShader());
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
 
-    // Publish a status snapshot for the settings UI
     {
       std::lock_guard<std::mutex> lock(m_statusMutex);
       m_status.usingCapturedCurves = usingCapturedCurves;
@@ -323,7 +323,7 @@ namespace dxvk {
       status = m_status;
     }
 
-    ImGui::Text("Active curves: %s", status.usingCapturedCurves ? "live capture (game TdTonemapping pass)" : "identity (no curves)");
+    ImGui::Text("Active curves: %s", status.usingCapturedCurves ? "captured from the game" : "identity (no curves)");
 
     if (status.captureSeen) {
       ImGui::Text("Capture: %s (age %u frame%s)%s",
@@ -332,7 +332,7 @@ namespace dxvk {
                   status.captureAgeFrames == 1 ? "" : "s",
                   status.captureHasCurves ? "" : " [constants only - no curve textures resolved]");
     } else {
-      ImGui::TextWrapped("Capture: none seen. Enable the game's native tonemapper (remove 'scale set TdTonemapping false' or set it to true) so its pass can be captured; the draw itself stays skipped.");
+      ImGui::TextWrapped("No capture yet. Enable TdTonemapping in the game so Remix can read its grade and colour curves.");
     }
     ImGui::Text("Grade constants: %s", status.usingCapturedConstants ? "captured from game" : "manual options");
 
@@ -354,7 +354,6 @@ namespace dxvk {
 
     RemixGui::Separator();
 
-    // --- Faithful Luma ---
     RemixGui::Checkbox("Faithful Luma", &faithfulLumaObject());
     if (faithfulLuma()) {
       ImGui::Indent();
@@ -369,7 +368,7 @@ namespace dxvk {
 
       RemixGui::DragFloat("Hue Preservation", &huePreservationObject(), 0.01f, 0.f, 1.f);
       RemixGui::DragFloat("Bezold-Brucke Per Stop (deg)", &bezoldBruckePerStopObject(), 0.05f, 0.f, 10.f);
-      RemixGui::Combo("Hue Reference", &hueReferenceObject(), "Scene\0Approved Look (share of the clip's hue)\0");
+      RemixGui::Combo("Hue Reference", &hueReferenceObject(), "Scene\0Approved Look\0");
       RemixGui::DragFloat("Highlight Desaturation", &highlightDesaturationObject(), 0.01f, 0.f, 1.f);
       ImGui::Unindent();
     } else {
@@ -378,12 +377,11 @@ namespace dxvk {
 
     RemixGui::Separator();
 
-    // --- Manual grade constants ---
-    if (RemixGui::CollapsingHeader("Manual Grade Constants (used when capture is unavailable or disabled)", ImGuiTreeNodeFlags_None)) {
+    if (RemixGui::CollapsingHeader("Manual Grade Constants", ImGuiTreeNodeFlags_None)) {
       ImGui::Indent();
       RemixGui::DragFloat3("Scene Shadows", &manualSceneShadowsObject(), 0.005f, -1.f, 1.f);
-      RemixGui::DragFloat3("Scene HighLights", &manualSceneHighLightsObject(), 0.005f, 0.05f, 4.f);
-      RemixGui::DragFloat3("Scene MidTones", &manualSceneMidTonesObject(), 0.005f, 0.1f, 4.f);
+      RemixGui::DragFloat3("Scene Highlights", &manualSceneHighLightsObject(), 0.005f, 0.05f, 4.f);
+      RemixGui::DragFloat3("Scene Midtones", &manualSceneMidTonesObject(), 0.005f, 0.1f, 4.f);
       RemixGui::DragFloat("Scene Desaturation", &manualSceneDesaturationObject(), 0.005f, 0.f, 1.f);
       RemixGui::DragFloat("Display Gamma", &manualDisplayGammaObject(), 0.01f, 1.f, 3.f);
       RemixGui::DragFloat3("Gamma Color Scale", &manualGammaColorScaleObject(), 0.005f, 0.f, 2.f);
@@ -391,7 +389,6 @@ namespace dxvk {
       ImGui::Unindent();
     }
 
-    // --- Captured values readout ---
     if (status.captureSeen && RemixGui::CollapsingHeader("Captured Game State", ImGuiTreeNodeFlags_None)) {
       const Ue3ToneMapCapture& c = status.capturedState;
       ImGui::Indent();
