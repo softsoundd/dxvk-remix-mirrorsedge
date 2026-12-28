@@ -49,7 +49,7 @@ vec3 discWeight(vec2 offset)
     return vec3(0.0f);
   }
 
-  const float rho = min(distance / radius, 1.0f);
+  const float rho = min(distance / max(radius, 1e-6f), 1.0f);
   const float mu = sqrt(max(1.0f - rho * rho, 0.0f));
 
   return coverage * pow(vec3(max(mu, 1e-3f)), cb.limbDarkeningExponent);
@@ -57,9 +57,11 @@ vec3 discWeight(vec2 offset)
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void main(uint2 texel : SV_DispatchThreadID)
+void main(uint2 threadId : SV_DispatchThreadID)
 {
-  if (any(texel >= uint2(cb.size)))
+  const uint2 texel = threadId + cb.offset;
+
+  if (any(texel >= uint2(cb.size - cb.offset)))
   {
     return;
   }

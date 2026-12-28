@@ -40,6 +40,9 @@
 #include "rtx/utility/math.slangh"
 #include "rtx/utility/lens_aperture.slangh"
 
+layout(binding = LENS_FLARE_APERTURE_INPUT)
+ConstantBuffer<LensApertureData> aperture;
+
 layout(binding = LENS_FLARE_TRACE_SURFACES_INPUT)
 StructuredBuffer<LensFlareSurface> Surfaces;
 
@@ -528,8 +531,7 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID)
   const float sunRadius = cb.sunRadius * cb.edgeSoftness;
   const float halfSize = instance.searchHalfSize;
   const float step = 2.0f * halfSize / float(LENS_FLARE_SEARCH_SAMPLES - 1);
-  const float cornerReach = lensApertureCornerReach(cb.apertureBlades, cb.apertureCurvature, cb.apertureRotation, cb.apertureDistanceJitter,
-                                                    cb.apertureAngleJitter);
+  const float cornerReach = aperture.reach;
 
   if (index < 3)
   {
@@ -829,8 +831,7 @@ void handOff(LensFlareTraceInstance instance, uint base, int2 cell, LensFlareTra
   const vec2 clipGradient = vec2(clip.x * sensorY.y - clip.y * sensorX.y, clip.y * sensorX.x - clip.x * sensorY.x) / determinant;
   const float irisRate = max(length(irisGradient), 1e-12f);
   const float clipRate = max(length(clipGradient), 1e-12f);
-  const float irisDistance = -lensApertureSignedDistance(traced.stop, cb.apertureBlades, cb.apertureCurvature, cb.apertureRotation,
-                                                         cb.apertureDistanceJitter, cb.apertureAngleJitter) / (irisRate * cb.pixelMm);
+  const float irisDistance = -lensApertureSignedDistance(traced.stop, aperture) / (irisRate * cb.pixelMm);
   const float clipDistance = (1.0f - traced.clipRatio) / (clipRate * cb.pixelMm);
   const vec2 margin = vec2(marginX, marginY);
   const vec2 marginGradient = vec2(margin.x * sensorY.y - margin.y * sensorX.y, margin.y * sensorX.x - margin.x * sensorY.x) / determinant;

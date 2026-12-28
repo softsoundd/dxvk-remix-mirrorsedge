@@ -24,6 +24,7 @@
 #define BLOOM_H
 
 #include "rtx/utility/shader_types.h"
+#include "rtx/utility/lens_aperture.h"
 
 #define BLOOM_DOWNSAMPLE_INPUT  0
 #define BLOOM_DOWNSAMPLE_OUTPUT 1
@@ -59,6 +60,7 @@
 #define BLOOM_KERNEL_APERTURE_PARTICLES_INPUT      0
 #define BLOOM_KERNEL_APERTURE_CELLS_INPUT          1
 #define BLOOM_KERNEL_APERTURE_CELL_PARTICLES_INPUT 2
+#define BLOOM_KERNEL_APERTURE_CONSTANTS_INPUT      3
 #define BLOOM_KERNEL_APERTURE_OUTPUT               20
 
 #define BLOOM_KERNEL_POWER_INPUT  0
@@ -87,8 +89,7 @@
 
 #define BLOOM_KERNEL_REDUCE_GROUP_SIZE 256
 
-// The aperture spans 1 / BLOOM_KERNEL_APERTURE_OVERSAMPLING of its spectrum's width, which keeps its far field pattern
-// from aliasing.
+// Keep the camera aperture within half the spectrum width so its autocorrelation cannot wrap.
 #define BLOOM_KERNEL_APERTURE_OVERSAMPLING 2
 
 #define BLOOM_OBSERVER_CAMERA 0
@@ -101,8 +102,6 @@
 #define BLOOM_KERNEL_SPECTRAL_SAMPLES 16
 // Radial profile of the camera lens's inter-reflection veil, on log spaced radii.
 #define BLOOM_VEIL_TABLE_SIZE 64
-// The most blades the camera's iris has (rtx.lens.apertureBlades).
-#define BLOOM_APERTURE_MAX_SIDES 16
 // The waves across each blade edge's spike that make up its streaks, and their periods' range in degrees.
 #define BLOOM_STREAK_WAVES 8
 #define BLOOM_STREAK_SHORTEST_PERIOD_DEGREES 0.4f
@@ -145,6 +144,9 @@ struct BloomFftSetupArgs {
   float texelsPerPixel;
   float maxInputRadiance;
   vec2 bufferOffset;
+
+  // Skip this many black source texels at each edge.
+  uvec2 imageInset;
 };
 
 // With subtractCenter set, the kernel's centre tap is taken out of the convolution and each pixel keeps that share of
@@ -182,26 +184,21 @@ struct BloomFftCompositeArgs {
 // and vitreous, which sit binned in a grid of cellsPerSide cells over the aperture's square.
 struct BloomKernelApertureArgs {
   uint size;
-  uint blades;
   float radiusTexels;
-  float curvature;
-
-  float rotation;
   uint observer;
   float pupilRadiusMm;
-  // The Stiles-Crawford coefficient, by which the pupil's amplitude falls as 10^(-stilesCrawford r^2 / 2), r in mm.
-  float stilesCrawford;
 
   uint lashCount;
   float lashWidth;
   uint cellsPerSide;
   float lashPhase;
 
-  // The camera's iris blades' spreads off their regular places (see lens_aperture.slangh).
-  float distanceJitter;
-  float angleJitter;
+  // The pupil's amplitude falls as 10^(-stilesCrawford r^2 / 2) at radius r in mm.
+  float stilesCrawford;
+
   uint pad0;
   uint pad1;
+  uint pad2;
 };
 
 struct BloomKernelPowerArgs {
@@ -244,11 +241,13 @@ struct BloomFieldLuminanceArgs {
 struct BloomSunPsfFilterArgs {
   uint size;
   float discRadiusTexels;
+
+  // The composite reads only the central square, inset by this many texels on each side.
+  uint offset;
   uint pad0;
-  uint pad1;
 
   vec3 limbDarkeningExponent;
-  uint pad2;
+  uint pad1;
 };
 
 // The restored sun's glare at full resolution. Each pixel takes the point spread function at its true angle from the
@@ -295,6 +294,9 @@ struct BloomKernelSpectralSample {
 // window, the coarse pass what lies beyond it on texels nearTexelsPerCoarseTexel near texels wide, and the sun glare
 // pass the same far part at full resolution. Radii are in near buffer texels.
 struct BloomKernelArgs {
+  // The aperture pass reads this prefix as a LensApertureData constant buffer.
+  LensApertureData iris;
+
   uvec2 nearBufferSize;
   uvec2 coarseBufferSize;
 
@@ -355,13 +357,11 @@ struct BloomKernelArgs {
   float farFieldStart;
   float farFieldEnd;
 
-  // The aperture's side count for its far field, 0 for a circle. apertureSides holds the sides, in units of its corner
-  // radius.
-  uint apertureBlades;
   // The RMS contrast of the streaks the blades' rough edges leave across their spikes.
   float apertureStreakContrast;
   uint pad0;
   uint pad1;
+  uint pad2;
 
   float apertureArea;
   // The aperture spectrum's total power, which normalises it.
@@ -373,13 +373,17 @@ struct BloomKernelArgs {
   // The camera's veil density in mm^-2, a unit energy mix of the ghosts' discs, at the table's radii.
   vec4 veilTable[BLOOM_VEIL_TABLE_SIZE / 4];
 
-  // The iris's sides with its blades off their regular places (see LensAperture::Side): the middle of the directions
-  // each side's normals turn through, half their range, and its length.
-  vec4 apertureSides[BLOOM_APERTURE_MAX_SIDES];
-  // Each side's streak waves, two to an entry: angular frequency in radians^-1 and phase.
-  vec4 apertureStreakWaves[BLOOM_APERTURE_MAX_SIDES * BLOOM_STREAK_WAVES / 2];
+  // Each exposed side stores the centre and half range of its normal angles, then its length in corner radii.
+  vec4 apertureSides[LENS_APERTURE_MAX_BLADES];
+
+  // Each entry stores angular frequency in radians^-1 and phase for two streak waves.
+  vec4 apertureStreakWaves[LENS_APERTURE_MAX_BLADES * BLOOM_STREAK_WAVES / 2];
 
   BloomKernelSpectralSample spectralSamples[BLOOM_KERNEL_SPECTRAL_SAMPLES];
+
+  // Each colour channel uses its mean diffraction scale in the sun's analytic far field.
+  vec3 channelSigma;
+  uint pad3;
 };
 
 #endif  // BLOOM_H

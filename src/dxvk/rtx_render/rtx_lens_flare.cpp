@@ -57,6 +57,7 @@ namespace dxvk {
       PUSH_CONSTANTS(LensFlareArgs)
 
       BEGIN_PARAMETER()
+        CONSTANT_BUFFER(LENS_FLARE_APERTURE_INPUT)
         STRUCTURED_BUFFER(LENS_FLARE_GHOSTS_INPUT)
         TEXTURE2D(LENS_FLARE_SUN_VISIBILITY_INPUT)
         RW_TEXTURE2D(LENS_FLARE_COLOR_INPUT)
@@ -71,6 +72,7 @@ namespace dxvk {
       SHADER_SOURCE(className, VK_SHADER_STAGE_COMPUTE_BIT, shaderName)          \
       PUSH_CONSTANTS(LensFlareTraceArgs)                                         \
       BEGIN_PARAMETER()                                                          \
+        CONSTANT_BUFFER(LENS_FLARE_APERTURE_INPUT)                               \
         STRUCTURED_BUFFER(LENS_FLARE_TRACE_SURFACES_INPUT)                       \
         STRUCTURED_BUFFER(LENS_FLARE_TRACE_INSTANCES_INPUT)                      \
         RW_STRUCTURED_BUFFER(LENS_FLARE_TRACE_DOMAINS_INPUT_OUTPUT)              \
@@ -93,6 +95,7 @@ namespace dxvk {
       PUSH_CONSTANTS(LensFlareRasterArgs)
 
       BEGIN_PARAMETER()
+        CONSTANT_BUFFER(LENS_FLARE_APERTURE_INPUT)
         STRUCTURED_BUFFER(LENS_FLARE_RASTER_VERTICES_INPUT)
         STRUCTURED_BUFFER(LENS_FLARE_RASTER_INSTANCES_INPUT)
         TEXTURE2D(LENS_FLARE_RASTER_SUN_VISIBILITY_INPUT)
@@ -109,6 +112,7 @@ namespace dxvk {
       PUSH_CONSTANTS(LensFlareRasterArgs)
 
       BEGIN_PARAMETER()
+        CONSTANT_BUFFER(LENS_FLARE_APERTURE_INPUT)
       END_PARAMETER()
 
       INTERFACE_INPUT_SLOTS(0x7FF);
@@ -320,6 +324,9 @@ namespace dxvk {
 
     m_candidateCount = static_cast<uint32_t>(candidates.size());
     m_ghosts.assign(candidates.begin(), candidates.begin() + kept);
+    for (LensSystem::Ghost& ghost : m_ghosts) {
+      m_lensSystem.fitGhostPupil(ghost, m_stopRadius);
+    }
     m_spectralGhosts.assign(m_ghosts.size(), 0);
   }
 
@@ -364,9 +371,11 @@ namespace dxvk {
 
     const RtxSunProbe::State& sun = sunProbe.getState();
 
+    m_drawnGhostCount = 0;
+    m_drawnInstanceCount = 0;
+    m_levelGhostCounts.fill(0);
+
     if (!isEnabled() || !sun.active || !sun.measured || sunProbe.getVisibilityView() == nullptr) {
-      m_drawnGhostCount = 0;
-      m_levelGhostCounts.fill(0);
       return false;
     }
 
@@ -385,12 +394,25 @@ namespace dxvk {
     const double sensorScale = LensAperture::getImageHalfHeightMm(sun.aspectRatio, float(focalLength), sun.tanHalfFovY);
     const double minSensorFromPupil = kMinGhostRadius * sensorScale / m_entrancePupilRadius;
 
-    // The f-number sets the iris's area, so its corners lie further out than the stop radius.
-    const float curvature = LensAperture::getCurvature(float(focalLength / (2.0 * m_entrancePupilRadius)));
-    const double irisCornerRadius = m_stopRadius / double(LensAperture::getShape(curvature).areaRadius);
-    float apertureDistanceJitter;
-    float apertureAngleJitter;
-    LensAperture::getJitter(m_stopRadius, m_lensSystem.getMaxStopRadius(), apertureDistanceJitter, apertureAngleJitter);
+    const float fNumber = float(focalLength / (2.0 * m_entrancePupilRadius));
+    const auto apertureKey = LensAperture::getIrisSettings(fNumber, m_stopRadius, m_lensSystem.getMaxStopRadius());
+    if (m_apertureBuffer == nullptr || !(m_apertureKey == apertureKey)) {
+      const LensIris iris = LensIris::calculate(apertureKey);
+      m_apertureKey = apertureKey;
+      m_apertureAreaRadius = iris.areaRadius;
+      m_apertureReach = iris.aperture.reach;
+      ensureBuffer<LensApertureData>(m_device, m_apertureBuffer, 1,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        VK_ACCESS_UNIFORM_READ_BIT, "Lens flare aperture");
+      ctx.updateBuffer(m_apertureBuffer, 0, sizeof(iris.aperture), &iris.aperture);
+    }
+
+    if (m_apertureReach <= 0.0f) {
+      return false;
+    }
+
+    const double irisCornerRadius = m_stopRadius / double(m_apertureAreaRadius);
 
     // The ghosts are ranked on the whole full frame crop rather than the view, which the game widens with the player's
     // speed, so that the chosen ghosts do not change from frame to frame.
@@ -401,9 +423,12 @@ namespace dxvk {
     const bool selectionThresholdMoved =
       std::abs(m_selectionMinSensorFromPupil - float(selectionMinSensorFromPupil)) > 1e-3f * float(selectionMinSensorFromPupil);
 
-    if (m_selectionVersion != m_lensVersion || selectionThresholdMoved || m_selectionMaxGhosts != maxGhosts()) {
+    // The on-axis pupil fit depends on the physical stop even for changes below the selection threshold.
+    if (m_selectionVersion != m_lensVersion || m_selectionStopRadius != m_stopRadius ||
+        selectionThresholdMoved || m_selectionMaxGhosts != maxGhosts()) {
       selectGhosts(selectionMinSensorFromPupil);
       m_selectionVersion = m_lensVersion;
+      m_selectionStopRadius = m_stopRadius;
       m_selectionMinSensorFromPupil = float(selectionMinSensorFromPupil);
       m_selectionMaxGhosts = maxGhosts();
     }
@@ -445,8 +470,6 @@ namespace dxvk {
     std::array<std::vector<LensFlareTraceInstance>, kRasterLevels> levelInstances;
     std::vector<EntranceDisc> discs;
     std::vector<std::pair<double, size_t>> cuts;
-    m_drawnGhostCount = 0;
-    m_levelGhostCounts.fill(0);
 
     for (const LensSystem::Ghost& ghost : m_ghosts) {
       LensFlareGhost out = {};
@@ -499,7 +522,19 @@ namespace dxvk {
           passHigh = std::min(passHigh, disc.centrePerSlope * rayAngle + disc.radius);
         }
 
-        const double centralHeight = 0.5 * (passLow + passHigh);
+        double centralHeight = 0.5 * (passLow + passHigh);
+        if (!traced && ghost.pupil.radius > 0.0) {
+          // The linear stop image may miss the pupil entirely, leaving the midpoint far outside the lens.
+          // Use the slope from centre to rim of the fitted stop map to sample the coatings on the passing side.
+          const double radius = ghost.pupil.radius;
+          const double slope = toStop.a + ghost.pupil.stopRadial * radius * radius;
+          centralHeight = 0.0;
+          if (std::abs(slope) > 1e-9) {
+            const double x = -toStop.b * rayAngle / slope;
+            const double r = irisCornerRadius / std::abs(slope);
+            centralHeight = 0.5 * (std::clamp(x - r, -radius, radius) + std::clamp(x + r, -radius, radius));
+          }
+        }
         const double incidenceSecond = LensSystem::incidenceAngle(ghost.toSecond[w], centralHeight, rayAngle, m_lensSystem.getRadius(ghost.second));
         const double incidenceFirst = LensSystem::incidenceAngle(ghost.toFirst[w], centralHeight, rayAngle, m_lensSystem.getRadius(ghost.first));
         const double reflectance =
@@ -669,12 +704,40 @@ namespace dxvk {
 
       out.sampleCount = singleSample ? 1u : LENS_FLARE_WAVELENGTHS;
       spread = std::max(singleSample ? 0.0 : spread, sunBlur);
-      out.edgeSpread = float(spread);
       const double edgeMm = std::max(pixelMm, spread);
+
+      const bool pupilLimited = ghost.pupil.radius > 0.0;
+      out.irisBlur = 1e-4f;
+      if (pupilLimited) {
+        referenceHeight = 0.0;
+        discs.clear();
+        // At a fixed pixel the sun can sweep across a blade even when the pupil hardly moves. Differentiate the
+        // stop position with respect to source slope while holding the paraxial sensor position fixed.
+        const RayTransferMatrix& stop = ghost.toStop[kMiddle];
+        const double motion = stop.b - stop.a * ghost.toSensor[kMiddle].b / middleSensorFromPupil;
+        out.irisBlur = std::max(out.irisBlur, float(std::abs(motion) * sunDiameter * edgeSoftness() / irisCornerRadius));
+      }
+
+      std::array<LensSystem::GhostMap, LENS_FLARE_WAVELENGTHS> maps;
+      float survival = float(m_lensSystem.mapGhost(ghost, rayAngle, referenceHeight, referenceHalfWidth, irisCornerRadius, maps));
+      if (survival <= 0.0f || !slopesPass) {
+        continue;
+      }
+
+      // Keep a focused ghost finite about its fitted centre. Its radiance follows the area after this limit.
+      for (LensSystem::GhostMap& map : maps) {
+        map.scaleX = std::copysign(std::max(std::abs(map.scaleX), minSensorFromPupil), map.scaleX);
+        map.scaleY = std::copysign(std::max(std::abs(map.scaleY), minSensorFromPupil), map.scaleY);
+      }
+
+      // Let the last sliver of a vignetted ghost go dark as the two blurred edges meet.
+      if (!pupilLimited) {
+        survival *= float(std::min(1.0, 2.0 * referenceHalfWidth * std::abs(maps[kMiddle].scaleX) / edgeMm));
+      }
 
       // The apertures whose discs cut some wavelength's iris image on the entrance plane within the edges' blend, the
       // deepest cuts first. A disc that misses every wavelength's iris image leaves nothing to draw.
-      bool passes = slopesPass;
+      bool passes = true;
       cuts.clear();
 
       for (size_t k = 0; k < discs.size() && passes; k++) {
@@ -682,11 +745,12 @@ namespace dxvk {
         double depth = std::numeric_limits<double>::max();
         bool misses = true;
 
-        for (uint32_t w = 0; w < LENS_FLARE_WAVELENGTHS; w++) {
+        for (uint32_t sample = 0; sample < out.sampleCount; sample++) {
+          const uint32_t w = singleSample ? kMiddle : sample;
           const RayTransferMatrix& toStop = ghost.toStop[w];
-          const double irisRadius = irisCornerRadius / std::abs(toStop.a);
+          const double irisRadius = irisCornerRadius * m_apertureReach / std::abs(toStop.a);
           const double offset = std::abs(centre + toStop.b * rayAngle / toStop.a);
-          const double blend = 0.5 * edgeMm / std::max(std::abs(ghost.toSensor[w].a), minSensorFromPupil);
+          const double blend = edgeMm / std::sqrt(std::abs(maps[w].scaleX * maps[w].scaleY));
           depth = std::min(depth, discs[k].radius - offset - irisRadius - blend);
           misses = misses && offset - irisRadius >= discs[k].radius + blend;
         }
@@ -702,25 +766,6 @@ namespace dxvk {
         continue;
       }
 
-      // What passes is found on the entrance plane paraxially, and its rays' landing on the sensor fitted to the ghost's
-      // real rays about the middle of it, which carries its aberrations near there. The ghost fades out as those rays
-      // near being lost, as the real lens loses its light. A ghost focused near the sensor would be a point of
-      // unbounded radiance, so each axis keeps at least minSensorFromPupil of magnification about where the middle ray
-      // lands, as the paraxial ghosts do.
-      std::array<LensSystem::GhostMap, LENS_FLARE_WAVELENGTHS> maps;
-      const float survival = float(m_lensSystem.mapGhost(ghost, rayAngle, referenceHeight, referenceHalfWidth, maps));
-
-      if (survival <= 0.0f) {
-        continue;
-      }
-
-      for (LensSystem::GhostMap& map : maps) {
-        const double landing = map.scaleX * referenceHeight + map.offset;
-        map.scaleX = std::abs(map.scaleX) < minSensorFromPupil ? std::copysign(minSensorFromPupil, map.scaleX) : map.scaleX;
-        map.scaleY = std::abs(map.scaleY) < minSensorFromPupil ? std::copysign(minSensorFromPupil, map.scaleY) : map.scaleY;
-        map.offset = landing - map.scaleX * referenceHeight;
-      }
-
       std::sort(cuts.begin(), cuts.end());
       out.passDiscCount = static_cast<uint32_t>(std::min<size_t>(cuts.size(), LENS_FLARE_PASS_DISCS));
 
@@ -728,17 +773,63 @@ namespace dxvk {
         const EntranceDisc& disc = discs[cuts[k].second];
         out.passDiscs[k] = vec2(float(disc.centrePerSlope * rayAngle), float(disc.radius));
       }
+      if (pupilLimited) {
+        out.passDiscCount = 1;
+        out.passDiscs[0] = vec2(0.0f, float(ghost.pupil.radius));
+      }
 
+      double boundRadius = 0.0;
+      double boundX = 0.0;
+      double boundY = 0.0;
+      const double boundCenter = maps[kMiddle].sensorCenter;
       for (uint32_t k = 0; k < out.sampleCount; k++) {
         const uint32_t w = singleSample ? kMiddle : k;
         const LensSystem::GhostMap& map = maps[w];
         const double areaScale = std::abs(map.scaleX * map.scaleY);
         LensFlareGhostSample& sample = out.samples[k];
         sample.entranceFromSensor = vec2(float(1.0 / map.scaleX), float(1.0 / map.scaleY));
-        sample.sensorOffset = float(map.offset);
-        sample.entrancePerSensor = float(1.0 / std::sqrt(areaScale));
+        sample.sensorCenter = float(map.sensorCenter);
+        sample.entranceCenter = float(referenceHeight);
+        sample.edgeOnEntrance = float(edgeMm / std::sqrt(areaScale));
         sample.stopFromEntrance = float(ghost.toStop[w].a);
+        sample.stopRadial = float(ghost.pupil.stopRadial);
         sample.stopOffset = float(ghost.toStop[w].b * rayAngle);
+
+        // Intersect the discs' meridian intervals before expanding the footprint. A clipped sliver can be much
+        // narrower than any one disc, especially on ghosts stretched towards the edge of the frame.
+        const double blend = 0.5 * sample.edgeOnEntrance;
+        const double irisCenter = -ghost.toStop[w].b * rayAngle / ghost.toStop[w].a;
+        const double irisRadius = irisCornerRadius * m_apertureReach / std::abs(ghost.toStop[w].a);
+        double low = -std::numeric_limits<double>::max();
+        double high = std::numeric_limits<double>::max();
+        double reach = std::numeric_limits<double>::max();
+        double extentY = std::numeric_limits<double>::max();
+        const auto intersect = [&](double center, double radius) {
+          const double dx = center - referenceHeight;
+          radius += blend;
+          low = std::max(low, dx - radius);
+          high = std::min(high, dx + radius);
+          reach = std::min(reach, std::abs(dx) + radius);
+          extentY = std::min(extentY, radius);
+        };
+        if (!pupilLimited) {
+          intersect(irisCenter, irisRadius);
+        }
+        for (uint32_t j = 0; j < out.passDiscCount; j++) {
+          intersect(out.passDiscs[j].x, out.passDiscs[j].y);
+        }
+
+        // Limit the rim's expansion to twice the linear fit so the inverse stays regular throughout the bound.
+        const double extentX = std::max(std::abs(low), std::abs(high));
+        reach = std::min(reach, std::hypot(extentX, extentY));
+        const double radial = std::min(map.radial, 0.75 / (reach * reach));
+        sample.radial = float(radial);
+        const double expansion = 1.0 / std::sqrt(1.0 - radial * reach * reach);
+        const double offset = std::abs(map.sensorCenter - boundCenter);
+        const double scale = std::max(std::abs(map.scaleX), std::abs(map.scaleY));
+        boundRadius = std::max(boundRadius, offset + expansion * scale * reach);
+        boundX = std::max(boundX, offset + expansion * std::abs(map.scaleX) * extentX);
+        boundY = std::max(boundY, expansion * std::abs(map.scaleY) * extentY);
 
         // The ghost's irradiance on the sensor, reflectance * E over its area magnification, as the radiance that would
         // produce it through the main path. A single sample carries the whole spectrum.
@@ -753,37 +844,9 @@ namespace dxvk {
         sample.radiance = radiance * (fade * survival);
       }
 
-      // The bound is one circle around every wavelength's smallest of its iris image's and cutting discs' images, grown
-      // by the edges' blend and a couple of pixels. The images lie in the meridian's frame, turned into aspect corrected
-      // NDC, in which the sensor's image is inverted.
-      const auto screenBound = [&](uint32_t w) {
-        const LensSystem::GhostMap& map = maps[w];
-        const RayTransferMatrix& toStop = ghost.toStop[w];
-        const double scale = std::max(std::abs(map.scaleX), std::abs(map.scaleY));
-        double centre = map.offset - map.scaleX * toStop.b * rayAngle / toStop.a;
-        double radius = scale * irisCornerRadius / std::abs(toStop.a);
-
-        for (uint32_t k = 0; k < out.passDiscCount; k++) {
-          const EntranceDisc& disc = discs[cuts[k].second];
-
-          if (scale * disc.radius < radius) {
-            centre = map.scaleX * disc.centrePerSlope * rayAngle + map.offset;
-            radius = scale * disc.radius;
-          }
-        }
-
-        return Circle { -centre * meridian.x / sensorScale, -centre * meridian.y / sensorScale, radius / sensorScale };
-      };
-      const Circle center = screenBound(kMiddle);
-      double boundRadius = 0.0;
-
-      for (uint32_t w = 0; w < LENS_FLARE_WAVELENGTHS; w++) {
-        const Circle circle = screenBound(w);
-        boundRadius = std::max(boundRadius, std::hypot(circle.x - center.x, circle.y - center.y) + circle.radius);
-      }
-
-      out.boundCenter = vec2(float(center.x), float(center.y));
-      out.boundRadius = float(boundRadius + (2.0 * pixelMm + spread) / sensorScale);
+      out.boundCenter = vec2(float(-boundCenter * meridian.x / sensorScale), float(-boundCenter * meridian.y / sensorScale));
+      out.boundRadius = float((boundRadius + 2.0 * pixelMm) / sensorScale);
+      out.halfExtent = vec2(float((boundX + 2.0 * pixelMm) / sensorScale), float((boundY + 2.0 * pixelMm) / sensorScale));
 
       m_drawnGhostCount++;
       fastGhosts.push_back(out);
@@ -831,11 +894,6 @@ namespace dxvk {
       traceArgs.pixelMm = float(pixelMm);
       traceArgs.sunRadius = float(0.5 * sunDiameter);
       traceArgs.edgeSoftness = edgeSoftness();
-      traceArgs.apertureBlades = LensAperture::getBladeCount();
-      traceArgs.apertureCurvature = curvature;
-      traceArgs.apertureRotation = LensAperture::getRotationRadians();
-      traceArgs.apertureDistanceJitter = apertureDistanceJitter;
-      traceArgs.apertureAngleJitter = apertureAngleJitter;
 
       const auto& wavelengths = m_lensSystem.getWavelengths();
 
@@ -849,12 +907,6 @@ namespace dxvk {
       rasterArgs.gridSize = traceArgs.gridSize;
       rasterArgs.pixelMm = float(pixelMm);
       rasterArgs.sourceRadiance = sourceIlluminance * float(focalLength * focalLength / pupilArea);
-      rasterArgs.apertureBlades = LensAperture::getBladeCount();
-      rasterArgs.apertureCurvature = curvature;
-      rasterArgs.apertureRotation = LensAperture::getRotationRadians();
-      rasterArgs.apertureDistanceJitter = apertureDistanceJitter;
-      rasterArgs.apertureAngleJitter = apertureAngleJitter;
-      rasterArgs.apertureCornerReach = LensAperture::getSides(curvature, apertureDistanceJitter, apertureAngleJitter).cornerReach;
       rasterArgs.imageSize = Vector2(float(extent.width), float(extent.height));
 
       assert(!readIntermediate);
@@ -865,17 +917,12 @@ namespace dxvk {
     LensFlareArgs args = {};
     args.imageSize = { extent.width, extent.height };
     args.invImageSize = { 1.0f / float(extent.width), 1.0f / float(extent.height) };
-    args.sunRayAngle = { float(rayAngleX), float(rayAngleY) };
+    args.meridian = meridian;
     args.sensorScale = float(sensorScale);
     args.aspectRatio = sun.aspectRatio;
     args.sourceIlluminance = sourceIlluminance;
     args.ghostCount = static_cast<uint32_t>(fastGhosts.size());
     args.stopRadius = float(irisCornerRadius);
-    args.apertureBlades = LensAperture::getBladeCount();
-    args.apertureCurvature = curvature;
-    args.apertureRotation = LensAperture::getRotationRadians();
-    args.apertureDistanceJitter = apertureDistanceJitter;
-    args.apertureAngleJitter = apertureAngleJitter;
     args.debugView = static_cast<uint32_t>(debugView());
     args.separateInput = readIntermediate ? 1u : 0u;
 
@@ -896,6 +943,7 @@ namespace dxvk {
 
     ctx.setPushConstantBank(DxvkPushConstantBank::RTX);
     ctx.pushConstants(0, sizeof(args), &args);
+    ctx.bindResourceBuffer(LENS_FLARE_APERTURE_INPUT, DxvkBufferSlice(m_apertureBuffer));
     ctx.bindResourceBuffer(LENS_FLARE_GHOSTS_INPUT, DxvkBufferSlice(m_ghostBuffer, 0, m_ghostBuffer->info().size));
     ctx.bindResourceView(LENS_FLARE_SUN_VISIBILITY_INPUT, sunProbe.getVisibilityView(), nullptr);
     ctx.bindResourceView(LENS_FLARE_COLOR_INPUT, input.view, nullptr);
@@ -949,6 +997,7 @@ namespace dxvk {
       ScopedGpuProfileZone(&ctx, "Lens Flare Trace");
       ctx.setPushConstantBank(DxvkPushConstantBank::RTX);
       ctx.pushConstants(0, sizeof(traceArgs), &traceArgs);
+      ctx.bindResourceBuffer(LENS_FLARE_APERTURE_INPUT, DxvkBufferSlice(m_apertureBuffer));
       ctx.bindResourceBuffer(LENS_FLARE_TRACE_SURFACES_INPUT, DxvkBufferSlice(m_surfaceBuffer));
       ctx.bindResourceBuffer(LENS_FLARE_TRACE_INSTANCES_INPUT, DxvkBufferSlice(m_instanceBuffer));
       ctx.bindResourceBuffer(LENS_FLARE_TRACE_DOMAINS_INPUT_OUTPUT, DxvkBufferSlice(m_domainBuffer));
@@ -997,6 +1046,7 @@ namespace dxvk {
 
     const DxvkContextState stateCopy = state;
 
+    ctx.bindResourceBuffer(LENS_FLARE_APERTURE_INPUT, DxvkBufferSlice(m_apertureBuffer));
     ctx.bindResourceBuffer(LENS_FLARE_RASTER_VERTICES_INPUT, DxvkBufferSlice(m_vertexBuffer));
     ctx.bindResourceBuffer(LENS_FLARE_RASTER_INSTANCES_INPUT, DxvkBufferSlice(m_instanceBuffer));
     ctx.bindResourceView(LENS_FLARE_RASTER_SUN_VISIBILITY_INPUT, sunProbe.getVisibilityView(), nullptr);
@@ -1069,6 +1119,7 @@ namespace dxvk {
     RemixGui::DragFloat("Intensity##lensFlare", &intensityObject(), 0.05f, 0.0f, 1000.0f, "%.2f");
     RemixGui::SetTooltipToLastWidgetOnHover("Scale on the ghosts' physically derived brightness. 1 = physical.");
     qualityCombo.getKey(&qualityObject());
+    RemixGui::SetTooltipToLastWidgetOnHover("Fast fits each ghost to a few rays. Ray Traced follows a grid of rays through the lens to resolve\ncaustics, rims and vignetting.");
     RemixGui::SliderInt("Ghosts##lensFlare", &maxGhostsObject(), 1, LENS_FLARE_MAX_GHOSTS);
 
     if (quality() == LensFlareQuality::RayTraced) {

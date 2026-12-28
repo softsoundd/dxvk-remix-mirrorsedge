@@ -89,14 +89,19 @@ float edgeStreaks(uint side, float fromCentre, float blur)
 // tent of the same variance. The channels share each side's streaks.
 vec3 diffractionFarFieldChannels(float radius, float angle, vec3 sigma, float spreadVariance)
 {
-  if (kernelArgs.apertureBlades == 0)
+  if (kernelArgs.apertureArea <= 0.0f)
+  {
+    return vec3(0.0f);
+  }
+
+  if (kernelArgs.iris.count == 0)
   {
     return 2.0f * sigma / (4.0f * pi * pi * pi * radius * radius * radius);
   }
 
   vec3 sum = vec3(0.0f);
 
-  for (uint side = 0; side < kernelArgs.apertureBlades; side++)
+  for (uint side = 0; side < kernelArgs.iris.count; side++)
   {
     const vec4 sideArgs = kernelArgs.apertureSides[side];
     const float halfRange = sideArgs.y;
@@ -149,20 +154,6 @@ vec3 diffractionFarFieldSpectral(float radius, float angle, float spreadVariance
   }
 
   return result;
-}
-
-// The far field of each colour channel at the channel's mean pattern scale. The far field's light grows linearly with
-// the scale, so this matches diffractionFarFieldSpectral but for the spikes' slight widening with the wavelength.
-vec3 diffractionFarFieldChannels(float radius, float angle, float spreadVariance)
-{
-  vec3 sigma = vec3(0.0f);
-
-  for (uint i = 0; i < BLOOM_KERNEL_SPECTRAL_SAMPLES; i++)
-  {
-    sigma += kernelArgs.spectralSamples[i].weight * (kernelArgs.sigmaTexels / kernelArgs.spectralSamples[i].scale);
-  }
-
-  return diffractionFarFieldChannels(radius, angle, sigma, spreadVariance);
 }
 
 // The veil's density in mm^-2 on the sensor. The table's last entry is zero, so it ramps out.

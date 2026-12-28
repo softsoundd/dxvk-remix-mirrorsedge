@@ -22,9 +22,9 @@
 #pragma once
 
 #include <cstdint>
-#include <vector>
 
 #include "rtx_option.h"
+#include "rtx_lens_iris.h"
 #include "rtx_lens_system.h"
 
 namespace dxvk {
@@ -54,10 +54,10 @@ namespace dxvk {
                     "aperture.",
                     args.minValue = 1.0f, args.maxValue = 32.0f);
     RTX_OPTION_ARGS("rtx.lens", int, apertureBlades, 6,
-                    "Number of blades of the camera's iris, 3 to 16. Below 3 the iris is circular. An iris of N blades diffracts\n"
-                    "N spikes when N is even and 2N when it is odd. Shapes the convolution bloom's diffraction kernel and the\n"
-                    "lens flare's ghosts.",
-                    args.minValue = 0, args.maxValue = 16);
+                    "Number of iris blades, 3 to 16. Below 3 the iris is circular. A regular iris with straight blades gives one\n"
+                    "diffraction spike per blade for even counts and two for odd counts. Only exposed edges contribute to the\n"
+                    "starburst and shape the lens flare's ghosts.",
+                    args.minValue = 0, args.maxValue = LENS_APERTURE_MAX_BLADES);
     RTX_OPTION_ARGS("rtx.lens", float, apertureCircularFNumber, 2.8f,
                     "f-number down to which the curved iris blades form a circle. Stopped down past it they leave a polygon with\n"
                     "arcs for sides, which straighten as the iris closes and bring out the starburst. 0 for straight blades.",
@@ -89,23 +89,13 @@ namespace dxvk {
                     "lens, 2-6% for a single coated one and 10% or more uncoated (Kondo et al., JCII, 1981).",
                     args.minValue = 0.0f, args.maxValue = 0.5f);
     RTX_OPTION_ARGS("rtx.lens", float, apertureBladeTolerance, 0.01f,
-                    "Placement tolerance of the camera's iris blades, RMS, as a share of the iris's widest opening radius. The\n"
-                    "iris grows less regular as it closes, so its spikes and the ghosts' polygons vary slightly. 0 for a perfect\n"
-                    "iris.",
+                    "RMS placement error of the blades as a fraction of the widest opening's radius. As the iris closes, some\n"
+                    "blades can disappear behind their neighbours. Set to 0 for a regular iris.",
                     args.minValue = 0.0f, args.maxValue = 0.1f);
     RTX_OPTION_ARGS("rtx.lens", float, apertureEdgeRoughness, 0.5f,
                     "RMS contrast of the streaks the iris blades' rough edges leave along the diffraction spikes. The sun's disc\n"
                     "blurs them away near the sun. 0 for perfectly smooth blades.",
                     args.minValue = 0.0f, args.maxValue = 2.0f);
-
-    // The regular iris in units of its corner radius.
-    struct Shape {
-      bool circular = true;
-      float area = 0.0f;
-      // Radius of the circle of the same area. The f-number sets the iris's area, so this is the f-number's radius
-      // and the corners lie 1 / areaRadius of it out.
-      float areaRadius = 1.0f;
-    };
 
     // Returns the blade count the shaders use, 0 for a circular iris.
     static uint32_t getBladeCount() {
@@ -113,42 +103,12 @@ namespace dxvk {
       return blades >= 3 ? static_cast<uint32_t>(blades) : 0u;
     }
 
-    static float getRotationRadians() {
-      return apertureRotation() * (3.14159265358979323846f / 180.0f);
-    }
-
     static bool isEye() {
       return observer() == LensObserver::Eye;
     }
 
-    // The iris's inradius over its blades' arc radius at the given f-number: 0 for straight sides, 1 for a circle.
-    static float getCurvature(float fNumber);
-
-    static Shape getShape(float curvature);
-
-    // A side of the iris with its blades off their regular places, in units of the regular iris's corner radius.
-    struct Side {
-      // The middle of the directions the side's normals turn through, and half their range, in radians.
-      float centerAngle = 0.0f;
-      float halfRange = 0.0f;
-      float length = 0.0f;
-    };
-
-    struct Sides {
-      std::vector<Side> sides;
-      float area = 0.0f;
-      // Distance from the centre of the farthest corner.
-      float cornerReach = 1.0f;
-    };
-
-    // The RMS spreads of the blades' sides at an opening of stopRadius against the widest, maxStopRadius: their distances
-    // from the centre in units of the inradius, and their normals' angles in radians. The misplacement is fixed in mm,
-    // so it grows against the opening as the iris closes.
-    static void getJitter(double stopRadius, double maxStopRadius, float& distanceJitter, float& angleJitter);
-
-    // The iris's sides with its blades off their regular places, as lensApertureSignedDistance in
-    // rtx/utility/lens_aperture.slangh draws it. None for a circular iris.
-    static Sides getSides(float curvature, float distanceJitter, float angleJitter);
+    // Use the effective f-number and physical stop radius after allowing for the lens's clear apertures.
+    static LensIris::Settings getIrisSettings(float fNumber, double stopRadius, double maxStopRadius);
 
     // One of the waves that make up the streaks a blade's rough edge leaves across its spike, fixed for the blade: its
     // angular frequency in radians^-1, for a period between the given ones in degrees spread evenly on a log scale,

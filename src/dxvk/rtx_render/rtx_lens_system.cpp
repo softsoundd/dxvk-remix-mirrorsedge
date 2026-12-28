@@ -612,10 +612,10 @@ namespace dxvk {
     return ghosts;
   }
 
-  double LensSystem::traceRay(const Ghost& ghost, uint32_t wavelength, double x, double y, double rayAngle, double sensor[2]) const {
-    const double angle = std::atan(rayAngle);
-    double direction[3] = { std::sin(angle), 0.0, std::cos(angle) };
-    double origin[3] = { x - direction[0] * kEntranceDistanceMm / direction[2], y, -kEntranceDistanceMm };
+  double LensSystem::traceRay(const Ghost& ghost, uint32_t wavelength, double x, double y, double rayAngle, GhostRay& ray) const {
+    const double invLength = 1.0 / std::sqrt(1.0 + rayAngle * rayAngle);
+    double direction[3] = { rayAngle * invLength, 0.0, invLength };
+    double origin[3] = { x - rayAngle * kEntranceDistanceMm, y, -kEntranceDistanceMm };
     double normal[3];
     double margin = 1.0;
     bool crossedStop = false;
@@ -670,7 +670,12 @@ namespace dxvk {
         margin = std::min(margin, (getClearRadius(k) - std::sqrt(origin[0] * origin[0] + origin[1] * origin[1])) / kClipMarginMm);
       }
 
-      crossedStop = crossedStop || k == m_stopIndex;
+      if (k == m_stopIndex) {
+        ray.stopX = origin[0];
+        ray.stopY = origin[1];
+        crossedStop = true;
+      }
+
       return margin >= 0.0;
     };
 
@@ -733,47 +738,167 @@ namespace dxvk {
       return -1.0;
     }
 
-    sensor[0] = origin[0];
-    sensor[1] = origin[1];
+    ray.sensorX = origin[0];
+    ray.sensorY = origin[1];
     return margin;
   }
 
-  double LensSystem::mapGhost(const Ghost& ghost, double rayAngle, double height, double halfWidth,
+  void LensSystem::fitGhostPupil(Ghost& ghost, double stopRadius) const {
+    constexpr uint32_t kReference = LENS_FLARE_WAVELENGTHS / 2;
+    const double stopScale = ghost.toStop[kReference].a;
+    ghost.pupil = {};
+    if (ghost.second >= m_stopIndex || std::abs(stopScale) * ghost.apertureLimit >= stopRadius) {
+      return;
+    }
+
+    // Near a pupil focus the radial term can reverse the direction in which rays cross the stop.
+    // Locate the actual clear aperture once at selection time, to within 1/4096 of the front radius.
+    GhostRay rim = {};
+    double low = 0.0;
+    double high = m_frontRadius;
+    for (uint32_t i = 0; i < 12; i++) {
+      const double radius = 0.5 * (low + high);
+      GhostRay ray;
+      if (traceRay(ghost, kReference, 0.0, radius, 0.0, ray) > 0.0) {
+        low = radius;
+        rim = ray;
+      } else {
+        high = radius;
+      }
+    }
+
+    const double sensorScale = ghost.toSensor[kReference].a;
+    if (sensorScale * rim.sensorY > 0.0) {
+      const double ratio = sensorScale * low / rim.sensorY;
+      ghost.pupil.radius = low;
+      ghost.pupil.stopRadial = (rim.stopY / low - stopScale) / (low * low);
+      ghost.pupil.sensorRadial = std::max(1.0 - ratio * ratio, 0.0) / (low * low);
+    }
+  }
+
+  double LensSystem::mapGhost(const Ghost& ghost, double rayAngle, double height, double halfWidth, double irisRadius,
                               std::array<GhostMap, LENS_FLARE_WAVELENGTHS>& maps) const {
     constexpr uint32_t kReference = LENS_FLARE_WAVELENGTHS / 2;
-    const RayTransferMatrix& referenceToSensor = ghost.toSensor[kReference];
+    const RayTransferMatrix& reference = ghost.toSensor[kReference];
+    const auto survival = [](double margin) {
+      const double t = std::clamp(margin / kFadeMarginWidth, 0.0, 1.0);
+      return t * t * (3.0 - 2.0 * t);
+    };
 
-    // Central differences along the meridian, a quarter of the half width of what passes either side of its middle.
-    // Across it, the lens's mirror symmetry about the meridian puts the central ray's sensor point on it, so one ray
-    // suffices. Where those rays are lost, the maps stay paraxial about the axis.
+    GhostRay center;
+    if (ghost.pupil.radius > 0.0) {
+      const double central = survival(traceRay(ghost, kReference, 0.0, 0.0, rayAngle, center));
+      double passed = central;
+      if (central < 1.0) {
+        // When the middle ray misses a clear aperture, the rim bending back through the iris can still be visible.
+        // Ease the sensor offset back to the paraxial one as the central ray is lost.
+        const auto& stop = ghost.toStop[kReference];
+        const double r = ghost.pupil.radius;
+        const double scale = stop.a + ghost.pupil.stopRadial * r * r;
+        const double x = std::copysign(r, -stop.b * scale);
+        GhostRay rim;
+        passed = std::max(passed, survival(traceRay(ghost, kReference, x, 0.0, rayAngle, rim)));
+      }
+      if (passed <= 0.0) {
+        return 0.0;
+      }
+      const double correction = central > 0.0 ? central * (center.sensorX - reference.b * rayAngle) : 0.0;
+      for (uint32_t w = 0; w < LENS_FLARE_WAVELENGTHS; w++) {
+        maps[w].scaleX = ghost.toSensor[w].a;
+        maps[w].scaleY = ghost.toSensor[w].a;
+        maps[w].sensorCenter = ghost.toSensor[w].b * rayAngle + correction;
+        maps[w].radial = ghost.pupil.sensorRadial;
+      }
+      return passed;
+    }
+
+    if (halfWidth <= 0.0) {
+      return 0.0;
+    }
+
+    GhostRay right;
+    GhostRay left;
+    GhostRay across;
     const double step = std::max(0.25 * halfWidth, 1e-3);
-    double sensor[4][2];
     const double margin = std::min({
-      traceRay(ghost, kReference, height, 0.0, rayAngle, sensor[0]),
-      traceRay(ghost, kReference, height + step, 0.0, rayAngle, sensor[1]),
-      traceRay(ghost, kReference, height - step, 0.0, rayAngle, sensor[2]),
-      traceRay(ghost, kReference, height, step, rayAngle, sensor[3]),
+      traceRay(ghost, kReference, height, 0.0, rayAngle, center),
+      traceRay(ghost, kReference, height + step, 0.0, rayAngle, right),
+      traceRay(ghost, kReference, height - step, 0.0, rayAngle, left),
+      traceRay(ghost, kReference, height, step, rayAngle, across),
     });
-    GhostMap reference;
-    reference.scaleX = referenceToSensor.a;
-    reference.scaleY = referenceToSensor.a;
-    reference.offset = referenceToSensor.b * rayAngle;
 
-    if (margin > 0.0) {
-      reference.scaleX = (sensor[1][0] - sensor[2][0]) / (2.0 * step);
-      reference.scaleY = sensor[3][1] / step;
-      reference.offset = sensor[0][0] - reference.scaleX * height;
+    if (margin <= 0.0) {
+      return 0.0;
+    }
+
+    // Fit the stop coordinate along the meridian as s(0) + slope * x / (1 - bend * x).
+    // Its inverse finds how far each side of the iris actually lets the bundle reach.
+    double shift = 0.0;
+    double width = halfWidth;
+    double halfHeight = halfWidth;
+    double depth = halfHeight;
+    double gain = 1.0;
+    const double stopScale = std::abs(ghost.toStop[kReference].a);
+    const double stopSlope = (right.stopX - left.stopX) / (2.0 * step);
+    const double stopAcross = std::abs(across.stopY / step);
+    if (ghost.second < m_stopIndex && std::abs(stopSlope) > 1e-9 && stopAcross > 1e-9) {
+      // The real stop image can drift outside the paraxial overlap. Estimate its centre before clipping its width.
+      const double radius = irisRadius / stopScale;
+      const double bend = (0.5 * (right.stopX + left.stopX) - center.stopX) / (step * step * stopSlope);
+      const auto edge = [&](double side) {
+        const double distance = (side * std::copysign(irisRadius, stopSlope) - center.stopX) / stopSlope;
+        return std::clamp(distance / std::max(1.0 + bend * distance, 1e-6), -radius, radius);
+      };
+      const double low = edge(-1.0);
+      const double high = edge(1.0);
+      shift = 0.5 * (high + low);
+      width = std::min(halfWidth, 0.5 * (high - low));
+
+      // Estimate each bundle's depth by the geometric mean of its clipped width and its transverse radius.
+      halfHeight = std::sqrt(halfWidth * radius);
+      depth = std::min(halfHeight, std::sqrt(width * irisRadius / stopAcross));
+      gain = 1.0 / std::max(1.0 - bend * shift, 1.0);
+    }
+
+    // The same denominator describes the sensor's curvature near the stop. Mirror symmetry leaves the quadratic
+    // terms (b x² + c y², 2 c xy) of coma. Expand about the middle of the surviving bundle.
+    const double slopeX = (right.sensorX - left.sensorX) / (2.0 * step);
+    const double slopeY = across.sensorY / step;
+    const double b = (0.5 * (right.sensorX + left.sensorX) - center.sensorX) / (step * step);
+    const double c = (across.sensorX - center.sensorX) / (step * step);
+    const double xx = b * width * width * gain * gain * gain;
+    const double yy = c * depth * depth * gain;
+    const double xy = 2.0 * c * width * depth * gain * gain;
+
+    // Match the centroid and variances of a uniform disc. The quadratic terms still spread the light where a
+    // first derivative vanishes at a fold. Keep the orientation of the iris stable through the fold.
+    const double varianceX = 0.25 * (xx * xx + yy * yy) - xx * yy / 6.0;
+    const double varianceY = xy * xy / 6.0;
+    const double landing = center.sensorX + shift * (slopeX + b * shift * gain) + 0.25 * (xx + yy);
+
+    // The transverse rim measures radial expansion independently of the shift along the meridian.
+    GhostRay rim;
+    const double rimMargin = traceRay(ghost, kReference, height, halfWidth, rayAngle, rim);
+    double radial = 0.0;
+    if (rimMargin > 0.0 && rim.sensorY * slopeY > 0.0) {
+      // As the central scale goes through zero, let the disc moments carry the fold.
+      const double linear = slopeY * halfWidth;
+      const double ratio = linear / rim.sensorY;
+      const double weight = linear * linear / (linear * linear + varianceY);
+      radial = survival(rimMargin) * weight * std::max(1.0 - ratio * ratio, 0.0) / (halfWidth * halfWidth);
     }
 
     for (uint32_t w = 0; w < LENS_FLARE_WAVELENGTHS; w++) {
-      const double scale = ghost.toSensor[w].a - referenceToSensor.a;
-      maps[w].scaleX = reference.scaleX + scale;
-      maps[w].scaleY = reference.scaleY + scale;
-      maps[w].offset = reference.offset + (ghost.toSensor[w].b - referenceToSensor.b) * rayAngle;
+      const double scale = ghost.toSensor[w].a - reference.a;
+      const double x = width * (slopeX + scale + b * shift * (1.0 + gain) * gain);
+      const double y = depth * (slopeY + scale + 2.0 * c * shift * gain);
+      maps[w].scaleX = std::copysign(std::sqrt(x * x + varianceX) / halfWidth, ghost.toSensor[w].a);
+      maps[w].scaleY = std::copysign(std::sqrt(y * y + varianceY) / halfHeight, ghost.toSensor[w].a);
+      maps[w].sensorCenter = landing + scale * (height + shift) + (ghost.toSensor[w].b - reference.b) * rayAngle;
+      maps[w].radial = radial;
     }
 
-    const double survival = std::clamp(margin / kFadeMarginWidth, 0.0, 1.0);
-    return survival * survival * (3.0 - 2.0 * survival);
+    return survival(margin) * width * depth / (halfWidth * halfHeight);
   }
 
   LensSystem::Veil LensSystem::computeVeil(const std::vector<Ghost>& ghosts, double stopRadius, double imageHalfHeightMm,

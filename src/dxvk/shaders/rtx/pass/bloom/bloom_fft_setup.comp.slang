@@ -36,37 +36,43 @@ RWTexture2D<float4> OutSpectrum;
 layout(push_constant)
 ConstantBuffer<BloomFftSetupArgs> cb;
 
-static const int kMaxFilterRadius = 16;
-
-// Resamples the image at center (in pixel index space, so integer coordinates are pixel centres) with a tent one
-// buffer texel wide. Its weights over the buffer sum to one at every phase, so a small bright source keeps its
-// energy and its position as it moves across the texels, which keeps its glow from pulsing. Taps off the image or
-// not finite carry no weight.
-vec3 tentResample(vec2 center, float footprint)
+// Integrate a unit tent up to a pixel edge measured in buffer texels from the tent's centre.
+float tentIntegral(float edge)
 {
-  const int radius = min(int(ceil(footprint)), kMaxFilterRadius);
-  const vec2 centerFloor = floor(center);
+  const float height = max(1.0f - abs(edge), 0.0f);
+  const float tail = 0.5f * height * height;
+  return edge < 0.0f ? tail : 1.0f - tail;
+}
+
+// Integrate the tent across each source pixel. Adjacent tents sum to one everywhere, so each pixel keeps its
+// energy and centroid even at fractional scales. The image extends with black into the buffer's padding.
+vec3 tentResample(vec2 center, float pixelsPerTexel)
+{
+  const int2 first = max(int2(floor(center - pixelsPerTexel)), int2(cb.imageInset));
+  const int2 end = min(int2(ceil(center + pixelsPerTexel)), int2(cb.imageSize - cb.imageInset));
+
+  if (any(first >= end))
+  {
+    return vec3(0.0f);
+  }
 
   vec3 sum = vec3(0.0f);
-  float weightSum = 0.0f;
+  const float left = tentIntegral((float(first.x) - center.x) * cb.texelsPerPixel);
+  float top = tentIntegral((float(first.y) - center.y) * cb.texelsPerPixel);
 
-  for (int y = -radius; y <= radius; y++)
+  for (int y = first.y; y < end.y; y++)
   {
-    const float sourceY = centerFloor.y + float(y);
-    const float weightY = max(1.0f - abs(sourceY - center.y) / footprint, 0.0f);
+    const float bottom = tentIntegral((float(y + 1) - center.y) * cb.texelsPerPixel);
+    const float weightY = bottom - top;
+    top = bottom;
+    float previous = left;
 
-    for (int x = -radius; x <= radius; x++)
+    for (int x = first.x; x < end.x; x++)
     {
-      const float sourceX = centerFloor.x + float(x);
-      const float weight = max(1.0f - abs(sourceX - center.x) / footprint, 0.0f) * weightY;
-      const int2 source = int2(int(sourceX), int(sourceY));
-
-      if (weight <= 0.0f || any(source < int2(0)) || any(source >= int2(cb.imageSize)))
-      {
-        continue;
-      }
-
-      const vec3 value = InColor.Load(int3(source, 0)).rgb;
+      const float right = tentIntegral((float(x + 1) - center.x) * cb.texelsPerPixel);
+      const float weight = (right - previous) * weightY;
+      previous = right;
+      const vec3 value = InColor.Load(int3(x, y, 0)).rgb;
 
       if (any(isnan(value)) || any(isinf(value)))
       {
@@ -74,17 +80,18 @@ vec3 tentResample(vec2 center, float footprint)
       }
 
       sum += weight * min(value, vec3(cb.maxInputRadiance));
-      weightSum += weight;
     }
   }
 
-  return weightSum > 0.0f ? max(sum / weightSum, vec3(0.0f)) : vec3(0.0f);
+  return max(sum, vec3(0.0f));
 }
 
 [shader("compute")]
 [numthreads(16, 16, 1)]
-void main(uint2 texel : SV_DispatchThreadID)
+void main(uint3 threadId : SV_DispatchThreadID)
 {
+  const uint2 texel = threadId.xy;
+
   if (any(texel >= cb.bufferSize))
   {
     return;
@@ -92,13 +99,7 @@ void main(uint2 texel : SV_DispatchThreadID)
 
   const float pixelsPerTexel = 1.0f / cb.texelsPerPixel;
   const float2 pixelCenter = (float2(texel) + 0.5f - cb.bufferOffset) * pixelsPerTexel;
-  float3 color = float3(0.0f);
-
-  if (all(pixelCenter >= float2(0.0f)) && all(pixelCenter < float2(cb.imageSize)))
-  {
-    // The filter spans at least a pixel, so the buffer still interpolates when it is finer than the image.
-    color = tentResample(pixelCenter - 0.5f, max(pixelsPerTexel, 1.0f));
-  }
+  const float3 color = tentResample(pixelCenter, pixelsPerTexel);
 
   OutSpectrum[texel] = float4(color, 0.0f);
 }

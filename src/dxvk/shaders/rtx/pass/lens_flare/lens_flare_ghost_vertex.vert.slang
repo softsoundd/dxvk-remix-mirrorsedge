@@ -31,6 +31,9 @@
 #include "rtx/pass/lens_flare/lens_flare.h"
 #include "rtx/utility/lens_aperture.slangh"
 
+layout(binding = LENS_FLARE_APERTURE_INPUT)
+ConstantBuffer<LensApertureData> aperture;
+
 layout(binding = LENS_FLARE_RASTER_VERTICES_INPUT)
 StructuredBuffer<LensFlareTracedVertex> Vertices;
 
@@ -151,8 +154,7 @@ TriangleBounds boundTriangle(LensFlareTracedVertex corners[3], vec2 p[3], float 
     minStop = min(minStop, length(corner.stop));
     minClip = min(minClip, corner.clipRatio);
     minMargin = min(minMargin, corner.lossMargin);
-    maxIris = max(maxIris, lensApertureSignedDistance(corner.stop, cb.apertureBlades, cb.apertureCurvature, cb.apertureRotation,
-                                                      cb.apertureDistanceJitter, cb.apertureAngleJitter));
+    maxIris = max(maxIris, lensApertureSignedDistance(corner.stop, aperture));
     maxClip = max(maxClip, corner.clipRatio);
     maxMargin = max(maxMargin, corner.lossMargin);
     longestEdge = max(longestEdge, length(corners[(i + 1) % 3].stop - corner.stop));
@@ -162,7 +164,7 @@ TriangleBounds boundTriangle(LensFlareTracedVertex corners[3], vec2 p[3], float 
   }
 
   TriangleBounds bounds;
-  bounds.dark = minStop - longestEdge - cb.apertureCornerReach >= irisReach || minClip - 1.0f >= clipReach || -maxMargin >= lossReach;
+  bounds.dark = minStop - longestEdge - aperture.reach >= irisReach || minClip - 1.0f >= clipReach || -maxMargin >= lossReach;
   bounds.lit = maxIris <= -irisReach && maxClip - 1.0f <= -clipReach && minMargin >= lossReach;
   return bounds;
 }

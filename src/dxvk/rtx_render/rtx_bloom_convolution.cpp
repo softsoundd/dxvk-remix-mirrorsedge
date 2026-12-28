@@ -21,6 +21,7 @@
 */
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iterator>
 
@@ -153,6 +154,7 @@ namespace dxvk {
         STRUCTURED_BUFFER(BLOOM_KERNEL_APERTURE_PARTICLES_INPUT)
         STRUCTURED_BUFFER(BLOOM_KERNEL_APERTURE_CELLS_INPUT)
         STRUCTURED_BUFFER(BLOOM_KERNEL_APERTURE_CELL_PARTICLES_INPUT)
+        CONSTANT_BUFFER(BLOOM_KERNEL_APERTURE_CONSTANTS_INPUT)
         RW_TEXTURE2D(BLOOM_KERNEL_APERTURE_OUTPUT)
       END_PARAMETER()
     };
@@ -462,7 +464,10 @@ namespace dxvk {
     const float bufferWidth = float(bufferExtent.width);
     const float bufferHeight = float(bufferExtent.height);
 
-    fit.texelsPerPixel = (1.0f - std::clamp(padding, 0.0f, 0.5f)) * std::min(bufferWidth / imageWidth, bufferHeight / imageHeight);
+    // Even at zero padding, leave one texel on each side for the setup filter's tent.
+    constexpr float kMinBorderTexels = 2.0f;
+    const float scale = (1.0f - std::clamp(padding, 0.0f, 0.5f)) * std::min(bufferWidth / imageWidth, bufferHeight / imageHeight);
+    fit.texelsPerPixel = std::min({ scale, (bufferWidth - kMinBorderTexels) / imageWidth, (bufferHeight - kMinBorderTexels) / imageHeight });
     fit.bufferOffset = Vector2(0.5f * (bufferWidth - imageWidth * fit.texelsPerPixel),
                                0.5f * (bufferHeight - imageHeight * fit.texelsPerPixel));
     fit.screenHeightTexels = imageHeight * fit.texelsPerPixel;
@@ -471,7 +476,7 @@ namespace dxvk {
     // Glow reaching further than the black border on both sides together wraps around into the image.
     const float borderX = bufferWidth - imageWidth * fit.texelsPerPixel;
     const float borderY = bufferHeight - imageHeight * fit.texelsPerPixel;
-    fit.windowRadiusTexels = std::max(std::min(borderX, borderY), 2.0f);
+    fit.windowRadiusTexels = std::max(std::min(borderX, borderY), kMinBorderTexels);
 
     return fit;
   }
@@ -758,7 +763,6 @@ namespace dxvk {
       args.farFieldStart = kEyeFarFieldStart;
       args.farFieldEnd = kEyeFarFieldEnd;
       args.sigmaTexels = wavelengthMm / pupilRadiusMm / radiansPerTexel * kernelScale();
-      args.apertureBlades = 0;
       args.apertureStreakContrast = 0.0f;
       args.apertureArea = float(kPiDouble);
       // The apodised pupil's power is the integral of 10^(-rho r^2) over its disc.
@@ -785,39 +789,35 @@ namespace dxvk {
       double pupilRadius;
       getStop(stopRadius, pupilRadius);
       const float fNumber = float(focalLength / (2.0 * pupilRadius));
-      const float curvature = LensAperture::getCurvature(fNumber);
-      const LensAperture::Shape shape = LensAperture::getShape(curvature);
-      float distanceJitter;
-      float angleJitter;
-      LensAperture::getJitter(stopRadius, m_lensSystem.getMaxStopRadius(), distanceJitter, angleJitter);
-      const LensAperture::Sides sides = LensAperture::getSides(curvature, distanceJitter, angleJitter);
+      const LensIris iris = LensIris::calculate(LensAperture::getIrisSettings(fNumber, stopRadius, m_lensSystem.getMaxStopRadius()));
       const float sensorHalfHeightMm = LensAperture::getImageHalfHeightMm(fit.aspectRatio, float(focalLength), tanHalfFovY);
       const float wavelengthMm = kReferenceWavelengthNm * 1e-6f;
 
       args.apertureSize = kCameraApertureSize;
-      args.spectrumTexelsPerSigma = 2.0f * float(BLOOM_KERNEL_APERTURE_OVERSAMPLING);
+      // Preserve the FFT's oversampling even when the blades extend beyond the regular iris.
+      const float radiusTexels = kCameraApertureRadiusTexels / std::max(iris.aperture.reach, 1.0f);
+      args.spectrumTexelsPerSigma = float(kCameraApertureSize) / radiusTexels;
       args.farFieldStart = kCameraFarFieldStart;
       args.farFieldEnd = kCameraFarFieldEnd;
-      // The pattern's angular scale is the wavelength over the iris's corner radius, f / (2 N) over its area radius. A
-      // texel subtends its share of the sensor's height over f, so f drops out:
-      // sigma = lambda N areaRadius / (sensor height per texel).
-      args.sigmaTexels = wavelengthMm * fNumber * shape.areaRadius * fit.screenHeightTexels / sensorHalfHeightMm * kernelScale();
-      args.apertureBlades = static_cast<uint32_t>(std::min<size_t>(sides.sides.size(), BLOOM_APERTURE_MAX_SIDES));
+      // Divide the wavelength by the corner radius, then convert the resulting angle to sensor texels.
+      // The focal length cancels because the f-number sets the area of the regular iris.
+      args.sigmaTexels = wavelengthMm * fNumber * iris.areaRadius * fit.screenHeightTexels / sensorHalfHeightMm * kernelScale();
+      args.iris = iris.aperture;
       args.apertureStreakContrast = LensAperture::apertureEdgeRoughness();
 
-      for (uint32_t i = 0; i < args.apertureBlades; i++) {
-        const LensAperture::Side& side = sides.sides[i];
+      for (uint32_t i = 0; i < args.iris.count; i++) {
+        const LensIris::Side& side = iris.sides[i];
         args.apertureSides[i] = Vector4(side.centerAngle, side.halfRange, side.length, 0.0f);
 
         for (uint32_t w = 0; w < BLOOM_STREAK_WAVES / 2; w++) {
           vec4& waves = args.apertureStreakWaves[i * (BLOOM_STREAK_WAVES / 2) + w];
-          LensAperture::getStreakWave(i, 2 * w, BLOOM_STREAK_SHORTEST_PERIOD_DEGREES, BLOOM_STREAK_LONGEST_PERIOD_DEGREES, waves.x, waves.y);
-          LensAperture::getStreakWave(i, 2 * w + 1, BLOOM_STREAK_SHORTEST_PERIOD_DEGREES, BLOOM_STREAK_LONGEST_PERIOD_DEGREES, waves.z, waves.w);
+          LensAperture::getStreakWave(side.blade, 2 * w, BLOOM_STREAK_SHORTEST_PERIOD_DEGREES, BLOOM_STREAK_LONGEST_PERIOD_DEGREES, waves.x, waves.y);
+          LensAperture::getStreakWave(side.blade, 2 * w + 1, BLOOM_STREAK_SHORTEST_PERIOD_DEGREES, BLOOM_STREAK_LONGEST_PERIOD_DEGREES, waves.z, waves.w);
         }
       }
 
-      args.apertureArea = args.apertureBlades > 0 ? sides.area : shape.area;
-      args.apertureEnergy = args.apertureArea * kCameraApertureRadiusTexels * kCameraApertureRadiusTexels;
+      args.apertureArea = iris.area;
+      args.apertureEnergy = args.apertureArea * radiusTexels * radiusTexels;
 
       const LensScatter scatter = computeLensScatter();
       args.physicalPerTexel = 2.0f * sensorHalfHeightMm / std::max(fit.screenHeightTexels, 1.0f);
@@ -842,6 +842,11 @@ namespace dxvk {
     }
 
     args.coreRadiusTexels = std::max(kCoreRadiusSigmas * args.sigmaTexels, 1.0f);
+
+    // Far field energy scales linearly with wavelength. Only the spikes' widths vary within each channel.
+    for (const BloomKernelSpectralSample& sample : args.spectralSamples) {
+      args.channelSigma = args.channelSigma + sample.weight * (args.sigmaTexels / sample.scale);
+    }
 
     // The sun's texture reaches past where the far field takes over, and past the disc.
     const float nearFieldPixels = getNearFieldPixels(args, fit.texelsPerPixel);
@@ -925,6 +930,10 @@ namespace dxvk {
       ensureApertureResources(baseCtx, apertureSize);
       uploadEyeParticles(ctx);
 
+      BloomKernelArgs args = {};
+      fillKernelArgs(args, fit, coarseFit, tanHalfFovY);
+      ctx->updateBuffer(m_kernelConstants, 0, sizeof(args), &args);
+
       // Rasterises the observer's aperture and transforms it into its spectrum.
       BloomKernelApertureArgs apertureArgs = {};
       apertureArgs.size = apertureSize;
@@ -940,24 +949,17 @@ namespace dxvk {
         apertureArgs.cellsPerSide = EyeModel::getCellsPerSide();
         apertureArgs.lashPhase = m_eye->getLashPhase();
       } else {
-        double stopRadius;
-        double pupilRadius;
-        getStop(stopRadius, pupilRadius);
-        const float curvature = LensAperture::getCurvature(float(m_lensSystem.getFocalLength() / (2.0 * pupilRadius)));
-        const LensAperture::Shape shape = LensAperture::getShape(curvature);
-
-        apertureArgs.radiusTexels = kCameraApertureRadiusTexels;
-        apertureArgs.blades = shape.circular ? 0u : LensAperture::getBladeCount();
-        apertureArgs.curvature = curvature;
-        apertureArgs.rotation = LensAperture::getRotationRadians();
+        apertureArgs.radiusTexels = float(apertureSize) / args.spectrumTexelsPerSigma;
         apertureArgs.cellsPerSide = 1;
-        LensAperture::getJitter(stopRadius, m_lensSystem.getMaxStopRadius(), apertureArgs.distanceJitter, apertureArgs.angleJitter);
       }
 
       ctx->pushConstants(0, sizeof(apertureArgs), &apertureArgs);
       ctx->bindResourceBuffer(BLOOM_KERNEL_APERTURE_PARTICLES_INPUT, DxvkBufferSlice(m_particleBuffer));
       ctx->bindResourceBuffer(BLOOM_KERNEL_APERTURE_CELLS_INPUT, DxvkBufferSlice(m_cellBuffer));
       ctx->bindResourceBuffer(BLOOM_KERNEL_APERTURE_CELL_PARTICLES_INPUT, DxvkBufferSlice(m_cellParticleBuffer));
+      static_assert(offsetof(BloomKernelArgs, iris) == 0);
+      static_assert(sizeof(LensApertureData) == 16 * (LENS_APERTURE_MAX_BLADES + 1));
+      ctx->bindResourceBuffer(BLOOM_KERNEL_APERTURE_CONSTANTS_INPUT, DxvkBufferSlice(m_kernelConstants, 0, sizeof(args.iris)));
       ctx->bindResourceView(BLOOM_KERNEL_APERTURE_OUTPUT, m_aperture.view, nullptr);
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, BloomKernelApertureShader::getShader());
 
@@ -967,9 +969,6 @@ namespace dxvk {
       dispatchFft(ctx, m_aperture, false, true);
       dispatchFft(ctx, m_aperture, true, true);
 
-      BloomKernelArgs args = {};
-      fillKernelArgs(args, fit, coarseFit, tanHalfFovY);
-
       BloomKernelPowerArgs powerArgs = {};
       powerArgs.size = apertureSize;
       powerArgs.apertureEnergy = args.apertureEnergy;
@@ -978,8 +977,6 @@ namespace dxvk {
       ctx->bindResourceView(BLOOM_KERNEL_POWER_OUTPUT, m_aperturePower.view, nullptr);
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, BloomKernelPowerShader::getShader());
       ctx->dispatch(apertureWorkgroups.width, apertureWorkgroups.height, apertureWorkgroups.depth);
-
-      ctx->updateBuffer(m_kernelConstants, 0, sizeof(args), &args);
 
       const Rc<DxvkSampler> wrapSampler = ctx->getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
       const auto bindBuild = [&](const Resources::Resource& output) {
@@ -1077,8 +1074,16 @@ namespace dxvk {
   }
 
   void BloomConvolution::filterSunPsf(Rc<RtxContext>& ctx, const BloomKernelArgs& args, const BufferFit& fit) {
+    // The glare pass reads the texture out to where the far field takes over, within the texture's reach around the disc.
+    const float nearFieldPixels = getNearFieldPixels(args, fit.texelsPerPixel);
+    const float reachPixels = (0.5f * float(kSunPsfSize) - kSunPsfMarginTexels) * args.sunPsfPixelsPerTexel - m_sunPsfDiscRadiusPixels;
+    m_sunPsfRadiusPixels = std::min(std::max(nearFieldPixels, 3.0f * m_sunPsfDiscRadiusPixels), reachPixels);
+
+    // Include one texel on either side for bilinear filtering.
+    const uint32_t radius = std::min(kSunPsfSize / 2, uint32_t(std::ceil(m_sunPsfRadiusPixels / args.sunPsfPixelsPerTexel)) + 1);
     BloomSunPsfFilterArgs filterArgs = {};
     filterArgs.size = kSunPsfSize;
+    filterArgs.offset = kSunPsfSize / 2 - radius;
     filterArgs.discRadiusTexels = std::max(m_sunPsfDiscRadiusPixels, 0.0f) / args.sunPsfPixelsPerTexel;
     filterArgs.limbDarkeningExponent = m_sunLimbDarkening;
     ctx->pushConstants(0, sizeof(filterArgs), &filterArgs);
@@ -1086,13 +1091,8 @@ namespace dxvk {
     ctx->bindResourceView(BLOOM_SUN_PSF_FILTER_OUTPUT, m_sunPsfFiltered.view, nullptr);
     ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, BloomSunPsfFilterShader::getShader());
 
-    const VkExtent3D workgroups = util::computeBlockCount(VkExtent3D { kSunPsfSize, kSunPsfSize, 1 }, VkExtent3D { 16, 16, 1 });
+    const VkExtent3D workgroups = util::computeBlockCount(VkExtent3D { 2 * radius, 2 * radius, 1 }, VkExtent3D { 16, 16, 1 });
     ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
-
-    // The glare pass reads the texture out to where the far field takes over, within the texture's reach around the disc.
-    const float nearFieldPixels = getNearFieldPixels(args, fit.texelsPerPixel);
-    const float reachPixels = (0.5f * float(kSunPsfSize) - kSunPsfMarginTexels) * args.sunPsfPixelsPerTexel - m_sunPsfDiscRadiusPixels;
-    m_sunPsfRadiusPixels = std::min(std::max(nearFieldPixels, 3.0f * m_sunPsfDiscRadiusPixels), reachPixels);
   }
 
   void BloomConvolution::refreshSunPsf(Rc<RtxContext>& ctx, const BufferFit& fit, const BufferFit& coarseFit, float tanHalfFovY) {
@@ -1110,15 +1110,24 @@ namespace dxvk {
     filterSunPsf(ctx, args, fit);
   }
 
-  void BloomConvolution::dispatchSetup(Rc<RtxContext>& ctx, const Resources::Resource& source, const VkExtent2D& sourceSize,
-                                       const Resources::Resource& target, const BufferFit& fit, float texelsPerSourcePixel,
-                                       const Vector2& offset) {
+  void BloomConvolution::dispatchSetup(Rc<RtxContext>& ctx, const Resources::Resource& source, const Resources::Resource& target,
+                                       const BufferFit& fit, const BufferFit* pSourceFit) {
+    const VkExtent3D sourceSize = source.image->info().extent;
     BloomFftSetupArgs args = {};
     args.bufferSize = { fit.width, fit.height };
     args.imageSize = { sourceSize.width, sourceSize.height };
-    args.texelsPerPixel = texelsPerSourcePixel;
+    args.texelsPerPixel = fit.texelsPerPixel;
     args.maxInputRadiance = maxInputRadiance();
-    args.bufferOffset = offset;
+    args.bufferOffset = fit.bufferOffset;
+
+    if (pSourceFit != nullptr) {
+      // The coarse pass can skip the near buffer's black padding beyond the tent's one-texel reach.
+      const Vector2& offset = pSourceFit->bufferOffset;
+      args.texelsPerPixel /= pSourceFit->texelsPerPixel;
+      args.bufferOffset = fit.bufferOffset - offset * args.texelsPerPixel;
+      args.imageInset = { uint32_t(std::max(offset.x - 1.0f, 0.0f)), uint32_t(std::max(offset.y - 1.0f, 0.0f)) };
+    }
+
     ctx->pushConstants(0, sizeof(args), &args);
 
     ctx->bindResourceView(BLOOM_FFT_SETUP_COLOR_INPUT, source.view, nullptr);
@@ -1354,8 +1363,9 @@ namespace dxvk {
     }
 
     if (view == BloomConvolutionDebugView::Kernel) {
-      // The spatial kernel is rebuilt into the result buffers every frame for display, which leaves the cached kernel
-      // spectra and centre tap as they are.
+      // The preview overwrites the shared kernel constants and aperture spectrum without updating the cache keys.
+      m_kernelValid = false;
+      m_sunPsfValid = false;
       buildKernel(ctx, fit, coarseFit, tanHalfFovY, false, coarse, m_bloom, m_coarseBloom, m_dummy, false, false);
       dispatchComposite(ctx, inOutColorBuffer, fit, coarseFit, false, m_bloom, BLOOM_FFT_DEBUG_VIEW_KERNEL, 0.0f, false);
       return;
@@ -1376,12 +1386,10 @@ namespace dxvk {
     // Fills the near buffer from the image, and the coarse one from the near buffer before its transform.
     {
       ScopedGpuProfileZone(ctx, "Convolution Bloom Setup");
-      dispatchSetup(ctx, inOutColorBuffer, { imageExtent.width, imageExtent.height }, m_spectrum, fit, fit.texelsPerPixel, fit.bufferOffset);
+      dispatchSetup(ctx, inOutColorBuffer, m_spectrum, fit);
 
       if (coarse) {
-        const float coarseTexelsPerNearTexel = coarseFit.texelsPerPixel / fit.texelsPerPixel;
-        dispatchSetup(ctx, m_spectrum, m_bufferExtent, m_coarseSpectrum, coarseFit, coarseTexelsPerNearTexel,
-                      coarseFit.bufferOffset - fit.bufferOffset * coarseTexelsPerNearTexel);
+        dispatchSetup(ctx, m_spectrum, m_coarseSpectrum, coarseFit, &fit);
       }
     }
 
@@ -1459,7 +1467,7 @@ namespace dxvk {
     RemixGui::DragFloat("Intensity##convolutionBloom", &convolutionIntensityObject(), 0.002f, 0.0f, 1.0f, "%.3f");
     RemixGui::SetTooltipToLastWidgetOnHover("1 passes all of the image's light through the observer's point spread function, as through a real lens\nor eye. Lower values blend back toward the image without it. The image keeps its overall brightness.");
     RemixGui::DragFloat("Padding##convolutionBloom", &convolutionPaddingObject(), 0.005f, 0.0f, 0.5f, "%.3f");
-    RemixGui::SetTooltipToLastWidgetOnHover("Black border around the image in the near FFT buffer. More padding widens the near kernel at a lower\nresolution.");
+    RemixGui::SetTooltipToLastWidgetOnHover("More padding widens the near kernel at a lower resolution. Even at zero, the setup filter keeps\none texel on each side.");
     RemixGui::Checkbox("Coarse Scale##convolutionBloom", &convolutionCoarseObject());
     RemixGui::SetTooltipToLastWidgetOnHover("Carries the kernel's far reaches on a coarse buffer, so every bright source spreads light across the frame.");
     RemixGui::Checkbox("Sun Glare##convolutionBloom", &sunGlareObject());

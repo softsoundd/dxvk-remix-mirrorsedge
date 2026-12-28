@@ -60,7 +60,7 @@ vec3 addSunGlare(uint2 pixel, vec3 color, BloomSunGlareArgs glare, vec3 radiance
     // The spikes spread across over the sun's disc and the output pixel.
     const float angle = atan2(-onAxis.y, onAxis.x);
     const float spreadVariance = glare.discVarianceTexels + pixelArea / 12.0f;
-    const vec3 farField = diffractionShare() * diffractionFarFieldChannels(radius, angle, spreadVariance) * spikeBoostAt(radius);
+    const vec3 farField = diffractionShare() * diffractionFarFieldChannels(radius, angle, kernelArgs.channelSigma, spreadVariance) * spikeBoostAt(radius);
 
     diffraction += farBlend * farField * pixelArea;
   }

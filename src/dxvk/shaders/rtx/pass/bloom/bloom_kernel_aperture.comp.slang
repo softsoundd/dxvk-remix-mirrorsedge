@@ -20,12 +20,10 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
-// Rasterises the observer's aperture as the real part of a complex image, for its far field diffraction pattern. The
-// camera's iris takes up 1 / BLOOM_KERNEL_APERTURE_OVERSAMPLING of the buffer's width, half, the least that keeps the
-// pattern, its autocorrelation's transform, from aliasing. The eye's pupil fills it: its diffraction core is always
-// far smaller than a kernel texel, and the particles' corona needs the reach. Rows run down while the aperture is
-// defined with y up, which flips it, and the kernel build samples the pattern with offsets that run down too, which
-// flips it back.
+// Rasterise the aperture into the real part of a complex image for the far-field diffraction pattern.
+// The camera iris spans at most half the buffer width so its autocorrelation cannot wrap. The eye's pupil
+// fills the buffer to resolve the particles' corona since its diffraction core is smaller than a kernel texel.
+// Rasterisation flips the aperture's y axis, which the kernel build flips back when sampling the pattern.
 //
 // The eye's aperture is its pupil, apodised by the Stiles-Crawford effect and crossed by eyelashes and by the lens's
 // and vitreous's particles projected into it (after Ritschel et al. 2009 and van den Berg et al. 2005).
@@ -41,6 +39,9 @@ StructuredBuffer<uint2> Cells;
 
 layout(binding = BLOOM_KERNEL_APERTURE_CELL_PARTICLES_INPUT)
 StructuredBuffer<uint> CellParticles;
+
+layout(binding = BLOOM_KERNEL_APERTURE_CONSTANTS_INPUT)
+ConstantBuffer<LensApertureData> aperture;
 
 layout(rgba32f, binding = BLOOM_KERNEL_APERTURE_OUTPUT)
 RWTexture2D<float4> OutAperture;
@@ -125,7 +126,7 @@ void main(uint2 texel : SV_DispatchThreadID)
 
       amplitude += cb.observer == BLOOM_OBSERVER_EYE
         ? eyeTransmission(p)
-        : lensApertureCoverage(p, cb.blades, cb.curvature, cb.rotation, cb.distanceJitter, cb.angleJitter, 1e-4f);
+        : lensApertureCoverage(p, aperture, 1e-4f);
     }
   }
 

@@ -91,7 +91,8 @@ namespace dxvk {
                     args.minValue = 0.0f, args.maxValue = 1.0f);
     RTX_OPTION_ARGS("rtx.bloom", float, convolutionPadding, 0.3f,
                     "Fraction of the near FFT buffer kept black around the image, 0 to 0.5, so that its glow does not wrap around\n"
-                    "to the opposite edge. More padding widens the near kernel at a lower resolution.",
+                    "to the opposite edge. More padding widens the near kernel at a lower resolution. The setup filter always\n"
+                    "keeps at least one texel on each side.",
                     args.minValue = 0.0f, args.maxValue = 0.5f);
     RTX_OPTION("rtx.bloom", bool, convolutionCoarse, true,
                "Carries the kernel's far reaches, beyond the near buffer's window, on a coarse FFT buffer at half padding, so\n"
@@ -199,9 +200,8 @@ namespace dxvk {
     void filterSunPsf(Rc<RtxContext>& ctx, const BloomKernelArgs& args, const BufferFit& fit);
     // Refilters the sun's texture for its disc, rebuilding its diffraction only when the disc changes its scale.
     void refreshSunPsf(Rc<RtxContext>& ctx, const BufferFit& fit, const BufferFit& coarseFit, float tanHalfFovY);
-    void dispatchSetup(Rc<RtxContext>& ctx, const Resources::Resource& source, const VkExtent2D& sourceSize,
-                       const Resources::Resource& target, const BufferFit& fit, float texelsPerSourcePixel,
-                       const Vector2& offset);
+    void dispatchSetup(Rc<RtxContext>& ctx, const Resources::Resource& source, const Resources::Resource& target,
+                       const BufferFit& fit, const BufferFit* pSourceFit = nullptr);
     void dispatchConvolve(Rc<RtxContext>& ctx, const Resources::Resource& spectrum, const Resources::Resource& kernel,
                           const Resources::Resource& output, const VkExtent2D& extent, bool subtractCenter);
     // Adds the sun's glare as well when pSunGlareProbe is set, from the arguments in m_sunGlareConstants.

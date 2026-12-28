@@ -294,6 +294,8 @@ dxvk_src = files([
   'rtx_render/rtx_lens_aperture.h',
   'rtx_render/rtx_lens_flare.cpp',
   'rtx_render/rtx_lens_flare.h',
+  'rtx_render/rtx_lens_iris.cpp',
+  'rtx_render/rtx_lens_iris.h',
   'rtx_render/rtx_lens_prescriptions.h',
   'rtx_render/rtx_lens_spectrum.h',
   'rtx_render/rtx_lens_system.cpp',

@@ -71,14 +71,15 @@ tests += exe
 # These CPU tests include the production ray tracing passes and their shader dependencies.
 foreach name, entry : {
   'atmosphere' : 'testAtmosphere',
+  'bloom_fft_setup' : 'testBloomFftSetup',
   'cloud_march' : 'testCloudMarch',
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',
   'pom_trace' : 'testPomTrace',
   'ue3_game_tiling' : 'testUe3GameTiling',
 }
-  # The atmosphere and POM tests implement the texture interface in Slang's generated CPU prelude.
-  extension = name in ['atmosphere', 'pom_trace'] ? '.h' : '.cpp'
+  # These tests implement the texture interface in Slang's generated CPU prelude.
+  extension = name in ['atmosphere', 'bloom_fft_setup', 'pom_trace'] ? '.h' : '.cpp'
   shader = custom_target(name + '_cpu',
     input : 'test_' + name + '.slang',
     output : name + '_cpu' + extension,
@@ -535,6 +536,14 @@ if get_option('camera_gpu_tests')
     suite : 'gpu', timeout : 120)
 endif
 # NV-DXVK end
+
+foreach name : ['test_lens_iris', 'test_lens_system']
+  exe = executable(name, files(name + '.cpp'),
+    include_directories : test_include_path, dependencies : test_unit_deps, link_with : [ dxvk_lib ],
+    win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  test(name, exe, env: test_env)
+  tests += exe
+endforeach
 
 exe = executable('test_particle_system_lookup', files('test_particle_system_lookup.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ d3d9_dll, dxvk_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])

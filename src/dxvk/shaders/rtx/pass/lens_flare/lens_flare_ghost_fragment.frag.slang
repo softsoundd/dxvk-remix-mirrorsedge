@@ -28,6 +28,9 @@
 #include "rtx/utility/math.slangh"
 #include "rtx/utility/lens_aperture.slangh"
 
+layout(binding = LENS_FLARE_APERTURE_INPUT)
+ConstantBuffer<LensApertureData> aperture;
+
 layout(push_constant)
 ConstantBuffer<LensFlareRasterArgs> cb;
 
@@ -283,8 +286,7 @@ float discCoverage(float a1, vec2 g1, vec2 p1, float a2, vec2 g2, vec2 p2)
 
 float irisDistance(vec2 stop)
 {
-  return lensApertureSignedDistance(stop, cb.apertureBlades, cb.apertureCurvature, cb.apertureRotation, cb.apertureDistanceJitter,
-                                    cb.apertureAngleJitter);
+  return lensApertureSignedDistance(stop, aperture);
 }
 
 [shader("fragment")]

@@ -58,5 +58,6 @@ void main(uint2 texel : SV_DispatchThreadID)
   const vec2 coefficient = InApertureSpectrum.Load(int3(texel, 0)).xy;
   const vec2 footprint = vec2(boxFootprint(k.x / float(size)), boxFootprint(k.y / float(size)));
 
-  OutPower[texel] = dot(coefficient, coefficient) / (cb.apertureEnergy * footprint.x * footprint.x * footprint.y * footprint.y);
+  const float energy = cb.apertureEnergy * footprint.x * footprint.x * footprint.y * footprint.y;
+  OutPower[texel] = energy > 0.0f ? dot(coefficient, coefficient) / energy : 0.0f;
 }

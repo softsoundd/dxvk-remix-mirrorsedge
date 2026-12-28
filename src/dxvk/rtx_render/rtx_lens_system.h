@@ -63,9 +63,17 @@ namespace dxvk {
       double radius = 0.0;
     };
 
+    // The radial fit models ghosts whose pupils are limited by the lens's clear apertures.
+    struct GhostPupil {
+      double radius = 0.0;
+      double stopRadial = 0.0;
+      double sensorRadial = 0.0;
+    };
+
     // A ghost reflected first from surface second, then from surface first, which lies in front of it. The sensor
     // has the index getSurfaceCount().
     struct Ghost {
+      GhostPupil pupil;
       uint32_t first = 0;
       uint32_t second = 0;
       std::array<RayTransferMatrix, kWavelengthCount> toStop;
@@ -135,20 +143,23 @@ namespace dxvk {
     // Every ghost the stop lets through, brightest first. minSensorFromPupil bounds |Mf11| for the brightness.
     std::vector<Ghost> traceGhosts(double minSensorFromPupil) const;
 
-    // A ghost's rays at one wavelength from the entrance plane to the sensor, in the frame of the sun's meridian, x along
-    // it and y across it. A ray from entrance point (x, y) meets the sensor at (scaleX x + offset, scaleY y), in mm.
+    // Fits the on-axis rim of a selected ghost when the iris is wider than its pupil.
+    void fitGhostPupil(Ghost& ghost, double stopRadius) const;
+
+    // Map the entrance plane to the sensor at one wavelength. The x axis follows the sun's meridian.
+    // The fit is centred on the middle of the paraxial passing interval.
     struct GhostMap {
       double scaleX = 1.0;
       double scaleY = 1.0;
-      double offset = 0.0;
+      double sensorCenter = 0.0;
+      // A displacement e from the centre on the entrance plane expands by 1 / sqrt(1 - radial * dot(e, e)).
+      double radial = 0.0;
     };
 
-    // Fills each wavelength sample's map for the sun's rays at rayAngle to the axis, fitted to the middle wavelength's
-    // real rays about entrance height `height` on the meridian, and offset for the others as their paraxial transfer
-    // differs. halfWidth is the half width of what passes there.
-    // Returns how much of the ghost's light survives the lens, 1 while those rays are well clear of being lost, easing
-    // to 0 as the first of them nears it.
-    double mapGhost(const Ghost& ghost, double rayAngle, double height, double halfWidth,
+    // Fit the middle wavelength's rays over the entrance interval height ± halfWidth, then apply the
+    // paraxial offsets for the other wavelengths. rayAngle is the tangent of the sun's off-axis angle.
+    // Returns the share of the paraxial footprint's light that survives the real stop and the lens.
+    double mapGhost(const Ghost& ghost, double rayAngle, double height, double halfWidth, double irisRadius,
                     std::array<GhostMap, LENS_FLARE_WAVELENGTHS>& maps) const;
 
     // The veil of the ghosts with the stop at stopRadius, the radius the f-number sets, for sources spread evenly over
@@ -158,11 +169,18 @@ namespace dxvk {
   private:
     void buildModel(uint32_t prescription);
     bool traceGhost(uint32_t first, uint32_t second, uint32_t wavelength, Ghost& ghost) const;
-    // Traces the ghost's real ray at a wavelength from entrance point (x, y) at rayAngle to the axis, in the frame of the
-    // sun's meridian, to where it meets the sensor.
+
+    struct GhostRay {
+      double sensorX;
+      double sensorY;
+      double stopX;
+      double stopY;
+    };
+
+    // Traces a real ray to the stop and sensor in the frame of the sun's meridian.
     // Returns how far the ray is from being lost, the least of lens_flare_trace.comp.slang's loss margins and its
     // distance inside each clear aperture, negative once lost.
-    double traceRay(const Ghost& ghost, uint32_t wavelength, double x, double y, double rayAngle, double sensor[2]) const;
+    double traceRay(const Ghost& ghost, uint32_t wavelength, double x, double y, double rayAngle, GhostRay& ray) const;
 
     std::array<double, kWavelengthCount> m_wavelengths {};
     std::array<Vector3, LENS_FLARE_WAVELENGTHS> m_wavelengthWeights {};

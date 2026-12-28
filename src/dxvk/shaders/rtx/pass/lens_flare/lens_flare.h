@@ -23,7 +23,10 @@
 
 #include "rtx/utility/shader_types.h"
 
-// The fast, paraxial ghosts. With separateInput set, they read the image from LENS_FLARE_COLOR_INPUT.
+// The camera's exposed iris edges are shared by Fast, the ray trace and both raster stages.
+#define LENS_FLARE_APERTURE_INPUT 4
+
+// Fast reads the image from LENS_FLARE_COLOR_INPUT when separateInput is set.
 // Otherwise they add to LENS_FLARE_COLOR_INPUT_OUTPUT in place.
 #define LENS_FLARE_GHOSTS_INPUT         0
 #define LENS_FLARE_SUN_VISIBILITY_INPUT 1
@@ -90,23 +93,23 @@
 #define LENS_FLARE_DEBUG_VIEW_FLARE_ONLY   1
 #define LENS_FLARE_DEBUG_VIEW_GHOST_BOUNDS 2
 
-// A ghost at one wavelength, in the frame of the sun's meridian, x along it and y across it. A pixel's sensor point p
-// maps back to the entrance plane at e = (p - (sensorOffset, 0)) * entranceFromSensor, as fitted to the ghost's real
-// rays, and on to the stop paraxially at e * stopFromEntrance + (stopOffset, 0), all in mm.
+// Each sample represents one wavelength in the frame of the sun's meridian, with x along it and y across it.
+// The centre and scales map the sensor to the entrance plane in mm before undoing radial expansion.
 struct LensFlareGhostSample {
   vec2 entranceFromSensor;
-  float sensorOffset;
-  // The mean of entranceFromSensor's scales, which carries the edges' blend onto the entrance plane.
-  float entrancePerSensor;
+  float sensorCenter;
+
+  // Project the pixel, solar disc or spectral fringe width onto the entrance plane in mm before radial expansion.
+  float edgeOnEntrance;
 
   // The ghost's radiance at this wavelength per unit of sun illuminance, weighted into the channels.
   vec3 radiance;
   float stopFromEntrance;
 
   float stopOffset;
-  uint pad0;
-  uint pad1;
-  uint pad2;
+  float entranceCenter;
+  float radial;
+  float stopRadial;
 };
 
 // One ghost, the sun's light reflected twice inside the lens, sampled at sampleCount wavelengths.
@@ -114,14 +117,15 @@ struct LensFlareGhost {
   // Circle in aspect corrected NDC that contains the ghost this frame, for culling.
   vec2 boundCenter;
   float boundRadius;
-  // Width the ghost's edges blend over, in mm on the sensor: how far they move from one wavelength to the next,
-  // which joins the samples into a continuous fringe, or across the sun's disc, every point of which casts the ghost.
-  float edgeSpread;
+
+  // For pupil-limited ghosts, measure the sun's footprint at the iris in units of its corner radius.
+  float irisBlur;
 
   uint sampleCount;
   uint passDiscCount;
-  uint pad1;
-  uint pad2;
+
+  // The culling box follows the meridian in aspect corrected NDC.
+  vec2 halfExtent;
 
   // The clear apertures on the ghost's path that cut it for the sun's angle, as their paraxial images on the entrance
   // plane: each disc's centre along the sun's meridian and its radius, in mm.
@@ -134,9 +138,8 @@ struct LensFlareArgs {
   uvec2 imageSize;
   vec2 invImageSize;
 
-  // Angle of the sun's rays entering the lens, and the sensor's mm per unit of aspect corrected NDC. The sensor's
-  // image is inverted on the screen, which is why both are negated against the screen.
-  vec2 sunRayAngle;
+  // Rotate into the sun's meridian and scale aspect corrected NDC to sensor mm.
+  vec2 meridian;
   float sensorScale;
   float aspectRatio;
 
@@ -146,15 +149,9 @@ struct LensFlareArgs {
 
   // The iris's corner radius at the stop, in mm.
   float stopRadius;
-  uint apertureBlades;
-  float apertureCurvature;
-  float apertureRotation;
-
   uint debugView;
-  // The iris blades' spreads off their regular places (see lens_aperture.slangh).
-  float apertureDistanceJitter;
-  float apertureAngleJitter;
   uint separateInput;
+  uint pad0;
 };
 
 // A surface of the lens for the ray traced ghosts, its vertex z, radius (0 for flat) and clear radius in mm.
@@ -273,16 +270,10 @@ struct LensFlareTraceArgs {
   // The sun's angular radius in the lens's angles, and the scale on the blur it gives the ghosts' edges.
   float sunRadius;
   float edgeSoftness;
-  uint apertureBlades;
+  uint pad0;
 
   // The wavelength samples, then the focus wavelength, in nm.
   vec4 wavelengthsNm[3];
-
-  float apertureCurvature;
-  float apertureRotation;
-  // The iris blades' spreads off their regular places (see lens_aperture.slangh).
-  float apertureDistanceJitter;
-  float apertureAngleJitter;
 };
 
 struct LensFlareRasterArgs {
@@ -296,20 +287,13 @@ struct LensFlareRasterArgs {
   // The sun's illuminance at the camera, times the intensity and the radiance the main path gives a unit of sensor
   // irradiance: f^2 over the entrance pupil's area.
   vec3 sourceRadiance;
-  uint apertureBlades;
 
-  float apertureCurvature;
-  float apertureRotation;
-  // The target's size in pixels. It spans the output's extent, at full, half or quarter resolution.
-  vec2 imageSize;
-
-  // The first of the instances the draw rasterises, all of which are drawn at the target's resolution.
+  // Start at this instance in the layer for the target resolution.
   uint firstInstance;
-  // The iris blades' spreads off their regular places (see lens_aperture.slangh), and the distance of its farthest
-  // corner from the centre in units of its regular corner radius.
-  float apertureDistanceJitter;
-  float apertureAngleJitter;
-  float apertureCornerReach;
+
+  vec2 imageSize;
+  uint pad0;
+  uint pad1;
 };
 
 struct LensFlareCompositeArgs {

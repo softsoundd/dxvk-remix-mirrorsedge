@@ -27,6 +27,7 @@
 #include "rtx_resources.h"
 #include "rtx_common_object.h"
 #include "rtx_option.h"
+#include "rtx_lens_iris.h"
 #include "rtx_lens_system.h"
 #include "rtx/pass/lens_flare/lens_flare.h"
 
@@ -50,9 +51,8 @@ namespace dxvk {
   /**
    * \brief Lens flare of the Physical Atmosphere sun.
    *
-   * Draws the brightest ghosts of the sun's light reflected twice inside the camera's lens, rtx.lens.*, either
-   * paraxially, each placed by a few real rays, or ray traced through the lens's real surfaces, dimmed by the sun's
-   * visibility.
+   * Draws the brightest double reflections of the sun in the camera lens, scaled by the sun's visibility.
+   * Fast fits each ghost to a small set of rays. Ray Traced follows a grid of rays through the lens.
    */
   class RtxLensFlare : public CommonDeviceObject {
   public:
@@ -70,7 +70,7 @@ namespace dxvk {
     // The ghosts the flare draws itself, whose light the sun's veil leaves out.
     const std::vector<LensSystem::Ghost>& getDrawnGhosts() const {
       static const std::vector<LensSystem::Ghost> kNone;
-      return isEnabled() ? m_ghosts : kNone;
+      return isEnabled() && m_apertureReach > 0.0f ? m_ghosts : kNone;
     }
 
     void showImguiSettings();
@@ -80,9 +80,8 @@ namespace dxvk {
                     "Scale on the ghosts' physically derived brightness. 1 = physical.",
                     args.minValue = 0.0f);
     RTX_OPTION("rtx.lensFlare", LensFlareQuality, quality, LensFlareQuality::Fast,
-               "How the ghosts are drawn: 0: Fast (paraxial optics after Lee and Eisemann 2013, each ghost placed by a few real\n"
-               "rays), 1: Ray Traced (grids of real rays through the lens's surfaces, Hullin et al. 2011, with their aberrations,\n"
-               "caustics, rims and vignetting).");
+               "0: Fast fits the shape and brightness of each ghost to a few rays through the lens (after Lee and Eisemann 2013).\n"
+               "1: Ray Traced follows a grid of rays through the lens to resolve caustics, rims and vignetting (Hullin et al. 2011).");
     RTX_OPTION_ARGS("rtx.lensFlare", int, maxGhosts, 32,
                     "Number of ghosts considered, those of every pair of reflecting surfaces that are brightest on axis. Ghosts\n"
                     "too faint to see are skipped. The rest of the lens's ghosts make up its veil in the convolution bloom.",
@@ -125,6 +124,7 @@ namespace dxvk {
     // What the ghost selection depends on.
     uint32_t m_selectionVersion = ~0u;
     uint32_t m_lensVersion = 0;
+    double m_selectionStopRadius = 0.0;
     float m_selectionMinSensorFromPupil = -1.0f;
     int m_selectionMaxGhosts = -1;
     uint32_t m_candidateCount = 0;
@@ -134,6 +134,10 @@ namespace dxvk {
     double m_stopRadius = 0.0;
     double m_entrancePupilRadius = 0.0;
 
+    LensIris::Settings m_apertureKey {};
+    float m_apertureAreaRadius = 1.0f;
+    float m_apertureReach = 0.0f;
+    Rc<DxvkBuffer> m_apertureBuffer;
     Rc<DxvkBuffer> m_ghostBuffer;
     Rc<DxvkBuffer> m_surfaceBuffer;
     uint32_t m_surfaceVersion = ~0u;
