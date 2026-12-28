@@ -194,6 +194,7 @@ namespace dxvk {
   }
 
   std::atomic<bool> RtxOptionImpl::s_isInitialized { false };
+  std::atomic<uint64_t> RtxOptionImpl::s_hashSetGeneration { 0 };
   bool RtxOptionImpl::s_registryShared = false;
 
   std::mutex& RtxOptionImpl::getRegistrySnapshotMutex() {
@@ -1217,7 +1218,9 @@ namespace dxvk {
       copyValue(optionValue.data, value);
       if (&value == &m_resolvedValue) {
         publishResolvedValue();
-        g_rtxOptionResolveGeneration.fetch_add(1, std::memory_order_release);
+        if (m_type == OptionType::HashSet) {
+          s_hashSetGeneration.fetch_add(1, std::memory_order_release);
+        }
       }
     }
     return valueHasChanged;

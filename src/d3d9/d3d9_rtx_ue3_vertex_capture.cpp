@@ -66,7 +66,7 @@ namespace dxvk {
       uint32_t cullMode;
       uint32_t frontFace;
       uint32_t positionSource;
-      uint32_t explicitPad0;
+      uint32_t useVertexCapturedTexcoords;
       uint64_t stableVsHash;
       Matrix4 objectToWorld;
     };
@@ -321,10 +321,11 @@ namespace dxvk {
         uint32_t(m_uvResolutionMode), m_forceIaTexcoordForOutlier);
     header.cullMode = uint32_t(geoData.cullMode);
     header.frontFace = uint32_t(geoData.frontFace);
-    // Positions from different sources are not interchangeable, so switching source (e.g. via
-    // ue3VertexCaptureSourceOverride) must not serve an entry captured through the other one.
+
+    // A cache hit restores both positions and texture coordinates.
     header.positionSource = uint32_t(m_activeCapturePositionSource);
-    // computed once per draw in internalPrepareDraw and shared with computeHash
+    header.useVertexCapturedTexcoords = m_frameOptions.useVertexCapturedTexcoords;
+
     header.stableVsHash = m_activeStableVsHash;
     header.objectToWorld = m_activeDrawCallState.transformData.objectToWorld;
 
@@ -901,7 +902,8 @@ namespace dxvk {
 
     const RasterGeometry& geoData = m_activeDrawCallState.geometryData;
 
-    const bool hasIaTexcoord = geoData.texcoordBuffer.defined();
+    const bool hasIaTexcoord = geoData.texcoordBuffer.defined()
+      && RtxGeometryUtils::isTexcoordFormatValid(geoData.texcoordBuffer.vertexFormat());
     const bool forceIaTexcoordForOutlier = m_forceIaTexcoordForOutlier && hasIaTexcoord;
 
     VertexCapturePlan plan;
@@ -912,10 +914,13 @@ namespace dxvk {
     uint32_t capturedTexcoordOutputRegister = std::numeric_limits<uint32_t>::max();
     switch (m_uvResolutionMode) {
     case UvResolutionMode::ProvenIa:
+      // The texture transform already includes any vertex shader scale and offset.
+      // Capturing the shader output in place of valid IA coordinates would apply them twice.
       if (!hasIaTexcoord) {
-        // proven IA set is missing from this draw's declaration (degenerate);
-        // the captured interpolant is still exact
         capturedTexcoordOutputRegister = FindVsTexcoordOutputRegister(vertexShader, m_texcoordIndex);
+        if (m_frameOptions.useVertexCapturedTexcoords && capturedTexcoordOutputRegister == std::numeric_limits<uint32_t>::max()) {
+          capturedTexcoordOutputRegister = FindUniqueVsTexcoordOutputRegister(vertexShader);
+        }
       }
       break;
     case UvResolutionMode::CaptureInterpolant:
@@ -941,50 +946,36 @@ namespace dxvk {
       capturedTexcoordOutputRegister = std::numeric_limits<uint32_t>::max();
     }
 
-    if (useVertexCapturedTexcoords()
-        && BoundShaderHasAnyUsageIndex(vertexShader, DxsoUsage::Texcoord, false)
-        && capturedTexcoordOutputRegister == std::numeric_limits<uint32_t>::max()) {
-      capturedTexcoordOutputRegister = FindUniqueVsTexcoordOutputRegister(vertexShader);
-    }
-
-    // Valid IA texcoords are only replaced by the VS output when opted in (useVertexCapturedTexcoords), as
-    // what a VS writes to TEXCOORD is not always a UV. CaptureInterpolant is exempt, being proven.
+    // Shaders can repurpose TEXCOORD for data unrelated to the material UVs.
     const bool captureVsTexcoords =
       BoundShaderHasAnyUsageIndex(vertexShader, DxsoUsage::Texcoord, false)
       && capturedTexcoordOutputRegister != std::numeric_limits<uint32_t>::max()
       && (m_uvResolutionMode == UvResolutionMode::CaptureInterpolant
-          || useVertexCapturedTexcoords()
-          || !geoData.texcoordBuffer.defined()
-          || !RtxGeometryUtils::isTexcoordFormatValid(geoData.texcoordBuffer.vertexFormat()));
+          || m_frameOptions.useVertexCapturedTexcoords
+          || !hasIaTexcoord);
 
     plan.captureTexcoords = captureVsTexcoords;
     plan.texcoordOutputRegister = capturedTexcoordOutputRegister;
 
-    // Captured positions are post-skinning, so a skinned draw takes its normal from the VS NORMAL output,
-    // then a COLOR0-encoded normal, then bone-skinned IA normals, and the bind-pose IA normal last.
     const bool vsOutputsNormal = BoundShaderHas(vertexShader, DxsoUsage::Normal, false);
     const bool vsHasNormalInput = BoundShaderHas(vertexShader, DxsoUsage::Normal, true);
     const bool normalFromDecl = geoData.normalBuffer.defined();
-    const bool isGpuSkinned = geoData.blendWeightBuffer.defined() || geoData.blendIndicesBuffer.defined();
-
     const bool vsOutputsColor0 = BoundShaderHas(vertexShader, DxsoUsage::Color, false);
     const bool hasBlendWeights = geoData.blendWeightBuffer.defined();
     const bool hasBlendIndices = geoData.blendIndicesBuffer.defined();
-    const bool hasAnyBlendStream = hasBlendWeights || hasBlendIndices;
+    const bool isGpuSkinned = hasBlendWeights || hasBlendIndices;
     const Ue3VsShaderCtabInfo* ue3CtabInfo = m_currentUe3CtabInfo.has_value() ? &(*m_currentUe3CtabInfo) : nullptr;
     const bool hasBoneMatricesInCtab = ue3CtabInfo != nullptr &&
                                        ue3CtabInfo->hasBoneMatrices &&
                                        ue3CtabInfo->boneMatricesRegisterCount >= 3;
-    const bool canUseBoneSkinnedNormalCapture =
-      isGpuSkinned &&
-      !vsOutputsNormal &&
-      !vsOutputsColor0 &&
-      vsHasNormalInput &&
-      normalFromDecl &&
-      hasAnyBlendStream &&
-      hasBoneMatricesInCtab;
 
-    if (Logger::logLevel() <= LogLevel::Debug) {
+    // DXSO only emits the normal write when the shader has a NORMAL input or output.
+    // UE3 can replace the input normal with a skinned normal when there is no output.
+    const bool canSkinNormal = m_frameOptions.ue3EngineMode && isGpuSkinned && !vsOutputsNormal && vsHasNormalInput;
+    const bool canUseColorNormalCapture = canSkinNormal && vsOutputsColor0;
+    const bool canUseBoneSkinnedNormalCapture = canSkinNormal && !vsOutputsColor0 && normalFromDecl && hasBoneMatricesInCtab;
+
+    if (m_frameOptions.ue3EngineMode && Logger::logLevel() <= LogLevel::Debug) {
       const uint32_t normalDiagKey =
         (vsOutputsNormal ? 1u : 0u) | (vsHasNormalInput ? 2u : 0u) |
         (normalFromDecl ? 4u : 0u) | (isGpuSkinned ? 8u : 0u) |
@@ -993,18 +984,24 @@ namespace dxvk {
         (hasBlendIndices ? 64u : 0u) |
         (hasBoneMatricesInCtab ? 128u : 0u) |
         (canUseBoneSkinnedNormalCapture ? 256u : 0u) |
-        (normalFromDecl ? (uint32_t(geoData.normalBuffer.vertexFormat()) << 8) : 0u);
+        (normalFromDecl ? (uint32_t(geoData.normalBuffer.vertexFormat()) << 9) : 0u);
       static fast_unordered_set s_loggedNormalDiag;
       if (s_loggedNormalDiag.insert(normalDiagKey).second) {
-        const char* caseLabel = "Case3-keepIA";
-        if (vsOutputsNormal) caseLabel = "Case1-vsOutputNormal";
-        else if (isGpuSkinned && vsOutputsColor0) caseLabel = "Case2a-COLOR0skinned";
-        else if (canUseBoneSkinnedNormalCapture) caseLabel = "Case2b-boneSkinCapture";
-        else if (isGpuSkinned && normalFromDecl) caseLabel = "Case2c-bindPoseFallback";
-        else if (isGpuSkinned) caseLabel = "Case2d-noNormals";
+        const char* pCaseLabel = "Case3-keepIA";
+        if (vsOutputsNormal) {
+          pCaseLabel = "Case1-vsOutputNormal";
+        } else if (canUseColorNormalCapture) {
+          pCaseLabel = "Case2a-COLOR0skinned";
+        } else if (canUseBoneSkinnedNormalCapture) {
+          pCaseLabel = "Case2b-boneSkinCapture";
+        } else if (isGpuSkinned && normalFromDecl) {
+          pCaseLabel = "Case2c-bindPoseFallback";
+        } else if (isGpuSkinned) {
+          pCaseLabel = "Case2d-noNormals";
+        }
 
         Logger::debug(str::format(
-          "[RTX-Compatibility] Vertex capture normal [", caseLabel, "]: vsOutputsNormal=", vsOutputsNormal,
+          "[RTX-Compatibility] Vertex capture normal [", pCaseLabel, "]: vsOutputsNormal=", vsOutputsNormal,
           ", vsHasNormalInput=", vsHasNormalInput,
           ", normalFromDecl=", normalFromDecl,
           normalFromDecl ? str::format(", declFmt=", geoData.normalBuffer.vertexFormat()).c_str() : "",
@@ -1017,7 +1014,6 @@ namespace dxvk {
       }
     }
 
-    
     switch (positionSource) {
     case Ue3CapturePositionSource::InputAssembler:
       vertexCaptureFlags |= kVertexCaptureFlag_PositionFromInput;
@@ -1029,20 +1025,17 @@ namespace dxvk {
       break;
     }
 
-    if (vsOutputsNormal && (m_frameOptions.useVertexCapturedNormals || m_frameOptions.ue3EngineMode)) {
-      // 1: VS outputs NORMAL - use vertex-captured normals (they match the captured positions)
+    if (!m_frameOptions.ue3EngineMode) {
+      plan.captureNormals = m_frameOptions.useVertexCapturedNormals && (vsOutputsNormal || vsHasNormalInput);
+    } else if (vsOutputsNormal) {
       plan.captureNormals = true;
-    } else if (isGpuSkinned && vsOutputsColor0) {
-      // 2: GPU-skinned mesh, VS doesn't output NORMAL but has COLOR0 output
-      // UE3 GpuSkinVertexFactory outputs the bone-transformed world-space tangent basis normal
-      // through COLOR0 as (normal * 0.5 + 0.5), so we tell the vertex capture shader to decode COLOR0
-      // as the normal source instead of using the bind-pose IA NORMAL
+    } else if (canUseColorNormalCapture) {
+      // UE3's GpuSkinVertexFactory encodes the skinned normal in COLOR0 as normal * 0.5 + 0.5.
       vertexCaptureFlags |= kVertexCaptureFlag_NormalFromColor0;
       plan.captureNormals = true;
       ONCE(Logger::info("[RTX-Compatibility] UE3 GPU-skinned mesh: capturing normal from VS COLOR0 output (skinned tangent basis)."));
     } else if (canUseBoneSkinnedNormalCapture) {
-      // 2b: GPU-skinned mesh without VS NORMAL/COLOR0 output
-      // reconstruct skinned normals in the vertex capture shader using BoneMatrices from VS constants
+      // Reconstruct skinned normals using BoneMatrices from the vertex shader constants.
       vertexCaptureFlags |= kVertexCaptureFlag_NormalBoneSkinning;
       if (geoData.normalBuffer.vertexFormat() == VK_FORMAT_R8G8B8A8_UNORM) {
         vertexCaptureFlags |= kVertexCaptureFlag_NormalInputEncodedUByte4;
@@ -1060,11 +1053,8 @@ namespace dxvk {
         ue3CtabInfo->boneMatricesRegisterIndex, ", boneRegCount=", ue3CtabInfo->boneMatricesRegisterCount,
         ", hasBlendWeights=", hasBlendWeights, ", hasBlendIndices=", hasBlendIndices, ").")));
     } else if (isGpuSkinned && normalFromDecl) {
-      // 2c: GPU-skinned but no COLOR0 output and no usable bone CTAB metadata
-      // keep bind-pose IA normals as smooth fallback, they're in the wrong orientation for animated poses (missing bone transform), but provide smooth per-vertex interpolation
-      ONCE(Logger::info("[RTX-Compatibility] UE3 GPU-skinned mesh without COLOR0 output: using bind-pose IA normals as smooth fallback."));
+      ONCE(Logger::info("[RTX-Compatibility] UE3 GPU-skinned mesh: using bind-pose IA normals as smooth fallback."));
     }
-    // 3 : non-skinned, VS doesn't output NORMAL, just keep IA normals from processVertices they're in the same object space as the captured positions anyway..
 
     // Check if we should/can get colors. UE3 passes its particle colour through the vertex shader
     // as a TEXCOORD interpolant (ParticleSpriteVertexFactory.usf), which takes the place of COLOR0.

@@ -93,26 +93,21 @@
 namespace dxvk {
 namespace components {
 
-// Forward declaration for function in rtx_component_list.cpp
-void forceComponentListLinking();
+void registerSingleTypeComponents();
 
-// Call all type variant creation functions to ensure static initializers run
-inline void forceAllFlexibleComponentInstantiations() {
-  // Force linking of rtx_component_list.cpp which contains explicit template instantiations
-  // for components with one shared flexible type.
-  forceComponentListLinking();
+inline void registerComponentTypes() {
+  // These classes provide custom callbacks and use REMIX_COMPONENT_BODY directly.
+  Counter::registerType();
+  RtxOptionLayerAction::registerType();
+  SphereLightOverride::registerType();
+  Toggle::registerType();
 
-  // Components that have multiple flexible types that can be different
-  // (i.e. Vector2 * float) each get their own cpp file that needs to be linked.
-  // Binary operations
+  registerSingleTypeComponents();
   createTypeVariantsForAdd();
   createTypeVariantsForDivide();
   createTypeVariantsForMultiply();
   createTypeVariantsForSubtract();
-  
-  // Comparison operations
   createTypeVariantsForEqualTo();
-  
 }
 }  // namespace components
 }  // namespace dxvk

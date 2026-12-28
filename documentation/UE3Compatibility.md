@@ -75,7 +75,9 @@ Diagnostics:
 - `rtx.d3d9.ue3RequireExactVertexCapture` drops draws that would unproject, so distance-dependent distortion cannot occur, at the cost of losing whatever the exact paths miss.
 - `rtx.d3d9.ue3VertexCaptureSourceOverride` forces one source for every draw. Toggling `0` (Auto) and `3` (Clip Reconstruction) on a long outdoor view is the A/B for the distortion.
 
-The static vertex-capture cache (`rtx.d3d9.ue3StaticLocalMeshVertexCaptureCache`) reuses captured vertex data from an earlier frame for local meshes, decals and foliage that are not moving. Exact-source captures do not depend on the camera, so they stay valid across frames. It refuses reconstruction-sourced captures (those depend on where the camera was), camera-facing factories (sprites, billboards, leaf cards), morphing terrain, terrain in general (a hit would suppress the draw the terrain baker needs), and skinned draws.
+The static vertex-capture cache (`rtx.d3d9.ue3StaticLocalMeshVertexCaptureCache`) reuses captured data across draws and frames for stationary local meshes, decals and foliage. Changing `rtx.useVertexCapturedTexcoords` selects a separate cache entry.
+
+Exact-source captures do not depend on the camera, so they stay valid across frames. It refuses reconstruction-sourced captures (those depend on where the camera was), camera-facing factories (sprites, billboards, leaf cards), morphing terrain, terrain in general (a hit would suppress the draw the terrain baker needs), and skinned draws.
 
 The key includes the object transform and the shader constants other than camera registers, so only a draw that repeats both can hit. Skinned meshes put bone matrices in that hash and would mint a new key every frame, which is why they are refused; a moving prop does the same through its transform. A capture gets a device-local buffer only after its key has been seen on `rtx.d3d9.ue3StaticLocalMeshVertexCaptureCacheWarmupFrames` distinct frames. Until then it is a few bytes of CPU bookkeeping. `rtx.d3d9.ue3StaticLocalMeshVertexCaptureCacheBudgetMiB` caps retained bytes and evicts LRU first. `...RetentionFrames` is a staleness bound and `...MaxEntries` a backstop for many tiny captures. Expired entries are recaptured when the mesh returns to view, so a short window at a high frame rate will expire them during ordinary camera movement.
 
@@ -140,7 +142,7 @@ Lowering `rtx.uniqueObjectDistance` is not a substitute. It does shrink the scan
 Cost is linear in instances once the above is in place, so the instance count is the remaining lever.
 
 - `rtx.d3d9.ue3MaxDecomposedInstances` is a hard ceiling and the bound that behaves for a dense cluster. It keeps a fixed subset: the instances the game lists first, which is spawn order, so a batch thins out roughly evenly rather than losing one side of itself.
-- `rtx.d3d9.ue3DecomposedInstanceCullDistance` (0, disabled) drops instances beyond a distance from the camera. It bounds what a far-off scatter costs while still on screen, but cannot help with a cluster you are standing in, where every instance is at much the same distance.
+- `rtx.d3d9.ue3DecomposedInstanceCullDistance` (0, disabled) drops instances beyond the chosen distance from the camera. Remix skips the batch if every instance is outside the limit. Use the instance ceiling for dense clusters close to the camera.
 
 Both must keep the *same* set frame to frame, which is why the ceiling is not "the instances nearest the camera" even though that sounds kinder. A view-dependent subset changes as you move, so instances appear and disappear. Worse, since each is named by its position in the game's buffer, a selection that also reorders the survivors renames every one and costs it its history. `Ue3DecomposedInstance::sourceIndex` carries the buffer position through culling for exactly that reason.
 
@@ -547,6 +549,8 @@ So under UE3 the interpolant is borrowed from the shader's other material sample
 A Remix surface normally gets its UV set from the winning albedo sampler. UE3 materials can read a base map and a decal, blend or overlay from different mesh UV sets. Scaling the base UVs cannot reproduce a different unwrap.
 
 With `rtx.d3d9.ue3LogUvResolution` on, compare `iaSet=` and `stage=` for the same pixel shader. `rtx.preferredAlbedoTextures` can change which set wins. [Composite detail](#independent-uv-sets) and [flow layers](#flow-layers) can also use a second set in the vertex colour slot.
+
+When Remix can trace the vertex shader transform back to mesh UVs, it applies the transform once to those UVs. For a texture that still uses the wrong coordinates, add its hash to `rtx.d3d9.vsTexcoordCaptureOutlierTextures` to keep valid mesh UVs even with `rtx.useVertexCapturedTexcoords` enabled.
 
 The runtime reads aligned half pairs directly and packs float or unaligned pairs into a staging buffer. A genuine vertex colour takes priority. `RasterGeometry::computeRenderGeometryHash` includes the index and contents of the second set so two draws with identical primary UVs cannot reuse different detail coordinates. The asset hash and captured mesh ID exclude this stream.
 

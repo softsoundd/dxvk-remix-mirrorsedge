@@ -121,12 +121,19 @@ namespace dxvk {
 
     ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
 
+    // Switching modes can leave bloom active without a resize or a new activation.
     if (mode() == BloomMode::Convolution) {
+      if (m_bloomBuffer[0].isValid()) {
+        releaseTargetResource();
+      }
       m_convolution.dispatch(ctx, inOutColorBuffer, pSunProbe);
       return;
     }
 
-    m_convolution.releaseResources();
+    if (!m_bloomBuffer[0].isValid()) {
+      Rc<DxvkContext> baseCtx = ctx;
+      createTargetResource(baseCtx, inOutColorBuffer.image->info().extent);
+    }
 
     const Resources::Resource* res[] = {
       &inOutColorBuffer,
@@ -236,6 +243,11 @@ namespace dxvk {
   }
 
   void DxvkBloom::createTargetResource(Rc<DxvkContext>& ctx, const VkExtent3D& targetExtent) {
+    if (mode() == BloomMode::Convolution) {
+      return;
+    }
+
+    m_convolution.releaseResources();
     for (uint32_t i = 0; i < std::size(m_bloomBuffer); i++) {
       const uint32_t divisor = (1U << (i + 1));
 

@@ -207,8 +207,9 @@ def check_screenshot(run_dir):
     return passed
 
 
-# Warnings of calls that the runtime rejected, which the bridge reports as successful to the app.
-REJECTED_CALL_WARNINGS = ("requires rtx.gpuResidentScene", "handle not found", "are not supported")
+# The app cannot see calls the runtime rejected or a device left alive at server shutdown.
+RUNTIME_FAILURES = ("requires rtx.gpuResidentScene", "handle not found", "are not supported",
+                    "common device objects were not disposed of")
 
 
 def check_runtime_log(run_dir):
@@ -217,10 +218,10 @@ def check_runtime_log(run_dir):
         print("FAILED: The runtime did not write {}.".format(log_path), flush=True)
         return False
     with open(log_path, "r", errors="replace") as log:
-        rejected = [line.rstrip() for line in log if any(warning in line for warning in REJECTED_CALL_WARNINGS)]
-    for line in rejected:
-        print("FAILED: The runtime rejected a call: {}".format(line), flush=True)
-    return not rejected
+        failures = [line.rstrip() for line in log if any(message in line for message in RUNTIME_FAILURES)]
+    for line in failures:
+        print("FAILED: {}".format(line), flush=True)
+    return not failures
 
 
 def run(test_exe, client_dll, server_exe):

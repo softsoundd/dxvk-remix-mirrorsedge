@@ -20,8 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
-// Explicit template instantiations for flexible components.
-// This file exists to avoid exceeding object file section limits when compiling rtx_graph_batch.cpp.
+// Keep the flexible types in a separate translation unit to stay below the object file section limit.
 
 #include "components/clamp.h"
 #include "components/conditionally_store.h"
@@ -40,59 +39,49 @@
 namespace dxvk {
 namespace components {
 
-// Macro to instantiate all types supported by "Any" property type
 #define INSTANTIATE_ANY_TYPES(ComponentClass) \
-  template class ComponentClass<RtComponentPropertyType::Float>; \
-  template class ComponentClass<RtComponentPropertyType::Float2>; \
-  template class ComponentClass<RtComponentPropertyType::Float3>; \
-  template class ComponentClass<RtComponentPropertyType::Float4>; \
-  template class ComponentClass<RtComponentPropertyType::Bool>; \
-  template class ComponentClass<RtComponentPropertyType::Enum>; \
-  template class ComponentClass<RtComponentPropertyType::Hash>; \
-  template class ComponentClass<RtComponentPropertyType::Prim>; \
-  template class ComponentClass<RtComponentPropertyType::String>;
+  ComponentClass<RtComponentPropertyType::Float>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float2>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float3>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float4>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Bool>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Enum>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Hash>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Prim>::registerType(); \
+  ComponentClass<RtComponentPropertyType::String>::registerType();
 
-// Macro to instantiate all types supported by "NumberOrVector" property type
 #define INSTANTIATE_NUMBER_OR_VECTOR_TYPES(ComponentClass) \
-  template class ComponentClass<RtComponentPropertyType::Float>; \
-  template class ComponentClass<RtComponentPropertyType::Float2>; \
-  template class ComponentClass<RtComponentPropertyType::Float3>; \
-  template class ComponentClass<RtComponentPropertyType::Float4>;
+  ComponentClass<RtComponentPropertyType::Float>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float2>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float3>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float4>::registerType();
 
-// Macro to instantiate vector types only (no Float)
 #define INSTANTIATE_VECTOR_TYPES(ComponentClass) \
-  template class ComponentClass<RtComponentPropertyType::Float2>; \
-  template class ComponentClass<RtComponentPropertyType::Float3>; \
-  template class ComponentClass<RtComponentPropertyType::Float4>;
+  ComponentClass<RtComponentPropertyType::Float2>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float3>::registerType(); \
+  ComponentClass<RtComponentPropertyType::Float4>::registerType();
 
-// Components supporting "Any" type
-INSTANTIATE_ANY_TYPES(ConditionallyStore)
-INSTANTIATE_ANY_TYPES(PreviousFrameValue)
-INSTANTIATE_ANY_TYPES(Select)
+void registerSingleTypeComponents() {
+  INSTANTIATE_ANY_TYPES(ConditionallyStore)
+  INSTANTIATE_ANY_TYPES(PreviousFrameValue)
+  INSTANTIATE_ANY_TYPES(Select)
 
-// Components supporting "NumberOrVector" type
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Clamp)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Invert)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Loop)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Max)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Min)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Remap)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Smooth)
-INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Velocity)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Clamp)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Invert)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Loop)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Max)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Min)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Remap)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Smooth)
+  INSTANTIATE_NUMBER_OR_VECTOR_TYPES(Velocity)
 
-// Components supporting vector types only
-INSTANTIATE_VECTOR_TYPES(Normalize)
-INSTANTIATE_VECTOR_TYPES(VectorLength)
+  INSTANTIATE_VECTOR_TYPES(Normalize)
+  INSTANTIATE_VECTOR_TYPES(VectorLength)
+}
 
 #undef INSTANTIATE_ANY_TYPES
 #undef INSTANTIATE_NUMBER_OR_VECTOR_TYPES
 #undef INSTANTIATE_VECTOR_TYPES
-
-// Force the linker to include this object file by providing a function that gets called externally
-void forceComponentListLinking() {
-  // This function exists solely to ensure this object file is linked.
-  // It's called from forceAllFlexibleComponentInstantiations() in rtx_component_list.h
-}
 
 }  // namespace components
 }  // namespace dxvk

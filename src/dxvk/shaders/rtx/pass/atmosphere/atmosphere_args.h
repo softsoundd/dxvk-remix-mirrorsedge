@@ -45,16 +45,16 @@ struct AtmosphereMultiscatteringBakeArgs {
 struct AtmosphereArgs {
   vec3 sunDirection;  // Apparent direction at the observer, Y-up
   float planetRadius;  // in km
-  
+
   // Illuminance driving the light scattered by air molecules. In the Physical coefficient mode this
   // carries the Rayleigh sky's spectral weights, which differ slightly from the direct sun's
   // (sunDiscIlluminance) and from the aerosol's (sunIlluminanceAerosol).
   vec3 sunIlluminance;
   float atmosphereThickness;  // in km
-  
+
   vec3 rayleighScattering;
   float mieAnisotropy;  // Aerosol phase asymmetry g [-1, 1]
-  
+
   vec3 mieScattering;  // Ground level scattering coefficients (km^-1)
   float sunRayBrightness;  // Multiplier for direct sun ray brightness
 
@@ -65,17 +65,17 @@ struct AtmosphereArgs {
   // Ozone absorption (important for realistic sunset colors per Hillaire paper Section 3.4)
   vec3 ozoneAbsorption;  // Absorption coefficients (km^-1)
   float ozoneLayerAltitude;  // Peak altitude of the ozone tent profile (km)
-  
+
   uint transmittanceLutWidth;
   uint transmittanceLutHeight;
   uint multiscatteringLutSize;
   uint skyViewLutWidth;
-  
+
   uint skyViewLutHeight;
   float ozoneLayerWidth;  // Half-width of the ozone tent profile (km)
   float viewAltitude;     // Altitude of the baked LUTs' viewpoint (km), quantised when following the camera
   float sunVerticalScale; // Apparent vertical diameter divided by the geometric diameter
-  
+
   // Derived parameters (computed on CPU)
   float atmosphereRadius;  // planetRadius + atmosphereThickness
   float rayleighScaleHeight;  // exponential density falloff for Rayleigh (km)

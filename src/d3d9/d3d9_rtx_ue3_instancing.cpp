@@ -539,12 +539,10 @@ namespace dxvk {
     }
   }
 
-  // Recover the placements UE3 hid in the instance-data stream. Done before the capture source is
-  // resolved so that path can prefer input-assembler positions once the placements are in hand:
-  // object-space positions are only usable if there is a transform to place them with.
-  void D3D9Rtx::readUe3DrawInstances(const VertexContext vertexContext[caps::MaxStreams],
-                                     const DrawContext& drawContext,
-                                     const RasterGeometry& geoData) {
+  // Recover the instance transforms before capture selects object-space positions.
+  bool D3D9Rtx::prepareUe3DrawInstances(const VertexContext vertexContext[caps::MaxStreams],
+                                       const DrawContext& drawContext,
+                                       const RasterGeometry& geoData) {
     m_ue3InstanceTransformReadFailure = nullptr;
     if (m_currentUe3Instancing.instanceCount > 1) {
       const char* readReason = "";
@@ -580,12 +578,15 @@ namespace dxvk {
           m_ue3InstancedStatCulledDistance += culledByDistance;
           m_ue3InstancedStatCulledBudget += culledByBudget;
         }
-      } else {
-        // Without placements, input-assembler positions would put the mesh at the world origin, so
-        // the draw is refused below rather than rendered somewhere it does not belong.
-        m_ue3InstanceTransformReadFailure = readReason;
+
+        // An empty list would otherwise submit one mesh without an instance transform.
+        return !m_ue3DecomposedInstances.empty();
       }
+
+      // Capture source selection handles a missing transform and reports the reason.
+      m_ue3InstanceTransformReadFailure = readReason;
     }
+    return true;
   }
 
 }

@@ -403,149 +403,67 @@ namespace dxvk {
     categories.clr(category);
   }
 
-  // REMIX-231: merged category lookup table. Maps a tagged hash to a bitmask of the
-  // categories whose option sets contain it, so per-draw categorization is 2-3 table
-  // probes instead of ~23 option accesses (each takes the global option mutex) times
-  // 3 hash tiers of set probes. Rebuilt whenever any option's resolved value changed since
-  // the last build (g_rtxOptionResolveGeneration); refreshed once per frame from
-  // D3D9Rtx::EndFrame and lazily on first use.
-  // Accessed only from the app thread that submits draw calls.
-  namespace {
-    constexpr uint64_t kCategoryLookupTableNeverBuilt = ~0ull;
-
-    struct CategoryLookupTable {
-      uint64_t generation = kCategoryLookupTableNeverBuilt;
-      fast_unordered_cache<uint32_t> bits;
-
-      uint32_t lookup(const XXH64_hash_t h) const {
-        if (h == kEmptyHash) {
-          return 0u;
-        }
-        const auto it = bits.find(h);
-        return it != bits.end() ? it->second : 0u;
+  void TextureCategoryTable::rebuild() {
+    static_assert(static_cast<uint32_t>(InstanceCategories::Count) <= sizeof(CategoryFlags::IntType) * 8);
+    m_categories.clear();
+    const auto add = [this](InstanceCategories category, const RtxOption<fast_unordered_set>& option) {
+      for (XXH64_hash_t hash : option.getValueNoLock()) {
+        m_categories[hash].set(category);
       }
     };
-    CategoryLookupTable s_categoryLookupTable;
 
-    constexpr uint32_t categoryBit(const InstanceCategories category) {
-      return 1u << static_cast<uint32_t>(category);
-    }
+    add(InstanceCategories::WorldUI, RtxOptions::worldSpaceUiTexturesObject());
+    add(InstanceCategories::WorldMatte, RtxOptions::worldSpaceUiBackgroundTexturesObject());
+    add(InstanceCategories::Ignore, RtxOptions::ignoreTexturesObject());
+    add(InstanceCategories::IgnoreLights, RtxOptions::ignoreLightsObject());
+    add(InstanceCategories::IgnoreAntiCulling, RtxOptions::antiCullingTexturesObject());
+    add(InstanceCategories::IgnoreMotionBlur, RtxOptions::motionBlurMaskOutTexturesObject());
+    add(InstanceCategories::IgnoreOpacityMicromap, RtxOptions::opacityMicromapIgnoreTexturesObject());
+    add(InstanceCategories::IgnoreAlphaChannel, RtxOptions::ignoreAlphaOnTexturesObject());
+    add(InstanceCategories::IgnoreBakedLighting, RtxOptions::ignoreBakedLightingTexturesObject());
+    add(InstanceCategories::Hidden, RtxOptions::hideInstanceTexturesObject());
+    add(InstanceCategories::Particle, RtxOptions::particleTexturesObject());
+    add(InstanceCategories::Beam, RtxOptions::beamTexturesObject());
+    add(InstanceCategories::DecalStatic, RtxOptions::decalTexturesObject());
+    add(InstanceCategories::DecalDynamic, RtxOptions::dynamicDecalTexturesObject());
+    add(InstanceCategories::DecalSingleOffset, RtxOptions::singleOffsetDecalTexturesObject());
+    add(InstanceCategories::DecalNoOffset, RtxOptions::nonOffsetDecalTexturesObject());
+    add(InstanceCategories::AnimatedWater, RtxOptions::animatedWaterTexturesObject());
+    add(InstanceCategories::Sludge, RtxOptions::sludgeTexturesObject());
+    add(InstanceCategories::ThirdPersonPlayerModel, RtxOptions::playerModelTexturesObject());
+    add(InstanceCategories::ThirdPersonPlayerBody, RtxOptions::playerModelBodyTexturesObject());
+    add(InstanceCategories::Terrain, RtxOptions::terrainTexturesObject());
+    add(InstanceCategories::Sky, RtxOptions::skyBoxTexturesObject());
+    add(InstanceCategories::ParticleEmitter, RtxOptions::particleEmitterTexturesObject());
+    add(InstanceCategories::HairCards, RtxOptions::hairCardTexturesObject());
+    add(InstanceCategories::ViewModel, RtxOptions::viewModelTexturesObject());
+    add(InstanceCategories::CullBackfacesInShadows, RtxOptions::cullBackfacesInShadowTexturesObject());
+    add(InstanceCategories::SmoothNormals, RtxOptions::smoothNormalsTexturesObject());
+    add(InstanceCategories::GlassPanels, RtxOptions::glassPanelTexturesObject());
   }
 
-  void DrawCallState::refreshCategoryLookupTable() {
-    static_assert(static_cast<uint32_t>(InstanceCategories::Count) <= 32, "Category bits must fit in uint32_t");
-
-    const uint64_t generation = g_rtxOptionResolveGeneration.load(std::memory_order_acquire);
-    if (generation == s_categoryLookupTable.generation) {
-      return;
+  CategoryFlags TextureCategoryTable::getCategories(XXH64_hash_t hash) const {
+    if (hash == kEmptyHash) {
+      return {};
     }
-
-    // The accessors take the option mutex themselves, so gather the (stable) set addresses
-    // before holding it below.
-    const std::pair<InstanceCategories, const fast_unordered_set*> categorySets[] = {
-      { InstanceCategories::WorldUI, &RtxOptions::worldSpaceUiTextures() },
-      { InstanceCategories::WorldMatte, &RtxOptions::worldSpaceUiBackgroundTextures() },
-      { InstanceCategories::Ignore, &RtxOptions::ignoreTextures() },
-      { InstanceCategories::IgnoreLights, &RtxOptions::ignoreLights() },
-      { InstanceCategories::IgnoreAntiCulling, &RtxOptions::antiCullingTextures() },
-      { InstanceCategories::IgnoreMotionBlur, &RtxOptions::motionBlurMaskOutTextures() },
-      { InstanceCategories::IgnoreOpacityMicromap, &RtxOptions::opacityMicromapIgnoreTextures() },
-      { InstanceCategories::IgnoreAlphaChannel, &RtxOptions::ignoreAlphaOnTextures() },
-      { InstanceCategories::IgnoreBakedLighting, &RtxOptions::ignoreBakedLightingTextures() },
-      { InstanceCategories::Hidden, &RtxOptions::hideInstanceTextures() },
-      { InstanceCategories::Particle, &RtxOptions::particleTextures() },
-      { InstanceCategories::Beam, &RtxOptions::beamTextures() },
-      { InstanceCategories::DecalStatic, &RtxOptions::decalTextures() },
-      { InstanceCategories::DecalDynamic, &RtxOptions::dynamicDecalTextures() },
-      { InstanceCategories::DecalSingleOffset, &RtxOptions::singleOffsetDecalTextures() },
-      { InstanceCategories::DecalNoOffset, &RtxOptions::nonOffsetDecalTextures() },
-      { InstanceCategories::AnimatedWater, &RtxOptions::animatedWaterTextures() },
-      { InstanceCategories::Sludge, &RtxOptions::sludgeTextures() },
-      { InstanceCategories::ThirdPersonPlayerModel, &RtxOptions::playerModelTextures() },
-      { InstanceCategories::ThirdPersonPlayerBody, &RtxOptions::playerModelBodyTextures() },
-      { InstanceCategories::Terrain, &RtxOptions::terrainTextures() },
-      { InstanceCategories::Sky, &RtxOptions::skyBoxTextures() },
-      { InstanceCategories::ParticleEmitter, &RtxOptions::particleEmitterTextures() },
-      { InstanceCategories::HairCards, &RtxOptions::hairCardTextures() },
-      { InstanceCategories::ViewModel, &RtxOptions::viewModelTextures() },
-      { InstanceCategories::CullBackfacesInShadows, &RtxOptions::cullBackfacesInShadowTextures() },
-      { InstanceCategories::SmoothNormals, &RtxOptions::smoothNormalsTextures() },
-      { InstanceCategories::GlassPanels, &RtxOptions::glassPanelTextures() },
-    };
-
-    // Under the option mutex: the CS thread assigns whole sets (RtxOptionImpl::copyValue) under it
-    // when it resolves pending option changes.
-    {
-      std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
-      s_categoryLookupTable.bits.clear();
-      for (const auto& [category, set] : categorySets) {
-        const uint32_t bit = categoryBit(category);
-        for (const XXH64_hash_t hash : *set) {
-          s_categoryLookupTable.bits[hash] |= bit;
-        }
-      }
-    }
-    // A change resolved between the load above and the build is picked up by the next refresh.
-    s_categoryLookupTable.generation = generation;
+    const auto it = m_categories.find(hash);
+    return it == m_categories.end() ? CategoryFlags() : it->second;
   }
 
-  void DrawCallState::setupCategoriesForTexture() {
-    // lazy first-frame initialization; steady-state refreshes happen once per frame
-    if (unlikely(s_categoryLookupTable.generation == kCategoryLookupTableNeverBuilt)) {
-      refreshCategoryLookupTable();
-    }
-
-    // support tagging at every UE3 MaterialInstanceConstant identity tier:
-    //   child (materialHash), shader+texture-set group (textureSetShaderHash), parent (textureHash)
+  void DrawCallState::setupCategoriesForTexture(const TextureCategoryTable& table) {
+    // UE3 tags can target one material, a group sharing textures and a shader, or the base texture.
     const XXH64_hash_t textureHash = materialData.getColorTexture().getImageHash();
     const XXH64_hash_t materialHash = materialData.getHash();
     const XXH64_hash_t textureSetShaderHash = materialData.getTextureSetAndShaderHash();
 
-    uint32_t matchedBits = s_categoryLookupTable.lookup(materialHash) | s_categoryLookupTable.lookup(textureHash);
-    if (textureSetShaderHash != kEmptyHash && textureSetShaderHash != materialHash) {
-      matchedBits |= s_categoryLookupTable.lookup(textureSetShaderHash);
+    categories.set(table.getCategories(materialHash));
+    if (textureHash != materialHash) {
+      categories.set(table.getCategories(textureHash));
     }
-
-    auto matched = [matchedBits](const InstanceCategories category) {
-      return (matchedBits & categoryBit(category)) != 0;
-    };
-
-    setCategory(InstanceCategories::WorldUI, matched(InstanceCategories::WorldUI));
-    setCategory(InstanceCategories::WorldMatte, matched(InstanceCategories::WorldMatte));
-
-    setCategory(InstanceCategories::Ignore, matched(InstanceCategories::Ignore));
-    setCategory(InstanceCategories::IgnoreLights, matched(InstanceCategories::IgnoreLights));
-    setCategory(InstanceCategories::IgnoreAntiCulling, matched(InstanceCategories::IgnoreAntiCulling));
-    setCategory(InstanceCategories::IgnoreMotionBlur, matched(InstanceCategories::IgnoreMotionBlur));
-    setCategory(InstanceCategories::IgnoreOpacityMicromap, matched(InstanceCategories::IgnoreOpacityMicromap) || isUsingRaytracedRenderTarget);
-    setCategory(InstanceCategories::IgnoreAlphaChannel, matched(InstanceCategories::IgnoreAlphaChannel));
-    setCategory(InstanceCategories::IgnoreBakedLighting, matched(InstanceCategories::IgnoreBakedLighting));
-
-    setCategory(InstanceCategories::Hidden, matched(InstanceCategories::Hidden));
-
-    setCategory(InstanceCategories::Particle, matched(InstanceCategories::Particle));
-    setCategory(InstanceCategories::Beam, matched(InstanceCategories::Beam));
-
-    setCategory(InstanceCategories::DecalStatic, matched(InstanceCategories::DecalStatic));
-    setCategory(InstanceCategories::DecalDynamic, matched(InstanceCategories::DecalDynamic));
-    setCategory(InstanceCategories::DecalSingleOffset, matched(InstanceCategories::DecalSingleOffset));
-    setCategory(InstanceCategories::DecalNoOffset, matched(InstanceCategories::DecalNoOffset));
-
-    setCategory(InstanceCategories::AnimatedWater, matched(InstanceCategories::AnimatedWater));
-    setCategory(InstanceCategories::Sludge, matched(InstanceCategories::Sludge));
-
-    setCategory(InstanceCategories::ThirdPersonPlayerModel, matched(InstanceCategories::ThirdPersonPlayerModel));
-    setCategory(InstanceCategories::ThirdPersonPlayerBody, matched(InstanceCategories::ThirdPersonPlayerBody));
-
-    setCategory(InstanceCategories::Terrain, matched(InstanceCategories::Terrain));
-    setCategory(InstanceCategories::Sky, matched(InstanceCategories::Sky));
-
-    setCategory(InstanceCategories::ParticleEmitter, matched(InstanceCategories::ParticleEmitter));
-    setCategory(InstanceCategories::HairCards, matched(InstanceCategories::HairCards));
-    setCategory(InstanceCategories::ViewModel, matched(InstanceCategories::ViewModel));
-    setCategory(InstanceCategories::CullBackfacesInShadows, matched(InstanceCategories::CullBackfacesInShadows));
-    setCategory(InstanceCategories::SmoothNormals, matched(InstanceCategories::SmoothNormals));
-    setCategory(InstanceCategories::GlassPanels, matched(InstanceCategories::GlassPanels));
+    if (textureSetShaderHash != materialHash && textureSetShaderHash != textureHash) {
+      categories.set(table.getCategories(textureSetShaderHash));
+    }
+    setCategory(InstanceCategories::IgnoreOpacityMicromap, isUsingRaytracedRenderTarget);
   }
 
   void DrawCallState::setupCategoriesForGeometry() {

@@ -513,16 +513,14 @@ public:
   virtual const RtComponentSpec* getSpec() const = 0;
 };
 
-// Base class that handles registration
 template<typename Derived>
 class RtRegisteredComponentBatch : public RtComponentBatch {
-private:
+public:
   static bool registerType() {
     registerComponentSpec(Derived::getStaticSpec());
     return true;
   }
-  static inline bool registered = registerType();
-public:
+
   const RtComponentSpec* getSpec() const final {
     return Derived::getStaticSpec();
   }

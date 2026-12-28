@@ -173,7 +173,6 @@ public: \
         RtComponentSpec& spec = s_spec; \
         __VA_ARGS__; \
       } \
-      /* Note: registerComponentSpec() is called by RtRegisteredComponentBatch<Derived>::registerType() */ \
       /* Validate the spec after all properties are set */ \
       if (!s_spec.isValid()) { \
         Logger::err(str::format("Invalid component spec for ", #componentClass)); \
@@ -183,7 +182,8 @@ public: \
     return &s_spec; \
   }
 
-// Standard component with concrete types - creates a single type alias
+// The linker can discard unreferenced inline template variables and their initializers.
+// Register each concrete component at namespace scope in the translation unit that includes it.
 // The variable arguments here and in the X_ property list macros are used to pass in optional values.
 // See RtComponentSpec and RtComponentPropertySpec in rtx_graph_types.h for the lists of optional values.
 #define REMIX_COMPONENT(componentClass, uiName, categories, docString, versionNumber, X_INPUTS, X_STATES, X_OUTPUTS, ...) \
@@ -192,4 +192,5 @@ private: \
   REMIX_COMPONENT_GENERATE_PROP_TYPES(X_INPUTS, X_STATES, X_OUTPUTS) \
   REMIX_COMPONENT_BODY(componentClass, uiName, categories, docString, versionNumber, X_INPUTS, X_STATES, X_OUTPUTS, __VA_ARGS__) \
   void updateRange(const Rc<DxvkContext>& context, const size_t start, const size_t end) final; \
-};
+}; \
+[[maybe_unused]] static const bool k##componentClass##Registered = componentClass::registerType();

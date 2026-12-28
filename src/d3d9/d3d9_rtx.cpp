@@ -56,6 +56,7 @@ namespace dxvk {
   D3D9Rtx::D3D9Rtx(D3D9DeviceEx* d3d9Device, bool enableDrawCallConversion)
     : m_rtStagingData(d3d9Device->GetDXVKDevice(), "RtxStagingDataAlloc: D3D9", (VkMemoryPropertyFlagBits) (VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
     , m_parent(d3d9Device)
+    , m_sceneManager(d3d9Device->GetDXVKDevice()->getCommon()->getSceneManager())
     , m_enableDrawCallConversion(enableDrawCallConversion) {
     BridgeMessageChannel::get().registerHandler(kGamePatchStatusMsgName, [](uint32_t active, uint32_t notFound) {
       s_ue3GamePatchStatus.store(kUe3GamePatchAnswered | (uint64_t(notFound & 0xFFFFu) << 16) | (active & 0xFFFFu),
@@ -126,15 +127,12 @@ namespace dxvk {
   void D3D9Rtx::refreshFrameOptionCache() {
     FrameOptionCache& o = m_frameOptions;
 
-    // Reads use the xObject().get() accessor form (the same locked read as x()) so
-    // the plain x() spelling never appears in this function: any plain option
-    // accessor found in per-draw code is then, by construction, an un-snapshotted
-    // per-draw locked read that should be moved into this cache.
     o.orthographicIsUI = orthographicIsUIObject().get();
     o.preTransformedVerticesIsUI = preTransformedVerticesIsUIObject().get();
     o.allowCubemaps = allowCubemapsObject().get();
     o.useVertexCapture = useVertexCaptureObject().get();
     o.useVertexCapturedNormals = useVertexCapturedNormalsObject().get();
+    o.useVertexCapturedTexcoords = useVertexCapturedTexcoordsObject().get();
     o.useWorldMatricesForShaders = useWorldMatricesForShadersObject().get();
     o.ue3EngineMode = ue3EngineModeObject().get();
     o.autoRaytracedRenderTargetFromFullscreenComposite = autoRaytracedRenderTargetFromFullscreenCompositeObject().get();
@@ -151,7 +149,7 @@ namespace dxvk {
     o.discardCaptureOnlyDrawFragments = discardCaptureOnlyDrawFragmentsObject().get();
     o.skipRenderTargetCopies = skipRenderTargetCopiesObject().get();
     Ue3StaticVertexCaptureCache::Settings& captureCache = o.ue3StaticVertexCaptureCache;
-    captureCache.enabled = ue3StaticLocalMeshVertexCaptureCacheObject().get();
+    captureCache.enabled = o.ue3EngineMode && o.useVertexCapture && ue3StaticLocalMeshVertexCaptureCacheObject().get();
     captureCache.warmupFrames = ue3StaticLocalMeshVertexCaptureCacheWarmupFramesObject().get();
     captureCache.budgetMiB = ue3StaticLocalMeshVertexCaptureCacheBudgetMiBObject().get();
     captureCache.maxEntries = ue3StaticLocalMeshVertexCaptureCacheMaxEntriesObject().get();
@@ -257,45 +255,37 @@ namespace dxvk {
   }
 
   void D3D9Rtx::refreshFrameOptionSets() {
-    const uint64_t generation = g_rtxOptionResolveGeneration.load(std::memory_order_acquire);
-    if (generation == m_frameOptionSets.generation) {
+    if (RtxOptionImpl::getHashSetGeneration() == m_frameOptionSets.generation) {
       return;
     }
 
-    // The accessors take the option mutex themselves, so gather the source addresses before holding it.
     FrameOptionSets& s = m_frameOptionSets;
-    const std::pair<fast_unordered_set*, const fast_unordered_set*> sets[] = {
-      { &s.uiTextures, &RtxOptions::uiTexturesObject().get() },
-      { &s.deferredUiTextures, &RtxOptions::deferredUiTexturesObject().get() },
-      { &s.deferredUiPixelShaders, &deferredUiPixelShadersObject().get() },
-      { &s.lightmapTextures, &RtxOptions::lightmapTexturesObject().get() },
-      { &s.neverAlbedoTextures, &RtxOptions::neverAlbedoTexturesObject().get() },
-      { &s.preferredAlbedoTextures, &RtxOptions::preferredAlbedoTexturesObject().get() },
-      { &s.ue3CompositeMaterialTextures, &RtxOptions::ue3CompositeMaterialTexturesObject().get() },
-      { &s.ignoreBakedLightingTextures, &RtxOptions::ignoreBakedLightingTexturesObject().get() },
-      { &s.raytracedRenderTargetTextures, &RtxOptions::raytracedRenderTargetTexturesObject().get() },
-      { &s.vsTexcoordCaptureOutlierTextures, &vsTexcoordCaptureOutlierTexturesObject().get() },
-      { &s.ue3MicConstantIdentityExcludedShaders, &ue3MicConstantIdentityExcludedShadersObject().get() },
-      { &s.ue3MicConstantIdentityExcludedMaterials, &ue3MicConstantIdentityExcludedMaterialsObject().get() },
-      { &s.ue3MicIdentityExcludedTextureDescHashes, &ue3MicIdentityExcludedTextureDescHashesObject().get() },
-      { &s.ue3HighlightTintExcludedMaterials, &ue3HighlightTintExcludedMaterialsObject().get() },
-      { &s.ue3MaterialFadeExcludedMaterials, &ue3MaterialFadeExcludedMaterialsObject().get() },
-      { &s.ue3FlowLayerExcludedTextures, &ue3FlowLayerExcludedTexturesObject().get() },
-      { &s.ue3TraceDrawTextureHashes, &ue3TraceDrawTextureHashesObject().get() },
-      { &s.replacementDebugHashes, &RtxOptions::replacementDebugHashesObject().get() },
-    };
-
-    // The CS thread assigns whole sets under this mutex when it resolves pending option changes.
     {
       std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
-      for (const auto& [dst, src] : sets) {
-        *dst = *src;
-      }
+      s.textureCategories.rebuild();
+      s.uiTextures = RtxOptions::uiTexturesObject().getValueNoLock();
+      s.deferredUiTextures = RtxOptions::deferredUiTexturesObject().getValueNoLock();
+      s.deferredUiPixelShaders = deferredUiPixelShadersObject().getValueNoLock();
+      s.lightmapTextures = RtxOptions::lightmapTexturesObject().getValueNoLock();
+      s.neverAlbedoTextures = RtxOptions::neverAlbedoTexturesObject().getValueNoLock();
+      s.preferredAlbedoTextures = RtxOptions::preferredAlbedoTexturesObject().getValueNoLock();
+      s.ue3CompositeMaterialTextures = RtxOptions::ue3CompositeMaterialTexturesObject().getValueNoLock();
+      s.ignoreBakedLightingTextures = RtxOptions::ignoreBakedLightingTexturesObject().getValueNoLock();
+      s.raytracedRenderTargetTextures = RtxOptions::raytracedRenderTargetTexturesObject().getValueNoLock();
+      s.vsTexcoordCaptureOutlierTextures = vsTexcoordCaptureOutlierTexturesObject().getValueNoLock();
+      s.ue3MicConstantIdentityExcludedShaders = ue3MicConstantIdentityExcludedShadersObject().getValueNoLock();
+      s.ue3MicConstantIdentityExcludedMaterials = ue3MicConstantIdentityExcludedMaterialsObject().getValueNoLock();
+      s.ue3MicIdentityExcludedTextureDescHashes = ue3MicIdentityExcludedTextureDescHashesObject().getValueNoLock();
+      s.ue3HighlightTintExcludedMaterials = ue3HighlightTintExcludedMaterialsObject().getValueNoLock();
+      s.ue3MaterialFadeExcludedMaterials = ue3MaterialFadeExcludedMaterialsObject().getValueNoLock();
+      s.ue3FlowLayerExcludedTextures = ue3FlowLayerExcludedTexturesObject().getValueNoLock();
+      s.ue3TraceDrawTextureHashes = ue3TraceDrawTextureHashesObject().getValueNoLock();
+      s.replacementDebugHashes = RtxOptions::replacementDebugHashesObject().getValueNoLock();
+      s.generation = RtxOptionImpl::getHashSetGeneration();
     }
     s.albedoTagDigests.lightmap = digestTextureTags(s.lightmapTextures);
     s.albedoTagDigests.neverAlbedo = digestTextureTags(s.neverAlbedoTextures);
     s.albedoTagDigests.preferredAlbedo = digestTextureTags(s.preferredAlbedoTextures);
-    s.generation = generation;
   }
 
   // NV-DXVK end
@@ -1520,7 +1510,10 @@ namespace dxvk {
     // Copy all the vertices into a staging buffer.  Assign fields of the geoData structure.
     processVertices(vertexContext, vertexIndexOffset, geoData);
 
-    readUe3DrawInstances(vertexContext, drawContext, geoData);
+    if (!prepareUe3DrawInstances(vertexContext, drawContext, geoData)) {
+      return finishPrepare(prepareFlagsForIgnoredDraws);
+    }
+
     updateUe3SkinnedDrawIdentity();
     updateUe3DynamicMeshIdentity(indexContext, vertexContext, geoData);
     updateUe3MeshIndexBuffer(indexContext, geoData);
@@ -1528,6 +1521,7 @@ namespace dxvk {
     if (!resolveUe3DrawCaptureSource(indexContext, vertexContext, geoData)) {
       return finishPrepare(prepareFlagsForIgnoredDraws);
     }
+
     phaseTimer.lap(RtxGpuPassTimer::CpuCounter::AppPrepVertices);
 
     Ue3StaticVertexCaptureKey staticCapture;
@@ -2127,7 +2121,7 @@ namespace dxvk {
         }
       }
 
-      m_activeDrawCallState.setupCategoriesForTexture();
+      m_activeDrawCallState.setupCategoriesForTexture(m_frameOptionSets.textureCategories);
 
       // Track the material hash before checking if it should be ignored
       // This ensures we track all materials sent by the game, not just the ones that are actually rendered.
@@ -2135,7 +2129,7 @@ namespace dxvk {
       const XXH64_hash_t materialHash = m_activeDrawCallState.materialData.getHash();
       markUe3MovieTextureMaterial(ue3, materialHash, textureHash);
 
-      if (materialHash != kEmptyHash && SceneManager::s_hashUsageTrackingWanted.load(std::memory_order_relaxed)) {
+      if (materialHash != kEmptyHash && m_sceneManager.isHashUsageTrackingEnabled()) {
         // batched into a single CS command in EndFrame (see m_pendingReplacementMaterialHashes)
         m_pendingReplacementMaterialHashes.push_back(materialHash);
       }
@@ -2557,8 +2551,6 @@ namespace dxvk {
     m_ue3GeometryMemo.prune(currentFrame);
     reportUe3InstancedDrawStats();
     reportUe3ConstantChurn();
-
-    DrawCallState::refreshCategoryLookupTable();
 
     // The per-draw profile zones in this file are only meaningful against the draw count, which
     // a UE3 title moves by an order of magnitude depending on its occlusion and frustum culling.

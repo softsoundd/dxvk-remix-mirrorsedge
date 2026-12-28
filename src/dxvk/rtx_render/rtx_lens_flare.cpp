@@ -318,6 +318,27 @@ namespace dxvk {
     return enable() && intensity() > 0.0f && RtxOptions::skyMode() == SkyMode::PhysicalAtmosphere && !LensAperture::isEye();
   }
 
+  void RtxLensFlare::releaseTraceResources() {
+    m_surfaceBuffer = nullptr;
+    m_instanceBuffer = nullptr;
+    m_domainBuffer = nullptr;
+    m_vertexBuffer = nullptr;
+    m_reducedTargets = {};
+  }
+
+  void RtxLensFlare::releaseResources() {
+    if (m_apertureBuffer == nullptr) {
+      return;
+    }
+
+    m_apertureBuffer = nullptr;
+    m_ghostBuffer = nullptr;
+    releaseTraceResources();
+    m_drawnGhostCount = 0;
+    m_drawnInstanceCount = 0;
+    m_levelGhostCounts.fill(0);
+  }
+
   void RtxLensFlare::selectGhosts(double minSensorFromPupil) {
     std::vector<LensSystem::Ghost> candidates = m_lensSystem.traceGhosts(minSensorFromPupil);
     const size_t kept = std::min<size_t>(candidates.size(), size_t(std::clamp(maxGhosts(), 1, LENS_FLARE_MAX_GHOSTS)));
@@ -374,6 +395,17 @@ namespace dxvk {
     m_drawnGhostCount = 0;
     m_drawnInstanceCount = 0;
     m_levelGhostCounts.fill(0);
+
+    // A change of quality can leave large trace buffers allocated while the sun is out of view.
+    const bool traced = quality() == LensFlareQuality::RayTraced;
+    if (traced) {
+      m_ghostBuffer = nullptr;
+      if (!reducedResolution()) {
+        m_reducedTargets = {};
+      }
+    } else if (m_vertexBuffer != nullptr) {
+      releaseTraceResources();
+    }
 
     if (!isEnabled() || !sun.active || !sun.measured || sunProbe.getVisibilityView() == nullptr) {
       return false;
@@ -435,7 +467,6 @@ namespace dxvk {
 
     const Resources::Resource& color = rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const VkExtent3D extent = color.image->info().extent;
-    const bool traced = quality() == LensFlareQuality::RayTraced;
     const uint32_t gridSize = uint32_t(std::clamp(traceResolution(), 8, 128)) + 1;
     const auto& wavelengthWeights = m_lensSystem.getWavelengthWeights();
 

@@ -794,6 +794,17 @@ enum class InstanceCategories : uint32_t {
 
 using CategoryFlags = Flags<InstanceCategories>;
 
+// Each D3D9 device snapshots its texture tags alongside the other per-frame hash sets.
+class TextureCategoryTable {
+public:
+  // The caller holds RtxOptionImpl::getUpdateMutex().
+  void rebuild();
+  CategoryFlags getCategories(XXH64_hash_t hash) const;
+
+private:
+  fast_unordered_cache<CategoryFlags> m_categories;
+};
+
 // A capture saves a category as TRUE, FALSE or EMPTY (no override, nothing written into a capture).
 // This function checks if we need to explicitly save 'FALSE' when the instance category is not set in a mask.
 // Otherwise, it's saved as 'EMPTY'.
@@ -1045,14 +1056,9 @@ struct DrawCallState {
   Vector4 ue3CompositeSecondaryTransform = Vector4(0.0f);
   bool ue3CompositeDrawStateApplied = false;
 
-  void setupCategoriesForTexture();
+  void setupCategoriesForTexture(const TextureCategoryTable& table);
   void setupCategoriesForGeometry();
 
-  // REMIX-231: rebuilds the merged hash->category-bits lookup table used by
-  // setupCategoriesForTexture when any category option set changed. Called once per
-  // frame (D3D9Rtx::EndFrame) and lazily on first use; must only be called from the
-  // thread that submits draw calls.
-  static void refreshCategoryLookupTable();
   void setupCategoriesForHeuristics(uint32_t prevFrameSeenCamerasCount,
                                     std::vector<Vector3>& seenCameraPositions);
 

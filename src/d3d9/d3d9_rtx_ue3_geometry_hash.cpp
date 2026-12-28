@@ -441,7 +441,7 @@ namespace dxvk {
                                                                 const DrawContext& drawContext,
                                                                 RasterGeometry& geoData) {
     Ue3GeometryMemoLookup memo;
-    
+
     const bool canMemoizeIaGeometry = canMemoizeUe3IaGeometryHashes(indexContext, vertexContext, geoData);
     memo.key =
       canMemoizeIaGeometry

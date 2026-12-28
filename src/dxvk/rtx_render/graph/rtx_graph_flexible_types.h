@@ -69,13 +69,13 @@ template<
   typename AElemType, 
   typename BElemType
 >
-constexpr void instantiateBinaryOpIfValid() {
+void instantiateBinaryOpIfValid() {
   if constexpr (ValidCheck<AElemType, BElemType>::value) {
     constexpr auto AType = CppTypeToPropertyType<AElemType>::value;
     constexpr auto BType = CppTypeToPropertyType<BElemType>::value;
     using ResultType = OpCheck<AElemType, BElemType>;
     constexpr auto ResultPropertyType = CppTypeToPropertyType<ResultType>::value;
-    (void)sizeof(ComponentTemplate<AType, BType, ResultPropertyType>);
+    ComponentTemplate<AType, BType, ResultPropertyType>::registerType();
   }
 }
 
@@ -87,11 +87,11 @@ template<
   typename AElemType, 
   typename BElemType
 >
-constexpr void instantiateComparisonOpIfValid() {
+void instantiateComparisonOpIfValid() {
   if constexpr (ValidCheck<AElemType, BElemType>::value) {
     constexpr auto AType = CppTypeToPropertyType<AElemType>::value;
     constexpr auto BType = CppTypeToPropertyType<BElemType>::value;
-    (void)sizeof(ComponentTemplate<AType, BType>);
+    ComponentTemplate<AType, BType>::registerType();
   }
 }
 
@@ -119,25 +119,23 @@ constexpr void instantiateComparisonOpIfValid() {
     using Is##ComponentName##Valid = IsBinaryOpValid<A, B, ComponentName##Check>; \
     \
     template<typename AElemType, typename BElemType> \
-    constexpr void instantiate##ComponentName##IfValid() { \
+    void instantiate##ComponentName##IfValid() { \
       instantiateBinaryOpIfValid<ComponentName, ComponentName##Check, Is##ComponentName##Valid, AElemType, BElemType>(); \
     } \
     \
     template<typename AElemType, typename... BTypes> \
-    constexpr void instantiate##ComponentName##ForAllB() { \
+    void instantiate##ComponentName##ForAllB() { \
       (instantiate##ComponentName##IfValid<AElemType, BTypes>(), ...); \
     } \
     \
     template<typename... AllTypes> \
-    constexpr void instantiateAll##ComponentName(std::variant<AllTypes...>*) { \
+    void instantiateAll##ComponentName(std::variant<AllTypes...>*) { \
       (instantiate##ComponentName##ForAllB<AllTypes, AllTypes...>(), ...); \
     } \
-    \
-    static const auto ComponentName##Instantiations = (instantiateAll##ComponentName((VariantType*)nullptr), 0); \
   } \
   \
   void createTypeVariantsFor##ComponentName() { \
-    (void)ComponentName##Instantiations; \
+    instantiateAll##ComponentName(static_cast<VariantType*>(nullptr)); \
   }
 
 // Comparison operation component macro (for operations that return bool like LessThan, EqualTo)
@@ -165,25 +163,23 @@ constexpr void instantiateComparisonOpIfValid() {
     using Is##ComponentName##Valid = IsBinaryOpValid<A, B, ComponentName##Check>; \
     \
     template<typename AElemType, typename BElemType> \
-    constexpr void instantiate##ComponentName##IfValid() { \
+    void instantiate##ComponentName##IfValid() { \
       instantiateComparisonOpIfValid<ComponentName, Is##ComponentName##Valid, AElemType, BElemType>(); \
     } \
     \
     template<typename AElemType, typename... BTypes> \
-    constexpr void instantiate##ComponentName##ForAllB() { \
+    void instantiate##ComponentName##ForAllB() { \
       (instantiate##ComponentName##IfValid<AElemType, BTypes>(), ...); \
     } \
     \
     template<typename... AllTypes> \
-    constexpr void instantiateAll##ComponentName(std::variant<AllTypes...>*) { \
+    void instantiateAll##ComponentName(std::variant<AllTypes...>*) { \
       (instantiate##ComponentName##ForAllB<AllTypes, AllTypes...>(), ...); \
     } \
-    \
-    static const auto ComponentName##Instantiations = (instantiateAll##ComponentName((VariantType*)nullptr), 0); \
   } \
   \
   void createTypeVariantsFor##ComponentName() { \
-    (void)ComponentName##Instantiations; \
+    instantiateAll##ComponentName(static_cast<VariantType*>(nullptr)); \
   }
 
 }  // namespace dxvk

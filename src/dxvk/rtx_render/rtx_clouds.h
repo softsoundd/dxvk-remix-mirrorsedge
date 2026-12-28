@@ -471,9 +471,11 @@ private:
   Resources::Resource m_referenceMean;
   Resources::Resource m_referencePath[4];
   Resources::Resource m_phaseCdf;
-  // The error statistics, a slot per frame in flight, and their host readable copy.
+
+  // Each frame copies the GPU counters into its own slot in the host readback buffer.
   Rc<DxvkBuffer> m_referenceStatistics;
   Rc<DxvkBuffer> m_referenceStatisticsReadback;
+
   uint32_t m_referenceFrames = 0;
   bool m_referenceRanThisFrame = false;
   Vector3 m_referenceCameraPosition = Vector3(0.0f);

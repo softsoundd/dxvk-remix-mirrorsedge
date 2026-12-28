@@ -364,6 +364,7 @@ namespace dxvk {
     // some tens of cells across.
     constexpr uint32_t kDiffusionSettleSweeps = 128;
 
+    constexpr VkDeviceSize kReferenceStatisticsSize = CLOUD_REFERENCE_STATISTICS_SIZE * sizeof(uint32_t);
     constexpr uint64_t kHashBasis = 14695981039346656037ull;
 
     // FNV-1a.
@@ -713,22 +714,23 @@ namespace dxvk {
     m_phaseCdf = create2D("Cloud Droplet Phase Inverse CDF", VkExtent3D { cloud_tables::kInverseCdfSize, CLOUD_PHASE_LUT_RADII, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
     m_shadowMap = create2D("Cloud Far Shadow Map", VkExtent3D { CLOUD_SHADOW_MAP_SIZE, CLOUD_SHADOW_MAP_SIZE, 1 }, VK_FORMAT_R16_SFLOAT);
 
-    const VkDeviceSize statisticsSize = VkDeviceSize(kMaxFramesInFlight) * CLOUD_REFERENCE_STATISTICS_SIZE * sizeof(uint32_t);
-    DxvkBufferCreateInfo statisticsInfo;
+    // Only the readback needs a ring. Binding the counters at offset zero satisfies storage buffer alignment.
+    DxvkBufferCreateInfo statisticsInfo = {};
     statisticsInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     statisticsInfo.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
     statisticsInfo.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    statisticsInfo.size = statisticsSize;
+    statisticsInfo.size = kReferenceStatisticsSize;
     m_referenceStatistics = ctx->getDevice()->createBuffer(statisticsInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       DxvkMemoryStats::Category::RTXBuffer, "Cloud Reference Statistics");
-    DxvkBufferCreateInfo readbackInfo;
+
+    DxvkBufferCreateInfo readbackInfo = {};
     readbackInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     readbackInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
     readbackInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-    readbackInfo.size = statisticsSize;
+    readbackInfo.size = kMaxFramesInFlight * kReferenceStatisticsSize;
     m_referenceStatisticsReadback = ctx->getDevice()->createBuffer(readbackInfo, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
       DxvkMemoryStats::Category::RTXBuffer, "Cloud Reference Statistics Readback");
-    std::memset(m_referenceStatisticsReadback->mapPtr(0), 0, size_t(statisticsSize));
+    std::memset(m_referenceStatisticsReadback->mapPtr(0), 0, size_t(readbackInfo.size));
 
     ensureDome(ctx, getTierSettings(quality()).domeWidth);
   }
@@ -1966,12 +1968,11 @@ namespace dxvk {
   }
 
   void RtxClouds::readReferenceStatistics(uint32_t frameId) {
-    // The oldest slot, which the GPU has written by now; a reset leaves the first few frames without one.
+    // Wait for the readback ring to fill after a reset before reading the oldest slot.
     ReferenceErrorReadout readout;
     if (m_referenceFrames > kMaxFramesInFlight) {
-      const VkDeviceSize slotSize = CLOUD_REFERENCE_STATISTICS_SIZE * sizeof(uint32_t);
-      const uint32_t* data = reinterpret_cast<const uint32_t*>(
-        m_referenceStatisticsReadback->mapPtr(VkDeviceSize((frameId + 1) % kMaxFramesInFlight) * slotSize));
+      const VkDeviceSize readbackOffset = ((frameId + 1) % kMaxFramesInFlight) * kReferenceStatisticsSize;
+      const uint32_t* data = reinterpret_cast<const uint32_t*>(m_referenceStatisticsReadback->mapPtr(readbackOffset));
       const uint32_t tileCount = ((m_screenExtent.width + 3) / 4) * ((m_screenExtent.height + 3) / 4);
       readout.pathsPerTile = float(data[2]) / float(std::max(tileCount, 1u));
       readout.tiles = data[0];
@@ -2037,16 +2038,15 @@ namespace dxvk {
     for (const Resources::Resource& path : m_referencePath) {
       ctx->getCommandList()->trackResource<DxvkAccess::Write>(path.image);
     }
-    const VkDeviceSize statisticsSlotSize = CLOUD_REFERENCE_STATISTICS_SIZE * sizeof(uint32_t);
-    const VkDeviceSize statisticsOffset = VkDeviceSize(frameId % kMaxFramesInFlight) * statisticsSlotSize;
-    ctx->clearBuffer(m_referenceStatistics, statisticsOffset, statisticsSlotSize, 0);
-    ctx->bindResourceBuffer(CLOUD_BINDING_REFERENCE_STATISTICS, DxvkBufferSlice(m_referenceStatistics, statisticsOffset, statisticsSlotSize));
+    ctx->clearBuffer(m_referenceStatistics, 0, kReferenceStatisticsSize, 0);
+    ctx->bindResourceBuffer(CLOUD_BINDING_REFERENCE_STATISTICS, DxvkBufferSlice(m_referenceStatistics));
 
     // One thread per 4x4 pixel tile.
     const VkExtent3D tiles = { (m_screenExtent.width + 3) / 4, (m_screenExtent.height + 3) / 4, 1 };
     const VkExtent3D groups = util::computeBlockCount(tiles, VkExtent3D { 8, 8, 1 });
     ctx->dispatch(groups.width, groups.height, groups.depth);
-    ctx->copyBuffer(m_referenceStatisticsReadback, statisticsOffset, m_referenceStatistics, statisticsOffset, statisticsSlotSize);
+    const VkDeviceSize readbackOffset = (frameId % kMaxFramesInFlight) * kReferenceStatisticsSize;
+    ctx->copyBuffer(m_referenceStatisticsReadback, readbackOffset, m_referenceStatistics, 0, kReferenceStatisticsSize);
 
     ctx->emitMemoryBarrier(0,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,

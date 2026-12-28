@@ -70,6 +70,56 @@ namespace dxvk {
       std::cout << "Mirror's Edge option availability: PASSED" << std::endl;
     }
 
+    void testTextureCategorySnapshots() {
+      constexpr XXH64_hash_t kMaterial = 0xfedcba9876543210ull;
+      const auto* pLayer = RtxOptionLayer::getRtxConfLayer();
+      auto& glass = RtxOptions::glassPanelTexturesObject();
+      auto& shadows = RtxOptions::cullBackfacesInShadowTexturesObject();
+      auto& mode = RtxOptions::tonemappingModeObject();
+      const auto rebuild = [](TextureCategoryTable& table) {
+        std::lock_guard<std::mutex> lock(RtxOptionImpl::getUpdateMutex());
+        table.rebuild();
+      };
+
+      const uint64_t generation = RtxOptionImpl::getHashSetGeneration();
+      glass.addHash(kMaterial, pLayer);
+      shadows.addHash(kMaterial, pLayer);
+      RtxOptionManager::applyPendingValues(nullptr, false);
+      const uint64_t taggedGeneration = RtxOptionImpl::getHashSetGeneration();
+      require(taggedGeneration != generation, "New tags should invalidate the frame snapshot");
+
+      TextureCategoryTable first;
+      rebuild(first);
+      DrawCallState draw;
+      draw.modifyCategoryFlags().set(InstanceCategories::WorldUI);
+      draw.modifyMaterialData().setHashOverride(kMaterial);
+      draw.isUsingRaytracedRenderTarget = true;
+      draw.setupCategoriesForTexture(first);
+      require(draw.getCategoryFlags().all(InstanceCategories::GlassPanels, InstanceCategories::CullBackfacesInShadows,
+                                          InstanceCategories::WorldUI, InstanceCategories::IgnoreOpacityMicromap),
+              "Texture tags must preserve existing categories and render target flags");
+      require(first.getCategories(kEmptyHash).isClear(), "An empty hash must never match a texture tag");
+
+      mode.setDeferred(mode() == TonemappingMode::Global ? TonemappingMode::Local : TonemappingMode::Global, pLayer);
+      RtxOptionManager::applyPendingValues(nullptr, false);
+      require(RtxOptionImpl::getHashSetGeneration() == taggedGeneration, "Scalar changes should not invalidate tags");
+
+      glass.clearHash(kMaterial, pLayer);
+      RtxOptionManager::applyPendingValues(nullptr, false);
+      TextureCategoryTable second;
+      rebuild(second);
+      require(!second.getCategories(kMaterial).test(InstanceCategories::GlassPanels)
+              && second.getCategories(kMaterial).test(InstanceCategories::CullBackfacesInShadows),
+              "Removing a tag must preserve the other tags for the same material");
+      require(first.getCategories(kMaterial).test(InstanceCategories::GlassPanels),
+              "Refreshing one device must not change another device's snapshot");
+
+      shadows.clearHash(kMaterial, pLayer);
+      mode.disableLayerValue(pLayer);
+      RtxOptionManager::applyPendingValues(nullptr, false);
+      std::cout << "Texture category snapshots: PASSED" << std::endl;
+    }
+
     void testAovRequestsPreserveUserOptions() {
       Resources resources(nullptr);
       const auto* userLayer = RtxOptionLayer::getUserLayer();
@@ -153,6 +203,7 @@ int main() {
     dxvk::RtxOptionManager::markOptionsWithCallbacksDirty();
     dxvk::RtxOptionManager::applyPendingValues(nullptr, true);
     dxvk::testMirrorsEdgeOptions();
+    dxvk::testTextureCategorySnapshots();
     dxvk::testAovRequestsPreserveUserOptions();
     dxvk::testGbufferPSRMode();
   } catch (const dxvk::DxvkError& error) {

@@ -66,6 +66,7 @@ namespace dxvk {
     // texture instead. Returns whether the flare wrote it to the final output.
     bool dispatch(RtxContext& ctx, DxvkContextState& state, const Resources::RaytracingOutput& rtOutput, const RtxSunProbe& sunProbe,
                   bool readIntermediate);
+    void releaseResources();
 
     // The ghosts the flare draws itself, whose light the sun's veil leaves out.
     const std::vector<LensSystem::Ghost>& getDrawnGhosts() const {
@@ -116,6 +117,7 @@ namespace dxvk {
                            const std::array<uint32_t, kRasterLevels + 1>& levelStarts, const RtxSunProbe& sunProbe);
     void updateSurfaceBuffer(RtxContext& ctx);
     void updateReducedTargets(RtxContext& ctx, const VkExtent3D& extent);
+    void releaseTraceResources();
 
     LensSystem m_lensSystem;
     std::vector<LensSystem::Ghost> m_ghosts;

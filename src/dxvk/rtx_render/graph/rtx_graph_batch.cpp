@@ -33,16 +33,14 @@
 
 namespace dxvk {
 
-// Force instantiation of all flexible components at static initialization time
-// This ensures that components defined in .cpp files get their static initializers run
 namespace {
-  struct FlexibleComponentInstantiator {
-    FlexibleComponentInstantiator() {
-      dxvk::components::forceAllFlexibleComponentInstantiations();
+  struct ComponentRegistrar {
+    ComponentRegistrar() {
+      components::registerComponentTypes();
     }
   };
-  static FlexibleComponentInstantiator s_flexibleComponentInstantiator;
-  
+  static ComponentRegistrar s_componentRegistrar;
+
   /**
    * Removes an element at the specified index from a vector by moving the last element
    * and then removing the last element. This is more efficient than shifting elements.

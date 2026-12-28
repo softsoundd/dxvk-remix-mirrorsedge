@@ -710,6 +710,7 @@ static bool dumpLeakedObjects() {
   anyLeaked |= dumpLeakedObjects("Resource", gpD3DResources);
   anyLeaked |= dumpLeakedObjects("Vertex Declaration", gpD3DVertexDeclarations);
   anyLeaked |= dumpLeakedObjects("State Block", gpD3DStateBlocks);
+  anyLeaked |= dumpLeakedObjects("Query", gpD3DQuery);
   anyLeaked |= dumpLeakedObjects("Vertex Shader", gpD3DVertexShaders);
   anyLeaked |= dumpLeakedObjects("Pixel Shader", gpD3DPixelShaders);
   anyLeaked |= dumpLeakedObjects("Swapchain", gpD3DSwapChains);
@@ -720,7 +721,39 @@ static bool dumpLeakedObjects() {
   return anyLeaked;
 }
 
-void ProcessDeviceCommandQueue() {
+template<typename T>
+static void releaseObjects(HandleTable<T>& table) {
+  table.forEach([&table](uint32_t handle, T* pObject) {
+    table.erase(handle);
+    pObject->Release();
+  });
+}
+
+template<typename T>
+static void releaseObjects(std::unordered_map<uint32_t, T*>& objects) {
+  for (const auto& entry : objects) {
+    if (entry.second != nullptr) {
+      entry.second->Release();
+    }
+  }
+  objects.clear();
+}
+
+static void releaseDeviceObjects() {
+  // Several handles can refer to the same object. Each handle owns one reference.
+  releaseObjects(gpD3DStateBlocks);
+  releaseObjects(gpD3DQuery);
+  releaseObjects(gpD3DVertexDeclarations);
+  releaseObjects(gpD3DVertexShaders);
+  releaseObjects(gpD3DPixelShaders);
+  releaseObjects(gpD3DVolumes);
+  releaseObjects(gpD3DResources);
+  releaseObjects(gpD3DSwapChains);
+  releaseObjects(gpD3DDevices);
+}
+
+bool ProcessDeviceCommandQueue() {
+  bool terminated = false;
   // Loop until the client sends terminate instruction
   bool done = false;
   while (!done && DeviceBridge::waitForCommand() == Result::Success) {
@@ -3411,6 +3444,7 @@ void ProcessDeviceCommandQueue() {
       }
       case Bridge_Terminate:
       {
+        terminated = true;
         done = true;
         break;
       }
@@ -4008,6 +4042,7 @@ void ProcessDeviceCommandQueue() {
   if (!done && gbBridgeRunning) {
     Logger::debug("The device command processing loop was exited unexpectedly, either due to timing out or some other command queue issue.");
   }
+  return terminated;
 }
 
 void CheckD3D9Type(HMODULE d3d9Module) {
@@ -4387,12 +4422,14 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, 
     processModuleCommandQueue(&bSignalDone);
   });
   // Process device commands
-  ProcessDeviceCommandQueue();
+  const bool terminated = ProcessDeviceCommandQueue();
   bSignalDone.store(true);
   moduleCmdProcessingThread.join();
 
   if (!dumpLeakedObjects()) {
-    bridge_util::Logger::debug("No leaked objects dicovered at Direct3D module eviction.");
+    bridge_util::Logger::debug("No leaked objects discovered at Direct3D module eviction.");
+  } else if (terminated && !gpD3DDevices.empty()) {
+    releaseDeviceObjects();
   }
 
   // Command processing finished, clean up and exit

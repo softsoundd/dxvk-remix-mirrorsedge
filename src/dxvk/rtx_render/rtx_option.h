@@ -56,10 +56,6 @@ class RtxOptionManager;
 #endif
 
 namespace dxvk {
-  // Bumped after any option's resolved value changes (RtxOptionImpl::resolveValue). Caches derived from
-  // option values (DrawCallState's category lookup table) compare it to know when to rebuild.
-  inline std::atomic<uint64_t> g_rtxOptionResolveGeneration { 0 };
-
   class DxvkDevice;
 
   // RtxOption refers to a serializable option, which can be of a basic type (i.e. int) or a class type (i.e. vector hash value)
@@ -109,6 +105,8 @@ namespace dxvk {
       static std::mutex mutex;
       return mutex;
     }
+    // Draw preparation only needs to refresh cached tags when a hash set changes.
+    static uint64_t getHashSetGeneration() { return s_hashSetGeneration.load(std::memory_order_acquire); }
     static bool isInitialized() { return s_isInitialized.load(std::memory_order_acquire); }
     
     // Register an option in the global registry (called during construction)
@@ -129,6 +127,7 @@ namespace dxvk {
     // Is atomic because Remix API calls read it from application threads while Startup sets it.
     // A reader that sees true also sees the layers that were loaded before it was set.
     static std::atomic<bool> s_isInitialized;
+    static std::atomic<uint64_t> s_hashSetGeneration;
     // Set once any reader has taken a snapshot; after that, registration must copy the map. Guarded by the snapshot mutex.
     static bool s_registryShared;
 

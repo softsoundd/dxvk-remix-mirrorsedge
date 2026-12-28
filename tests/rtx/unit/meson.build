@@ -397,65 +397,27 @@ exe = executable('test_remix_api_version', files('test_remix_api_version.cpp'),
 test('test_remix_api_version', exe, env: test_env)
 tests += exe
 
-dxso_analysis_src = files([
-  '../../../src/dxso/dxso_analysis.cpp',
-  '../../../src/dxso/dxso_preproj_position.cpp',
-  '../../../src/dxso/dxso_color_terms.cpp',
-  '../../../src/dxso/dxso_symbolic_eval.cpp',
-  '../../../src/dxso/dxso_highlight_tints.cpp',
-  '../../../src/dxso/dxso_material_fades.cpp',
-  '../../../src/dxso/dxso_opcode_util.cpp',
-  '../../../src/dxso/dxso_uv_dataflow.cpp',
-  '../../../src/dxso/dxso_sampler_inference.cpp',
-  '../../../src/dxso/dxso_ue3_material_identity.cpp',
-  '../../../src/dxso/dxso_ue3_composite.cpp',
-  '../../../src/dxso/dxso_ue3_flow_layers.cpp',
-  '../../../src/dxso/dxso_decoder.cpp',
-  '../../../src/dxso/dxso_ctab.cpp',
-  '../../../src/dxso/dxso_code.cpp',
-  '../../../src/dxso/dxso_reader.cpp',
-  '../../../src/dxso/dxso_tables.cpp',
-  '../../../src/dxso/dxso_enums.cpp',
-  '../../../src/dxso/dxso_common.cpp',
-])
-
-# The analyzer sources are compiled in directly rather than linked from libdxso, whose
-# compiler object also pulls in the d3d9 fixed-function SPIR-V helpers.
-exe = executable('test_dxso_preproj_position',  files('test_dxso_preproj_position.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_preproj_position', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_color_terms',  files('test_dxso_color_terms.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_color_terms', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_highlight_tints',  files('test_dxso_highlight_tints.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_highlight_tints', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_material_fades',  files('test_dxso_material_fades.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_material_fades', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_uv_dataflow',  files('test_dxso_uv_dataflow.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_uv_dataflow', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_sampler_inference',  files('test_dxso_sampler_inference.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_sampler_inference', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_ue3_material_identity',  files('test_dxso_ue3_material_identity.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_ue3_material_identity', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_ue3_composite',  files('test_dxso_ue3_composite.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_ue3_composite', exe, env: test_env)
-tests += exe
-
-exe = executable('test_dxso_ue3_flow_layers',  files('test_dxso_ue3_flow_layers.cpp'), dxso_analysis_src,  include_directories : [ test_include_path, dxvk_include_path ], dependencies : test_unit_deps, link_with: [ dxvk_lib, util_lib ], win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
-test('test_dxso_ue3_flow_layers', exe, env: test_env)
-tests += exe
+# The compiler also needs the D3D9 fixed-function helpers. Only link the analysis objects.
+dxso_analysis_objects = dxso_lib.extract_objects(dxso_analysis_src)
+foreach name : [
+  'test_dxso_preproj_position',
+  'test_dxso_color_terms',
+  'test_dxso_highlight_tints',
+  'test_dxso_material_fades',
+  'test_dxso_uv_dataflow',
+  'test_dxso_sampler_inference',
+  'test_dxso_ue3_material_identity',
+  'test_dxso_ue3_composite',
+  'test_dxso_ue3_flow_layers',
+]
+  exe = executable(name, files(name + '.cpp'),
+    objects : dxso_analysis_objects,
+    include_directories : [ test_include_path, dxvk_include_path ],
+    dependencies : test_unit_deps, link_with : [ dxvk_lib, util_lib ],
+    win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+  test(name, exe, env : test_env)
+  tests += exe
+endforeach
 
 exe = executable('test_remix_api_texture', files('test_remix_api_texture.cpp'),
   include_directories : [ test_include_path, remix_api_include_path ], dependencies : test_unit_deps, win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])

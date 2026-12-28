@@ -56,7 +56,7 @@ float hgPhase(float cosTheta, float g) {
   // Clamp g to prevent numerical issues and complete extinction at g=1.0
   // At g=1.0, the phase function becomes 0 everywhere, making Mie scattering invisible
   g = clamp(g, -0.999f, 0.999f);
-  
+
   float g2 = g * g;
   float numerator = 1.0f - g2;
   float denominator = 4.0f * kPi * pow(1.0f + g2 - 2.0f * g * cosTheta, 1.5f);
@@ -188,7 +188,7 @@ bool intersectSphere(vec3 origin, vec3 direction, vec3 center, float radius, out
     t0 = t1;
     t1 = temp;
   }
-  
+
   return true;
 }
 
@@ -654,13 +654,13 @@ vec3 evalAtmosphereRadianceSegment(
 
   vec3 L = vec3(0.0f);
   vec3 transmittance = vec3(1.0f);
-  
+
   // A full sky column may trace a different elevation to place the refracted horizon.
   // Its forward scattering peak still follows the apparent disc.
   const float cosTheta = phaseCosine >= -1.0f ? phaseCosine : dot(rayDir, sunDir);
   const float phaseR = rayleighPhase(cosTheta, args.rayleighPhaseGamma);
   const vec3 phaseM = miePhase(cosTheta, args, aerosolPhaseLut);
-  
+
   float segmentStart = 0.0f;
   for (int i = 0; i < actualSamples; ++i) {
     // Non-uniform segments: dense near the origin, coarse toward the far boundary.
@@ -687,7 +687,7 @@ vec3 evalAtmosphereRadianceSegment(
 
     L += contribution;
     transmittance *= sampleTransmittance;
-    
+
     if (all(transmittance < vec3(1e-4f))) {
       break;
     }

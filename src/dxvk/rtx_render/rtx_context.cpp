@@ -1109,7 +1109,7 @@ namespace dxvk {
       if (m_common->metaDebugView().debugViewIdx() == DEBUG_VIEW_DISABLED) {
         takeScreenshot("rtxImagePostTonemapping", rtOutput.m_finalOutput.resource(Resources::AccessType::Read).image);
       }
-      
+
       if (captureDebugImage) {
         takeScreenshot("albedo", rtOutput.m_downscaled.primaryAlbedo.image);
         takeScreenshot("worldNormals", rtOutput.m_downscaled.primaryWorldShadingNormal.image);
@@ -1129,7 +1129,7 @@ namespace dxvk {
     // Blit to the game target
     {
       ScopedGpuProfileZone(this, "Blit to Game");
-      
+
       // Note: the resolution between srcImage and outputRect always matches
       // so we can use the same blit with nearest neighbor filtering
       assert(srcImage->info().extent.width == outputRect.extent.width && srcImage->info().extent.height == outputRect.extent.height);
@@ -2579,6 +2579,7 @@ namespace dxvk {
   bool RtxContext::dispatchLensFlare(const Resources::RaytracingOutput& rtOutput, bool readIntermediate) {
     ScopedCpuProfileZone();
     if (!RtxLensFlare::isEnabled()) {
+      m_common->metaLensFlare().releaseResources();
       return false;
     }
 

@@ -23,6 +23,7 @@ namespace dxvk {
   struct D3D9BufferSlice;
   class DxvkDevice;
   class D3D9CommonTexture;
+  class SceneManager;
   struct Ue3CompositeBakeRequest;
 
   enum class D3D9RtxFlag : uint32_t {
@@ -55,8 +56,13 @@ namespace dxvk {
     RTX_OPTION("rtx", bool, preTransformedVerticesIsUI, false, "When enabled, draw calls using pre-transformed (screen-space) vertices will be considered as UI. This is typical for D3D8/D3D9 games that render UI with RHW vertices.");
     RTX_OPTION("rtx", bool, allowCubemaps, false, "When enabled, cubemaps from the game are processed through Remix, but they may not render correctly.");
     RTX_OPTION("rtx", bool, useVertexCapture, true, "When enabled, injects code into the original vertex shader to capture final shaded vertex positions.  Is useful for games using simple vertex shaders, that still also set the fixed function transform matrices.");
-    RTX_OPTION("rtx", bool, useVertexCapturedNormals, true, "When enabled, vertex normals are read from the input assembler and used in raytracing.  This doesn't always work as normals can be in any coordinate space, but can help sometimes.");
-    RTX_OPTION("rtx", bool, useVertexCapturedTexcoords, false, "When enabled, vertex shader output texcoords always override input texcoords from the vertex declaration. Enable for games where the vertex shader applies meaningful UV transformations that should be used for ray tracing (e.g. animated UVs via shader constants).");
+    RTX_OPTION("rtx", bool, useVertexCapturedNormals, true,
+               "Capture normals from the vertex shader for ray tracing. Disable this if the normals are in the wrong space. "
+               "UE3 mode selects normals automatically for each draw.");
+    RTX_OPTION("rtx", bool, useVertexCapturedTexcoords, false,
+               "Prefer vertex shader output for texture coordinates, for example to capture animated UVs. "
+               "UE3 keeps mesh UVs when it already accounts for the shader transform. "
+               "Textures in rtx.d3d9.vsTexcoordCaptureOutlierTextures keep valid mesh UVs.");
     RTX_OPTION("rtx", bool, useWorldMatricesForShaders, true, "When enabled, Remix will utilize the world matrices being passed from the game via D3D9 fixed function API, even when running with shaders.  Sometimes games pass these matrices and they are useful, however for some games they are very unreliable, and should be filtered out.  If you're seeing precision related issues with shader vertex capture, try disabling this setting.");
 
     static bool isMirrorsEdgeExecutable(const std::string& exeName) {
@@ -977,6 +983,7 @@ namespace dxvk {
 
     RtxStagingDataAlloc m_rtStagingData;
     D3D9DeviceEx* m_parent;
+    const SceneManager& m_sceneManager;
 
     std::optional<D3DPRESENT_PARAMETERS> m_activePresentParams;
 
@@ -1496,8 +1503,8 @@ namespace dxvk {
 
     void classifyUe3DrawVertexFactory();
     void resolveUe3DrawInstancing();
-    void readUe3DrawInstances(const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext,
-                              const RasterGeometry& geoData);
+    bool prepareUe3DrawInstances(const VertexContext vertexContext[caps::MaxStreams], const DrawContext& drawContext,
+                                 const RasterGeometry& geoData);
     void updateUe3SkinnedDrawIdentity();
     void updateUe3DynamicMeshIdentity(const IndexContext& indexContext, const VertexContext vertexContext[caps::MaxStreams],
                                       RasterGeometry& geoData);
@@ -1692,9 +1699,8 @@ namespace dxvk {
     mutable bool m_boundTextureSnapshotValid = false;
     const BoundTextureSnapshot& ensureBoundTextureSnapshot() const;
 
-    // Options read per draw, snapshotted once per frame: every RtxOption read takes the global option mutex,
-    // which at UE3 draw counts is over 100k acquisitions a frame. Refreshed in EndFrame and on the first
-    // draw. Fields are named after their options.
+    // Snapshot these options on the first draw and at the end of each frame.
+    // Cache keys and the draws they describe must use the same values.
     struct FrameOptionCache {
       bool valid = false;
 
@@ -1704,6 +1710,7 @@ namespace dxvk {
       bool allowCubemaps = false;
       bool useVertexCapture = false;
       bool useVertexCapturedNormals = false;
+      bool useVertexCapturedTexcoords = false;
       bool useWorldMatricesForShaders = false;
       bool ue3EngineMode = false;
       bool autoRaytracedRenderTargetFromFullscreenComposite = false;
@@ -1783,10 +1790,8 @@ namespace dxvk {
       bool logReplacementResolution = false;
       Vector2i drawCallRange = Vector2i(0, 0);
 
-      // Set-typed options: pointers into m_frameOptionSets' copies. The options' own storage
-      // cannot be read per draw without the option mutex (the CS thread assigns whole sets
-      // under it when it resolves pending option changes); the copies are refreshed only when
-      // g_rtxOptionResolveGeneration moved.
+      // The CS thread can replace the resolved sets while the application thread submits draws.
+      // Keep a snapshot for the whole frame.
       const fast_unordered_set* uiTextures = nullptr;
       const fast_unordered_set* deferredUiTextures = nullptr;
       const fast_unordered_set* deferredUiPixelShaders = nullptr;
@@ -1811,6 +1816,7 @@ namespace dxvk {
 
     // Storage behind FrameOptionCache's set pointers (see refreshFrameOptionSets).
     struct FrameOptionSets {
+      TextureCategoryTable textureCategories;
       uint64_t generation = ~0ull;
       fast_unordered_set uiTextures;
       fast_unordered_set deferredUiTextures;

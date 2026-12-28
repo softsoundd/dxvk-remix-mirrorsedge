@@ -245,7 +245,7 @@ Components can optionally define additional callback functions beyond `updateRan
 
 ### Manual Component Declaration
 
-When you need optional functions, declare your class manually and use `REMIX_COMPONENT_BODY` inside it:
+For optional callbacks, declare the class manually with `REMIX_COMPONENT_BODY`. For a concrete class like this one, add `MyComponent::registerType();` to `registerComponentTypes()` in `rtx_component_list.h`.
 
 ```cpp
 class MyComponent : public RtRegisteredComponentBatch<MyComponent> {
@@ -405,7 +405,7 @@ private:
 
 ### Template Instantiation
 
-Flexible type components must be explicitly instantiated for each supported type. Add instantiations to `rtx_component_list.cpp`:
+For a component with one flexible type, register the supported variants in `registerSingleTypeComponents()` in `rtx_component_list.cpp`.
 
 ```cpp
 // For NumberOrVector types (Float, Float2, Float3, Float4)
@@ -475,10 +475,10 @@ For comparison operations that always return `Bool`:
 DEFINE_COMPARISON_OP_COMPONENT_CPP(EqualTo, std::declval<A>() == std::declval<B>(), RtComponentPropertyNumberOrVector)
 ```
 
-Finally, call the instantiation function in `rtx_component_list.h`:
+Call the generated registration function from `registerComponentTypes()` in `rtx_component_list.h`.
 
 ```cpp
-inline void forceAllFlexibleComponentInstantiations() {
+inline void registerComponentTypes() {
   // ...existing calls...
   createTypeVariantsForAdd();
 }
@@ -534,11 +534,9 @@ Also note that ideally, the old component and new component should share as much
 
 # Component Registration
 
-Components are automatically registered when they are defined using the `REMIX_COMPONENT` macro, and the header file is added to `rtx_component_list.h`. The registration system:
+Include each component header in `rtx_component_list.h`. The `REMIX_COMPONENT` macro registers concrete classes automatically. For classes declared with `REMIX_COMPONENT_BODY`, register the class or its supported variants as shown above.
 
-1. Generates a unique hash for each component type
-2. Stores the component specification for runtime lookup
-3. Enables automatic generation of documentation and schemas
+The runtime uses the same registry to load graphs and generate component schemas and documentation. If a component is missing in a release build, check that startup calls `registerType()` for that variant. The linker can discard the initializer of an unused inline template variable.
 
 # Component Schema
 

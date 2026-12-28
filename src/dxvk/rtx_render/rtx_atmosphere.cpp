@@ -80,7 +80,7 @@ namespace dxvk {
 
     class SkyViewLutShader : public ManagedShader {
       SHADER_SOURCE(SkyViewLutShader, VK_SHADER_STAGE_COMPUTE_BIT, sky_view_lut)
-      
+
       BEGIN_PARAMETER()
         CONSTANT_BUFFER(0)
         TEXTURE2D(1)
