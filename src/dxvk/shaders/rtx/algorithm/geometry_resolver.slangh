@@ -2448,6 +2448,35 @@ bool resolveUe3Foreground(inout RayHitInfo hit, GeometryResolverState state, out
   return true;
 }
 
+[ForceInline]
+void resolvePrimaryParticles(
+  uint8_t resolveMode, Ray ray, uint8_t rayMask, bool useIntersectionBillboards,
+  inout GeometryResolverState state,
+  inout vec3 radianceAttenuation, inout vec3 emissiveRadiance, inout float opacityTransmittance,
+  inout float backgroundTransmittance, inout uint numUnorderedInteractions)
+{
+  // The lean pass writes neither attenuation nor radiance.
+  if (!GBUFFER_FEATURE_LEAN)
+  {
+    // Decal gathering reconstructs the whole ray to the surface. A miss on an offset segment cannot rule out a decal.
+    bool decalCandidateSeen =
+      state.decalCandidateSeen ||
+      state.accumulatedHitDistance > 0.0f;
+
+    int surfaceIndex = -1;
+    opacityTransmittance = resolveVertexUnorderedParticles<RAY_FLAG_CULL_OPAQUE>(
+      resolveMode, ray,
+      rayMask, state.portalSpace,
+      useIntersectionBillboards,
+      state.pixelCoordinate,
+      state.accumulatedRotation, state.accumulatedHitDistance, 1.0f,
+      radianceAttenuation, emissiveRadiance,
+      numUnorderedInteractions, surfaceIndex, decalCandidateSeen, backgroundTransmittance);
+
+    state.decalCandidateSeen = decalCandidateSeen;
+  }
+}
+
 void resolvePrimarySegment(
   out PrimaryRayResult result, RayHitInfo rayHitInfo,
   inout GeometryResolverState geometryResolverState)
@@ -2457,7 +2486,7 @@ void resolvePrimarySegment(
   vec3 radianceAttenuation = vec3(1.0f, 1.0f, 1.0f);
   vec3 emissiveRadiance = vec3(0);
 
-  // Accumulate attenuation from unordered layers in front of the hit before resolving its material.
+  // Save the incoming segment before a transparent hit advances the ray origin and cone.
   Ray unorderedResolveRay;
   unorderedResolveRay.origin = geometryResolverState.origin;
   unorderedResolveRay.coneRadius = geometryResolverState.coneRadius;
@@ -2478,30 +2507,16 @@ void resolvePrimarySegment(
 
   uint4 decalMemory = 0;
   f16vec3 decalEmissiveRadiance = f16vec3(0.0h);
-  int surfaceIndex = -1;
 
   float opacityTransmittance = 1.0f;
   float backgroundTransmittance = 1.0f;
 
-  // The lean pass writes neither attenuation nor radiance.
-  if (!GBUFFER_FEATURE_LEAN)
-  {
-    // Decal gathering reconstructs the whole ray to the surface. A miss on an offset segment cannot rule out a decal.
-    bool decalCandidateSeen =
-      geometryResolverState.decalCandidateSeen ||
-      geometryResolverState.accumulatedHitDistance > 0.0f;
-
-    opacityTransmittance = resolveVertexUnorderedParticles<RAY_FLAG_CULL_OPAQUE>(
-      resolveMode, unorderedResolveRay,
-      unorderedRayMask, geometryResolverState.portalSpace,
-      useIntersectionBillboards,
-      geometryResolverState.pixelCoordinate,
-      geometryResolverState.accumulatedRotation, geometryResolverState.accumulatedHitDistance, 1.0f,
-      radianceAttenuation, emissiveRadiance,
-      numUnorderedInteractions, surfaceIndex, decalCandidateSeen, backgroundTransmittance);
-
-    geometryResolverState.decalCandidateSeen = decalCandidateSeen;
-  }
+#ifndef GBUFFER_DENSE_INLINE
+  // Portal rings need the incoming attenuation. Debug views read the interaction count below.
+  resolvePrimaryParticles(resolveMode, unorderedResolveRay, unorderedRayMask, useIntersectionBillboards,
+    geometryResolverState, radianceAttenuation, emissiveRadiance, opacityTransmittance,
+    backgroundTransmittance, numUnorderedInteractions);
+#endif
 
   if (GBUFFER_FEATURE_DEBUG_VIEW && cb.debugView == DEBUG_VIEW_PRIMARY_DECAL_ALBEDO)
   {
@@ -2554,6 +2569,14 @@ void resolvePrimarySegment(
     isRaytracedRenderTarget,
     false, true, false, radianceAttenuation);
   geometryResolverAddEyeTextureMotion(rayInteraction, surface, surfaceInteraction);
+
+#ifdef GBUFFER_DENSE_INLINE
+  // The dense path has no portals. The hit leaves the saved segment in the same coordinate space.
+  resolvePrimaryParticles(resolveMode, unorderedResolveRay, unorderedRayMask, useIntersectionBillboards,
+    geometryResolverState, radianceAttenuation, emissiveRadiance, opacityTransmittance,
+    backgroundTransmittance, numUnorderedInteractions);
+#endif
+
   opacityTransmittance *= approximationTransmittance;
   emissiveRadiance += vertexEmissiveRadiance * radianceAttenuation;
   radianceAttenuation *= vertexAttenuation;
