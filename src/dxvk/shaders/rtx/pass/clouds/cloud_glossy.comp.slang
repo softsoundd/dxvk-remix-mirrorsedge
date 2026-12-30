@@ -31,15 +31,16 @@
 // share the ray with other pixels, keeps the dome's.
 //
 // A reprojected history resolves the march's jitter, which ray reconstruction alone shows while the camera moves.
-// The history is taken only from texels marched along nearly the pixel's ray.
+// History follows the ray that supplied the march, including a shared march on rougher surfaces.
 // A planar mirror keeps its rays as the camera moves, while a curved, bumpy or moving reflector changes them.
-// Clamping the history to the current frame's neighbourhood would drag it back into the jitter,
-// because a block's rays share one march and leave too few marches nearby to bound it.
+// Sparse specular samples leave too few nearby marches for a neighbourhood clamp.
 // Each pixel carries its history on through the frames in which its path does not sample the specular lobe.
 
 #include "rtx/pass/raytrace_args.h"
+#include "rtx/pass/clouds/cloud_glossy.slangh"
 #include "rtx/pass/clouds/cloud_march.slangh"
 #include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
+#include "rtx/utility/brdf.slangh"
 #include "rtx/utility/packing.slangh"
 
 layout(binding = CLOUD_BINDING_CAMERA)
@@ -59,7 +60,10 @@ Texture2D SkyViewLut;
 layout(binding = CLOUD_BINDING_GLOSSY_RAY, rg32ui)
 RWTexture2D<uint2> CloudGlossyRay;
 
-// Under sparse rendering at the pixel's compacted slot, which the two maps below resolve.
+// The first hit and its radiance share a compacted slot under sparse rendering.
+layout(r8, binding = CLOUD_BINDING_FIRST_HIT_PERCEPTUAL_ROUGHNESS)
+Texture2D<float> FirstHitPerceptualRoughness;
+
 layout(binding = CLOUD_BINDING_INDIRECT_RADIANCE, rgba16f)
 RWTexture2D<float4> IndirectRadianceHitDistance;
 
@@ -81,19 +85,18 @@ static const uint kTileSize = 16;
 static const uint kBlocksPerSide = kTileSize / 2;
 // Each thread scans one 2x2 block of the tile.
 static const uint kThreads = kBlocksPerSide * kBlocksPerSide;
-static const uint kNoLeader = 4u;
 
 // Stands in for the transmittance of a tile pixel that has no layer.
 static const float kNoLayer = -1.0f;
 
-// A history texel is taken when its ray lies within the larger of these two angles of the pixel's ray.
+// Accept history within the larger of these two angles of the sampled ray.
 // The camera's jitter moves a still reflection's ray by about a pixel.
 // The path state's half precision direction moves it by up to about a milliradian.
 static const float kHistoryAnglePixels = 4.0f;
 static const float kHistoryMinAngleRadians = 0.002f;
 
-// The tile's rays that march, packed so that no thread idles beside another's march: the rays lie scattered over
-// about every other pixel of a glossy surface.
+// Each entry holds the pixel's index within the tile and its packed reflection direction.
+// Packing the scattered rays together keeps the threads busy during the march.
 groupshared uint tileRayCount;
 groupshared uint2 tileRays[kTileSize * kTileSize];
 
@@ -134,9 +137,8 @@ GlossyHistory glossyHistoryUnpack(uint4 texel) {
   return history;
 }
 
-// Returns the history at uv, bilinearly over the texels marched along a ray within the cosine of the reference ray.
-// The reference ray is the pixel's own when it has one.
-// Otherwise, it is the ray of the footprint's largest texel that holds a history.
+// Filter history around the ray that supplied this frame's layer.
+// Without a march, use the direction of the valid history texel with the largest bilinear weight.
 GlossyHistory sampleHistory(vec2 uv, bool hasRay, vec3 direction, float cosine) {
   vec2 size;
   CloudGlossyHistory.GetDimensions(size.x, size.y);
@@ -225,13 +227,11 @@ void main(uint2 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
 #endif
   const AtmosphereArgs atmosphere = CloudCb.atmosphere;
 
-  // A block's first ray marches, and so does any other ray further than the sharing angle from it.
-  // The rest take the first ray's layer once it has marched.
   const uint2 tileOrigin = groupId * kTileSize;
   const uint2 blockLocal = 2u * uint2(threadIndex % kBlocksPerSide, threadIndex / kBlocksPerSide);
   uint2 rays[4];
   uint followers = 0u;
-  uint leader = kNoLeader;
+  uint leader = kCloudGlossyNoLeader;
   vec3 leaderDirection = vec3(0.0f);
   [unroll]
   for (uint i = 0u; i < 4u; ++i) {
@@ -244,38 +244,36 @@ void main(uint2 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
       continue;
     }
 
+    CloudGlossyRay[pixel] = uint2(0u, 0u);
+    uvec2 coordinate;
+    if (!compactedCoordinateFromPixelIfActive(CompactedPixelIndices, TileActiveCounts, pixel, cb.sparseRenderingArgs, coordinate))
+    {
+      continue;
+    }
+
+    const float roughness = calcRoughness(FirstHitPerceptualRoughness[coordinate]);
     const vec3 direction = snorm2x16ToSphereDirection(rays[i].y);
-    if (leader != kNoLeader && dot(direction, leaderDirection) >= cloud.glossyShareCosine) {
+    if (cloudGlossyFollowsLeader(i, roughness, direction, cloud.glossyShareCosine, leader, leaderDirection))
+    {
       followers |= 1u << i;
       continue;
     }
 
-    if (leader == kNoLeader) {
-      leader = i;
-      leaderDirection = direction;
-    }
     uint slot;
     InterlockedAdd(tileRayCount, 1u, slot);
-    tileRays[slot] = pixel;
+    tileRays[slot] = uint2(local.y * kTileSize + local.x, rays[i].y);
   }
   GroupMemoryBarrierWithGroupSync();
 
   for (uint i = threadIndex; i < tileRayCount; i += kThreads) {
-    const uint2 pixel = tileRays[i];
-    const uint2 ray = CloudGlossyRay[pixel];
-    CloudGlossyRay[pixel] = uint2(0u, 0u);
-
-    uvec2 radianceCoordinate;
-    if (!compactedCoordinateFromPixelIfActive(CompactedPixelIndices, TileActiveCounts, pixel, cb.sparseRenderingArgs, radianceCoordinate)) {
-      continue;
-    }
-
+    const uint2 ray = tileRays[i];
+    const uint2 local = uint2(ray.x % kTileSize, ray.x / kTileSize);
+    const uint2 pixel = tileOrigin + local;
     const vec3 dirYUp = normalize(cloudWorldToYUp(snorm2x16ToSphereDirection(ray.y), atmosphere.isZUp != 0));
     // BlueNoise is single channel. The layer offset keeps this jitter apart from cloud_screen.comp.slang's.
     const float jitter = BlueNoise[uint3(pixel & 127u, (cloud.frameIndex + 32u) & 63u)].x;
     const CloudMarchResult marched = cloudMarch(dirYUp, cloudReflectionMarchSettings(cloud), jitter, cloud, atmosphere);
 
-    const uint2 local = pixel - tileOrigin;
     tileLayer[local.y][local.x] = vec4(marched.radiance, marched.transmittance);
     tileDepthKm[local.y][local.x] = marched.meanDepthKm > 0.0f ? marched.meanDepthKm : kReprojectionFallbackKm;
   }
@@ -292,15 +290,16 @@ void main(uint2 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
     }
 
     const bool follower = (followers & (1u << i)) != 0u;
-    if (follower) {
-      CloudGlossyRay[pixel] = uint2(0u, 0u);
-    }
     const uint2 source = follower ? blockLocal + uint2(leader & 1u, leader >> 1u) : local;
     const vec4 current = tileLayer[source.y][source.x];
     const bool hasLayer = current.a >= 0.0f;
+
+    // History tracks the sampled layer. The dome correction still belongs to the pixel's own ray.
     const vec3 direction = snorm2x16ToSphereDirection(rays[i].y);
+    const vec3 marchDirection = follower ? leaderDirection : direction;
+
     const float depthKm = hasLayer ? tileDepthKm[source.y][source.x] : kReprojectionFallbackKm;
-    GlossyHistory history = reprojectHistory(pixel, depthKm, hasLayer, direction, historyCosine, cloud);
+    GlossyHistory history = reprojectHistory(pixel, depthKm, hasLayer, marchDirection, historyCosine, cloud);
     if (!hasLayer) {
       CloudGlossyHistoryOutput[pixel] = history.age > 0.0f ? glossyHistoryPack(history) : uint4(0u);
       continue;
@@ -310,7 +309,7 @@ void main(uint2 groupId : SV_GroupID, uint threadIndex : SV_GroupIndex) {
     // so that its first, noisiest frames do not linger at the tier's long history weight.
     const float blend = max(saturate(cloud.historyBlend), 1.0f / (history.age + 1.0f));
     history.layer = lerp(history.layer, current, blend);
-    history.direction = direction;
+    history.direction = marchDirection;
     history.age = min(history.age + 1.0f, kMaxHistoryAge);
     CloudGlossyHistoryOutput[pixel] = glossyHistoryPack(history);
 

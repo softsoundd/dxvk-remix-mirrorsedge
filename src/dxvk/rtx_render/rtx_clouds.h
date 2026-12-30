@@ -222,7 +222,9 @@ public:
   RTX_OPTION("rtx.clouds", float, adiabaticExponent, 0.667f, "Extinction grows as height above the base to this power, 2/3 for an adiabatic parcel (Brenguier et al. 2000).");
   RTX_OPTION("rtx.clouds", float, adiabaticFloor, 0.15f, "Least extinction of the vertical profile relative to its value 1 km above the base.");
   RTX_OPTION("rtx.clouds", float, adiabaticMax, 2.0f, "Greatest extinction of the vertical profile relative to its value 1 km above the base.");
-  RTX_OPTION("rtx.clouds", float, densityScale, 1.0f, "Stylisation: multiplies the physical extinction. 1 = physical.");
+  RTX_OPTION("rtx.clouds", float, densityScale, 1.0f,
+    "Scale the extinction of both cloud layers. 1 uses the physical value and 0 disables both layers.\n"
+    "Thin clouds can cost more to render because rays travel farther through them.");
 
   // Field
   RTX_OPTION("rtx.clouds", float, tileKm, 12.0f, "Horizontal period of the body field and its detail, hidden by the hex lattice.");
@@ -279,11 +281,13 @@ public:
     "Show the haze between the camera and the clouds. With airShadows enabled, the same shadows fall across the surrounding sky.");
   RTX_OPTION("rtx.clouds", bool, reflectionDome, true, "Clouds in sky reflections and indirect sky light, from a dome rendered from the camera.");
   RTX_OPTION("rtx.clouds", bool, mirrorReflectionMarch, true, "March the clouds per pixel along mirrors' and glass's first reflections into the sky, and past glass the sky is seen straight through, instead of reading the dome.");
-  RTX_OPTION("rtx.clouds", bool, glossyReflectionMarch, true, "March the clouds per pixel along near-mirrors' reflections into the sky (surfaces a little too rough for PSR, such as polished floors and curtain walls), instead of reading the dome. Costs a march for each such pixel.");
+  RTX_OPTION("rtx.clouds", bool, glossyReflectionMarch, true,
+    "Sharpen cloud reflections on smooth surfaces outside PSR, such as polished floors and curtain walls. "
+    "The smoothest surfaces march each reflection ray independently to avoid blocks of noise.");
   RTX_OPTION_ARGS("rtx.clouds", float, glossyShareAngleDegrees, 4.0f,
-                  "Angle in degrees within which a near-mirror's reflection takes the clouds the first reflection of its 2x2 block of pixels\n"
-                  "marched, instead of marching its own. 0 marches every reflection.",
-                  args.minValue = 0.0f, args.maxValue = 180.0f);
+    "Maximum angle in degrees for reflections in a 2x2 pixel block to share a cloud march. "
+    "Only reflections that blend with the cloud dome can share. Set to 0 to march each reflection independently.",
+    args.minValue = 0.0f, args.maxValue = 180.0f);
   RTX_OPTION("rtx.clouds", CloudMarchRate, marchRate, CloudMarchRate::Half,
              "Share of the view's rays into the layer that march each frame: 0: Full, 1: Half (alternating in a checkerboard), 2: Quarter\n"
              "(one pixel of each 2x2 block in turn). The others keep their filtered history, and march where they have none, such as\n"
@@ -397,6 +401,7 @@ private:
   static uint64_t computeSkyLightKey(const CloudArgs& args, const AtmosphereArgs& atmosphere);
   void bakeLightingGrids(Rc<DxvkContext> ctx, uint32_t cascade, const BakeRegion& region);
   void bakeShadowMap(Rc<DxvkContext> ctx, const BakeRegion& region);
+  void filterShadowMap(Rc<DxvkContext> ctx);
   void bakeSunGridMips(Rc<DxvkContext> ctx);
   // The diffusion floor's solve over a cascade: its cells from the sun grid when that changed, then red-black sweeps.
   void bakeDiffusion(Rc<DxvkContext> ctx, uint32_t cascade, bool cellsChanged, uint32_t sweeps);
@@ -444,6 +449,7 @@ private:
   // The sky's harmonics and the ground's under unit light, which m_skySh combines.
   Resources::Resource m_skyShParts;
   Resources::Resource m_phaseLut;
+  Resources::Resource m_shadowRays;
   Resources::Resource m_shadowMap;
   Resources::Resource m_dome[2];
   uint32_t m_domeIndex = 0;

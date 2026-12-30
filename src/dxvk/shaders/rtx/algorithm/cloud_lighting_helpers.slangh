@@ -25,6 +25,7 @@
 // for next event estimation, and the layer over the sky on misses (the reflection dome).
 
 #include "rtx/pass/clouds/cloud_common.slangh"
+#include "rtx/pass/clouds/cloud_glossy.slangh"
 
 // Attenuates a light sample of the atmosphere's sun by the cloud layer above a world position. Only the
 // atmosphere's sun carries the flag, so game lights and dome lights are untouched.
@@ -54,17 +55,6 @@ static const float kCloudGlassDomeCosine = 0.99619f;
 float cloudGlassTransmissionWeight(float cosine)
 {
   return saturate((cosine - kCloudGlassDomeCosine) / (kCloudGlassMarchCosine - kCloudGlassDomeCosine));
-}
-
-// Specular reflections smoother than kCloudGlossyMarchRoughness (isotropic roughness) take their sky's clouds from
-// a march along the reflected ray (cloud_glossy.comp.slang), fading back to the dome by kCloudGlossyDomeRoughness,
-// where the reflection's lobe spans several of the dome's texels.
-static const float kCloudGlossyMarchRoughness = 0.01f;
-static const float kCloudGlossyDomeRoughness = 0.03f;
-
-float cloudGlossyReflectionWeight(float isotropicRoughness)
-{
-  return saturate((kCloudGlossyDomeRoughness - isotropicRoughness) / (kCloudGlossyDomeRoughness - kCloudGlossyMarchRoughness));
 }
 
 // Sky radiance seen along a world direction on a miss, with the cloud layer composited over it.

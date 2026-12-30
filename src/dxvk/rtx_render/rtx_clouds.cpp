@@ -48,6 +48,7 @@
 #include <rtx_shaders/cloud_diffusion_setup.h>
 #include <rtx_shaders/cloud_diffusion.h>
 #include <rtx_shaders/cloud_shadow_map.h>
+#include <rtx_shaders/cloud_shadow_filter.h>
 #include <rtx_shaders/cloud_sky_sh.h>
 #include <rtx_shaders/cloud_sky_ap.h>
 #include <rtx_shaders/cloud_sky_shadow.h>
@@ -201,6 +202,17 @@ namespace dxvk {
     };
     PREWARM_SHADER_PIPELINE(CloudShadowMapShader);
 
+    class CloudShadowFilterShader : public ManagedShader {
+      SHADER_SOURCE(CloudShadowFilterShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_shadow_filter)
+      BEGIN_PARAMETER()
+        CONSTANT_BUFFER(CLOUD_BINDING_CONSTANTS)
+        SAMPLER(CLOUD_BINDING_VOLUME_SAMPLER)
+        TEXTURE2D(CLOUD_BINDING_BAKE_INPUT)
+        RW_TEXTURE2D(CLOUD_BINDING_BAKE_OUTPUT)
+      END_PARAMETER()
+    };
+    PREWARM_SHADER_PIPELINE(CloudShadowFilterShader);
+
     class CloudSkyShShader : public ManagedShader {
       SHADER_SOURCE(CloudSkyShShader, VK_SHADER_STAGE_COMPUTE_BIT, cloud_sky_sh)
       PUSH_CONSTANTS(CloudPassArgs)
@@ -306,6 +318,7 @@ namespace dxvk {
         TEXTURE2D(CLOUD_BINDING_DOME_LUT)
         TEXTURE2D(CLOUD_BINDING_SKY_VIEW_LUT)
         RW_TEXTURE2D(CLOUD_BINDING_GLOSSY_RAY)
+        TEXTURE2D(CLOUD_BINDING_FIRST_HIT_PERCEPTUAL_ROUGHNESS)
         RW_TEXTURE2D(CLOUD_BINDING_INDIRECT_RADIANCE)
         TEXTURE2D(CLOUD_BINDING_COMPACTED_PIXEL_INDICES)
         TEXTURE2D(CLOUD_BINDING_TILE_ACTIVE_COUNTS)
@@ -712,7 +725,9 @@ namespace dxvk {
     m_skyShParts = create2D("Cloud Sky Harmonics Parts", VkExtent3D { CLOUD_SKY_SH_COEFFICIENTS, 4 * CLOUD_SKY_SH_ALTITUDES, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT);
     m_phaseLut = create2D("Cloud Droplet Phase LUT", VkExtent3D { CLOUD_PHASE_LUT_SIZE, CLOUD_PHASE_LUT_RADII, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
     m_phaseCdf = create2D("Cloud Droplet Phase Inverse CDF", VkExtent3D { cloud_tables::kInverseCdfSize, CLOUD_PHASE_LUT_RADII, 1 }, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
-    m_shadowMap = create2D("Cloud Far Shadow Map", VkExtent3D { CLOUD_SHADOW_MAP_SIZE, CLOUD_SHADOW_MAP_SIZE, 1 }, VK_FORMAT_R16_SFLOAT);
+    const VkExtent3D shadowExtent { CLOUD_SHADOW_MAP_SIZE, CLOUD_SHADOW_MAP_SIZE, 1 };
+    m_shadowRays = create2D("Cloud Far Shadow Rays", shadowExtent, VK_FORMAT_R16G16_SFLOAT);
+    m_shadowMap = create2D("Cloud Far Shadow Map", shadowExtent, VK_FORMAT_R16G16B16A16_SFLOAT);
 
     // Only the readback needs a ring. Binding the counters at offset zero satisfies storage buffer alignment.
     DxvkBufferCreateInfo statisticsInfo = {};
@@ -803,7 +818,7 @@ namespace dxvk {
            &m_sunGrid, &m_ambientGrid, &m_sunGridFar, &m_ambientGridFar, &m_diffusionCells[0], &m_diffusionCells[1],
            &m_diffusionFluence[0], &m_diffusionFluence[1], &m_skyApInScatter, &m_skyApTransmittance, &m_skyShadow,
            &m_shadowedSkyView, &m_skySh, &m_skyShParts,
-           &m_phaseLut, &m_phaseCdf, &m_shadowMap, &m_dome[0], &m_dome[1], &m_layer[0], &m_layer[1], &m_layerAge[0],
+           &m_phaseLut, &m_phaseCdf, &m_shadowRays, &m_shadowMap, &m_dome[0], &m_dome[1], &m_layer[0], &m_layer[1], &m_layerAge[0],
            &m_layerAge[1], &m_compositeLayer, &m_reflection[0], &m_reflection[1], &m_glossyRay,
            &m_glossyHistory[0], &m_glossyHistory[1] }) {
       resource->reset();
@@ -1176,7 +1191,7 @@ namespace dxvk {
         args.tileKm / m_publishedNvdfKey.tileKm });
     } else if (hadPrimary) {
       // Upper clouds and the atmosphere still sample these textures when the lower layer disappears.
-      for (const auto* pGrid : { &m_sunGrid, &m_sunGridFar, &m_ambientGrid, &m_ambientGridFar, &m_shadowMap }) {
+      for (const auto* pGrid : { &m_sunGrid, &m_sunGridFar, &m_ambientGrid, &m_ambientGridFar, &m_shadowRays, &m_shadowMap }) {
         ctx->clearColorImage(pGrid->image, VkClearColorValue {}, pGrid->view->subresources());
       }
     }
@@ -1201,6 +1216,9 @@ namespace dxvk {
       m_domeHistoryValid = false;
       m_skyApValid = false;
       m_lastQuality = quality();
+    }
+    if (args.glossyShareCosine != m_args.glossyShareCosine) {
+      m_glossyHistoryValid = false;
     }
     m_resetHistory = !m_screenHistoryValid;
     args.flags |= m_screenHistoryValid ? CLOUD_FLAG_HISTORY_VALID : 0u;
@@ -1337,9 +1355,21 @@ namespace dxvk {
     bool shadowMapWritten = false;
     if (primary) {
       ScopedGpuProfileZone(ctx, "Clouds Shadow Map");
+
+      // Each ray stores blocked light. Keep all rows at the same extinction while editing density.
+      if (args.extinctionKm != m_args.extinctionKm || args.shadowExtinctionKm != m_args.shadowExtinctionKm) {
+        m_shadowMapState.valid = false;
+      }
+
       // Rows (world z) are the interleaved axis.
       shadowMapWritten = updateWorldBake(m_shadowMapState, inputsKey, texels(args.gridOriginKm.w, shadowTexelKm), texels(args.gridOriginKm.z, shadowTexelKm),
         CLOUD_SHADOW_MAP_SIZE, kShadowMapInterleave, [&](const BakeRegion& region) { bakeShadowMap(ctx, region); });
+
+      // Every refreshed row or strip also changes the disc average of neighbouring texels.
+      if (shadowMapWritten) {
+        barrier(ctx);
+        filterShadowMap(ctx);
+      }
     }
     barrier(ctx);
 
@@ -1590,11 +1620,23 @@ namespace dxvk {
     ctx->bindResourceSampler(CLOUD_BINDING_VOLUME_SAMPLER, getVolumeSampler(ctx));
     ctx->bindResourceView(CLOUD_BINDING_NVDF, m_nvdfSdf[m_nvdfFront].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_DETAIL_NOISE, m_detailNoise.view, nullptr);
-    ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, m_shadowMap.view, nullptr);
-    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_shadowMap.image);
+    ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, m_shadowRays.view, nullptr);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_shadowRays.image);
     // Rows are the interleaved axis.
     const VkExtent3D groups = util::computeBlockCount(VkExtent3D { region.otherCount, region.interleavedCount, 1 }, VkExtent3D { 8, 8, 1 });
     ctx->dispatch(groups.width, groups.height, groups.depth);
+  }
+
+  void RtxClouds::filterShadowMap(Rc<DxvkContext> ctx) {
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, CloudShadowFilterShader::getShader());
+    ctx->bindResourceBuffer(CLOUD_BINDING_CONSTANTS, DxvkBufferSlice(m_constantsBuffer, 0, m_constantsBuffer->info().size));
+    ctx->bindResourceSampler(CLOUD_BINDING_VOLUME_SAMPLER, getVolumeSampler(ctx));
+    ctx->bindResourceView(CLOUD_BINDING_BAKE_INPUT, m_shadowRays.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_BAKE_OUTPUT, m_shadowMap.view, nullptr);
+    ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_shadowRays.image);
+    ctx->getCommandList()->trackResource<DxvkAccess::Write>(m_shadowMap.image);
+    const VkExtent3D groups = util::computeBlockCount(m_shadowMap.image->info().extent, VkExtent3D { 8, 8, 1 });
+    ctx->dispatch(groups.width, groups.height, 1);
   }
 
   bool RtxClouds::updateWorldBake(
@@ -1894,6 +1936,7 @@ namespace dxvk {
     ctx->bindResourceView(CLOUD_BINDING_DOME_LUT, m_dome[m_domeIndex].view, nullptr);
     ctx->bindResourceView(CLOUD_BINDING_SKY_VIEW_LUT, rtxCtx.getSkyBackgroundView(), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_RAY, m_glossyRay.view, nullptr);
+    ctx->bindResourceView(CLOUD_BINDING_FIRST_HIT_PERCEPTUAL_ROUGHNESS, rtOutput.m_downscaled.indirectFirstHitPerceptualRoughness.view(Resources::AccessType::Read), nullptr);
     ctx->bindResourceView(CLOUD_BINDING_INDIRECT_RADIANCE, rtOutput.m_downscaled.indirectRadianceHitDistance.view(Resources::AccessType::ReadWrite), nullptr);
     bindSparseRenderingPixelMaps(ctx, rtOutput);
     ctx->bindResourceView(CLOUD_BINDING_GLOSSY_HISTORY, m_glossyHistory[history].view, nullptr);
@@ -1921,9 +1964,7 @@ namespace dxvk {
     const Vector3 direction = camera.getDirection();
     const Vector3 sun(atmosphere.sunDirection.x, atmosphere.sunDirection.y, atmosphere.sunDirection.z);
 
-    // Arguments that do not change the converged image: the per frame ones (the frame index, the history and
-    // shadow map flags), the debug view, the reference's own pace, and the camera, which is compared below with
-    // a tolerance.
+    // Ignore settings that leave the converged reference unchanged. Compare the camera separately with a tolerance.
     const auto converged = [](CloudArgs a) {
       a.frameIndex = 0;
       a.flags &= ~(CLOUD_FLAG_HISTORY_VALID | CLOUD_FLAG_GLOSSY_HISTORY_VALID | CLOUD_FLAG_SHADOW_MAP_VALID);
@@ -1933,7 +1974,7 @@ namespace dxvk {
       a.cameraWorldHeightKm = 0.0f;
       a.riseStepKm = 0.0f;
       a.upperRiseStepKm = 0.0f;
-      // Read off the game's projection every frame, it differs in its last bits; the reference does not use it.
+      a.glossyShareCosine = 0.0f;
       a.pixelAngle = 0.0f;
       return a;
     };

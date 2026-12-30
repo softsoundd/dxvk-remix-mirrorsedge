@@ -149,7 +149,7 @@ layout(binding = BINDING_CLOUD_DOME)
 Texture2D<float4> CloudDome;
 
 layout(binding = BINDING_CLOUD_SHADOW_MAP)
-Texture2D<float> CloudShadowMap;
+Texture2D<float4> CloudShadowMap;
 
 layout(binding = BINDING_CLOUD_SAMPLER)
 SamplerState CloudSampler;

@@ -20,11 +20,14 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
+#include "rtx/pass/clouds/cloud_glossy.slangh"
 #include "rtx/pass/clouds/cloud_lighting.slangh"
+#include "rtx/pass/clouds/cloud_shadow_map.slangh"
 #include "rtx/pass/clouds/cloud_sky_shadow.slangh"
 #include "rtx/pass/clouds/cloud_placement.slangh"
 #include "rtx/pass/clouds/cloud_transport.slangh"
 #include "rtx/utility/debug_view_indices.h"
+#include "rtx/utility/brdf.slangh"
 
 // The test ray samples only the base of the layer, so it needs no lighting textures.
 #define cloudBeginRay(dirYUp, cloud, atmosphere) testRay(dirYUp)
@@ -943,4 +946,103 @@ void testCloudMarch(uniform RWStructuredBuffer<uint> results)
   singleLayer.coverageSpread = 0.0f;
   singleLayer.upperCoverage = 1e-6f;
   results[180] = !cloudHasUniformLayer(singleLayer);
+
+  // These adjacent R8 values straddle the transition from a full march to the dome blend.
+  const float sharp = calcRoughness(25.0f / 255.0f);
+  const float glossy = calcRoughness(26.0f / 255.0f);
+  const vec3 forwardRay = vec3(0.0f, 0.0f, 1.0f);
+  const vec3 nearbyRay = normalize(vec3(0.02f, 0.0f, 1.0f));
+  const float shareCosine = cos(radians(4.0f));
+  uint leader = kCloudGlossyNoLeader;
+  vec3 leaderDirection = vec3(0.0f);
+  results[181] = cloudGlossyReflectionWeight(sharp) == 1.0f && cloudGlossyReflectionWeight(glossy) < 1.0f
+              && cloudGlossyReflectionWeight(kCloudGlossyDomeRoughness) == 0.0f;
+  const bool sharpFirst = cloudGlossyFollowsLeader(0u, sharp, forwardRay, shareCosine, leader, leaderDirection);
+  results[182] = !sharpFirst && leader == kCloudGlossyNoLeader;
+  const bool glossyFirst = cloudGlossyFollowsLeader(1u, glossy, nearbyRay, shareCosine, leader, leaderDirection);
+  results[183] = !glossyFirst && leader == 1u && all(leaderDirection == nearbyRay);
+  results[184] = !cloudGlossyFollowsLeader(2u, calcRoughness(0.0f), nearbyRay, -1.0f, leader, leaderDirection);
+  results[185] = cloudGlossyFollowsLeader(3u, glossy, forwardRay, shareCosine, leader, leaderDirection);
+  results[186] = !cloudGlossyFollowsLeader(3u, glossy, -nearbyRay, shareCosine, leader, leaderDirection);
+  results[187] = !cloudGlossyFollowsLeader(3u, glossy, nearbyRay, 2.0f, leader, leaderDirection);
+
+  // Eroding half the profile brings a point 360 m inside the body to within 10 m of the rim.
+  const float coreDepth = cloudInteriorDepthKm(-0.36f, 0.0f, 0.7f);
+  const float rimDepth = cloudInteriorDepthKm(-0.36f, 0.5f, 0.7f);
+  results[188] = abs(coreDepth - 0.36f) < 1e-6f && abs(rimDepth - 0.01f) < 1e-6f;
+  results[189] = cloudInteriorDepthKm(-0.1f, 0.5f, 0.7f) == 0.0f;
+  results[190] = abs(cloudInteriorDepthKm(-1.0f, 1.5f, 0.7f) - 0.3f) < 1e-6f;
+
+  CloudArgs fine = (CloudArgs)0;
+  fine.shadowTapRangeKm = 0.25f;
+  fine.adiabaticMax = 2.0f;
+  fine.shadowExtinctionKm = 0.15f;
+  results[191] = cloudFineShadowTaps(fine) == 0u;
+  fine.shadowTaps = 3u;
+  results[192] = cloudFineShadowTaps(fine) == 1u;
+  fine.shadowExtinctionKm *= 2.0f;
+  results[193] = cloudFineShadowTaps(fine) == 2u;
+  fine.adiabaticMax *= 2.0f;
+  results[194] = cloudFineShadowTaps(fine) == 3u;
+  fine.shadowTapRangeKm *= 2.0f;
+  results[195] = cloudFineShadowTaps(fine) == 3u;
+  fine.shadowTaps = 1u;
+  results[196] = cloudFineShadowTaps(fine) == 1u;
+
+  results[197] = abs(cloudShadowSpacingKm(2.0f) - 0.1f) < 1e-6f && cloudShadowSpacingKm(12.0f) == 0.3f;
+  results[198] = abs(40.0f / cloudShadowSpacingKm(40.0f) - 96.0f) < 1e-4f;
+
+  // Compare the projected radius with the displacement of two rays on either side of the sun.
+  const float lowAngle = radians(4.0f);
+  const float smallAngle = 1e-4f;
+  const float upperAngle = lowAngle + smallAngle;
+  const float lowerAngle = lowAngle - smallAngle;
+  const float nearEdge = cloudShellDistance(0.0f, sin(upperAngle), 1.3f, radiusKm) * cos(upperAngle);
+  const float farEdge = cloudShellDistance(0.0f, sin(lowerAngle), 1.3f, radiusKm) * cos(lowerAngle);
+  const vec2 radii = cloudShadowRadiiKm(0.0f, 1.3f, sin(lowAngle), radiusKm, smallAngle, 1.0f);
+  results[199] = abs(radii.x - 0.5f * (farEdge - nearEdge)) < 1e-5f;
+  results[200] = abs(radii.y - smallAngle * cloudShellDistance(0.0f, sin(lowAngle), 1.3f, radiusKm)) < 1e-6f;
+  const vec2 flattened = cloudShadowRadiiKm(0.0f, 1.3f, sin(lowAngle), radiusKm, smallAngle, 0.8f);
+  results[201] = all(abs(flattened - radii * vec2(0.8f, 1.0f)) < 1e-6f);
+  results[202] = all(abs(cloudShadowRadiiKm(0.0f, 1.3f, 1.0f, radiusKm, sunRadius, 1.0f) - 1.3f * sunRadius) < 1e-6f);
+  results[203] = all(cloudShadowRadiiKm(1.3f, 1.3f, sunCosine, radiusKm, sunRadius, 1.0f) == vec2(0.0f))
+              && all(cloudShadowRadiiKm(0.0f, 1.3f, sunCosine, radiusKm, 0.0f, 1.0f) == vec2(0.0f));
+
+  const vec4 occlusion = vec4(1.0f, 0.75f, 0.25f, 0.5f);
+  results[204] = cloudShadowOcclusion(occlusion, 0.0f, 2.0f, true) == occlusion.x;
+  results[205] = cloudShadowOcclusion(occlusion, 2.0f, 2.0f, false) == occlusion.y
+              && cloudShadowOcclusion(occlusion, 1.0f, 2.0f, false) == occlusion.z
+              && cloudShadowOcclusion(occlusion, 0.0f, 2.0f, false) == occlusion.w;
+  results[206] = cloudShadowOcclusion(occlusion, 1.5f, 2.0f, false) == 0.5f
+              && cloudShadowOcclusion(occlusion, 0.5f, 2.0f, false) == 0.375f;
+  results[207] = cloudShadowOcclusion(vec4(0.0f), -1.0f, 0.0f, false) == 0.0f;
+
+  const float halfShadowTexel = 0.5f / float(CLOUD_SHADOW_MAP_SIZE);
+  const vec2 shadowBorder = cloudShadowTapUv(vec2(-35.0f, 40.0f), vec2(32.0f), 64.0f);
+  results[208] = all(shadowBorder == vec2(halfShadowTexel, 1.0f - halfShadowTexel));
+  const vec2 wrapped = cloudShadowTapUv(vec2(2.0f, -2.0f), vec2(63.0f, 1.0f), 64.0f);
+  results[209] = all(wrapped == vec2(1.0f / 64.0f, 63.0f / 64.0f));
+
+  CloudArgs castingLayer = (CloudArgs)0;
+  castingLayer.baseAltitudeKm = 1.0f;
+  castingLayer.thicknessKm = 4.0f;
+  castingLayer.columnTopFlatten = 0.5f;
+  results[210] = cloudShadowCasterKm(castingLayer, 1.0f, radiusKm) == 2.0f;
+  const float limitKm = cloudAltitudeAlong(1.0f, sunCosine, kCloudShadowRangeKm, radiusKm);
+  castingLayer.columnTopFlatten = 1.0f;
+  results[211] = abs(cloudShadowCasterKm(castingLayer, sunCosine, radiusKm) - 0.5f * (1.0f + limitKm)) < 1e-5f;
+
+  // The two windows can overlap only partially when the map follows a low sun.
+  results[212] = all(cloudShadowWeights(0.75f, 1.0f, 0.5f) == vec2(0.75f, 0.25f));
+  results[213] = all(cloudShadowWeights(1.0f, 1.0f, 0.75f) == vec2(0.5f));
+  results[214] = all(cloudShadowWeights(0.75f, 1.0f, 1.0f) == vec2(0.0f, 1.0f));
+  results[215] = all(cloudShadowWeights(1.0f, 0.0f, 3.0f) == vec2(1.0f, 0.0f));
+  results[216] = all(cloudShadowWeights(0.5f, 0.25f, 2.0f) == vec2(0.375f, 0.25f));
+  results[217] = all(cloudShadowWeights(0.0f, 0.25f, 2.0f) == vec2(0.0f, 0.25f));
+
+  const float rooftopMu = sin(radians(8.0f));
+  const float baseDistance = cloudShellDistance(0.2f, rooftopMu, 1.3f, radiusKm);
+  const float projectedKm = cloudProjectedRadiusKm(baseDistance, 0.2f, 1.3f, rooftopMu, radiusKm, radians(0.545f) * 0.5f);
+  const float texelKm = 64.0f / float(CLOUD_SHADOW_MAP_SIZE);
+  results[218] = all(cloudShadowWeights(1.0f, 1.0f, projectedKm / texelKm) == vec2(0.0f, 1.0f));
 }

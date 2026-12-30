@@ -44,8 +44,15 @@ float cloudValueErosion(float value, float erosion)
   return saturate((value - erosion) / (1.0f - erosion));
 }
 
-// Detail volume mip whose texels match a footprint (km) at a tap's frequency (cycles per km), so content finer
-// than a pixel is filtered rather than aliased. A zero footprint (the bakes) reads the full resolution.
+// Erosion moves the rim inward by a fraction of the profile depth.
+// Beyond the tangent point this overestimates the cut, keeping carved wisps in the fringe.
+float cloudInteriorDepthKm(float sdfKm, float erosion, float profileDepthKm)
+{
+  return max(0.0f, -sdfKm - saturate(erosion) * profileDepthKm);
+}
+
+// Match the detail mip to the footprint in km at the tap's frequency in cycles per km.
+// A zero footprint reads the full resolution.
 float cloudDetailMip(float freqPerKm, float footprintKm, CloudArgs cloud) {
   if (footprintKm <= 0.0f) {
     return 0.0f;
@@ -239,7 +246,7 @@ float cloudVerticalProfile(float heightFraction, CloudArgs cloud) {
 struct CloudDensitySample {
   float density;    // [0, 1]: the local fraction of the profile's liquid water
   float emptyKm;    // Conservative radius around the sample guaranteed to be empty
-  float surfaceKm;  // Signed distance to the displaced surface, as far as the sampler resolved it (not a bound)
+  float surfaceKm;  // Estimates the distance to the eroded rim on either side. Only emptyKm permits skipping.
 };
 
 // positionKm: cloud frame position (x / z world, y altitude). cameraDistKm drives the near-camera detail; the
@@ -422,10 +429,9 @@ CloudDensitySample cloudSampleDensity(
   // Displacement and local cover can extend the surface outside the marched slab.
   // Bring the density back to zero at the limits instead of slicing a solid cloud.
   sdfLive = max(sdfLive, -cloud.thicknessKm * min(heightFraction, 1.0f - heightFraction));
-  result.surfaceKm = sdfLive;
-
-  // The profile gate on the displaced surface.
-  if (sdfLive >= 0.0f) {
+  if (sdfLive >= 0.0f)
+  {
+    result.surfaceKm = sdfLive;
     return result;
   }
   const float profile = saturate(-sdfLive / max(cloud.nvdfProfileDepthKm, 1e-3f));
@@ -490,6 +496,7 @@ CloudDensitySample cloudSampleDensity(
     }
   }
 
+  result.surfaceKm = cloudInteriorDepthKm(sdfLive, erosion, cloud.nvdfProfileDepthKm);
   float density = cloudValueErosion(profile, erosion);
 
   // Sharpen: a sub-1 exponent lifts low densities, defining wisps and edges.

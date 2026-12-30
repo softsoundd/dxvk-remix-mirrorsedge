@@ -32,12 +32,10 @@
 // which B counts at full weight but which, in front of a cloud, is seen at the weight the cloud hides:
 // integrating B's air in-scatter against the cloud's transmittance by parts gives T B + sum S_air(t_i) dT_i.
 //
-// A step grows as the square root of distance (finer near the camera, where a pixel covers less) and is sphere
-// traced past provably empty air with the body distance field, anchored to the cursor so the trace stops at the
-// surface rather than past it. Inside cloud a step is further held to opticalDepthPerStep of optical depth. In a
-// cloud's fringes, near its displaced surface where the last sample was optically thin, a step lands in or
-// misses a wisp by chance, which a lit edge shows as grain and, at long steps, as flicker; fringeStepScale
-// shortens steps there. A ray that exhausts its budget integrates the rest in four coarse steps.
+// Steps grow with the square root of distance. The body distance field lets the march skip empty air.
+// Inside a cloud, opticalDepthPerStep limits each step's attenuation.
+// Near the eroded rim, fringeStepScale shortens optically thin steps to keep wisps from flickering.
+// A ray that exhausts its budget integrates the rest in four coarse steps.
 
 #include "rtx/pass/clouds/cloud_lighting.slangh"
 #include "rtx/utility/math.slangh"
@@ -97,8 +95,17 @@ CloudMarchSettings cloudReflectionMarchSettings(CloudArgs cloud) {
   return settings;
 }
 
-// A step's optical depth below which a fringe step is refined.
-static const float kFringeOpticalDepth = 0.1f;
+// A thin interval attenuates less than a tenth of the light.
+static const float kCloudThinOpticalDepth = 0.1f;
+
+// Bound the optical depth of the entire fine shadow segment at full density.
+// Each tap covers an equal share of the same range up to the sun grid.
+uint cloudFineShadowTaps(CloudArgs cloud)
+{
+  const float maxDepth = cloud.shadowExtinctionKm * cloud.adiabaticMax * cloud.shadowTapRangeKm;
+  const float taps = max(1.0f, ceil(maxDepth / kCloudThinOpticalDepth));
+  return uint(min(float(cloud.shadowTaps), taps));
+}
 
 struct CloudMarchResult {
   vec3 radiance;
@@ -128,8 +135,7 @@ bool cloudInPrimaryLayer(float altitudeKm, CloudArgs cloud)
   return altitudeKm > cloud.baseAltitudeKm && altitudeKm < cloud.baseAltitudeKm + cloud.thicknessKm;
 }
 
-// One march sample of length stepKm at tSample. Returns the sample's extinction (0 when empty), its
-// conservative empty radius and its distance to the displaced surface.
+// Returns the sample's extinction, its conservative empty radius and its estimated distance to the eroded rim.
 float cloudMarchSample(
   float tSample, float stepKm, vec2 apUv,
   float jitter, CloudMarchSettings settings, CloudRayContext ray, CloudArgs cloud, AtmosphereArgs atmosphere,
@@ -541,7 +547,8 @@ CloudMarchResult cloudMarch(vec3 dirYUp, CloudMarchSettings settings, float jitt
       if (lastExtinction > 0.0f && cloud.opticalDepthPerStep > 0.0f) {
         stepKm = min(stepKm, max(cloud.opticalDepthPerStep / lastExtinction, 0.25f * settings.minStepKm));
       }
-      if (tEmptyUntil <= t && lastSurfaceKm < baseStepKm && lastExtinction * stepKm < kFringeOpticalDepth) {
+      if (tEmptyUntil <= t && lastSurfaceKm < baseStepKm && lastExtinction * stepKm < kCloudThinOpticalDepth)
+      {
         stepKm = min(stepKm, max(baseStepKm * settings.fringeStepScale, settings.minStepKm));
       }
       stepKm = min(stepKm, tExit - t);

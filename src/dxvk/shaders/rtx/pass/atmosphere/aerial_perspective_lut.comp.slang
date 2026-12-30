@@ -54,7 +54,7 @@ layout(binding = 7)
 Texture3D<float4> cloudSunGrid;
 
 layout(binding = 8)
-Texture2D<float> cloudShadowMap;
+Texture2D<float4> cloudShadowMap;
 
 layout(binding = 9)
 SamplerState cloudSampler;

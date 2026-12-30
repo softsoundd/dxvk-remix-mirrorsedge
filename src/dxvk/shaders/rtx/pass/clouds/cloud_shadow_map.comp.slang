@@ -20,14 +20,12 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
-// Far field cloud shadow map: the optical depth along the sun through the whole layer, indexed by where the sun
-// ray enters the layer's base. It carries the clouds' shadows on the city and the air beyond the near optical
-// depth grid's window: distant city blocks under a deck, crepuscular rays far down the view. Toroidal in the
-// field's frame like the grids, rows interleaved over frames while the field evolves; the strips a moving window
-// brings in bake whole (period 1, from phase in rows and offset in columns).
+// Trace the sunlight entering each texel at the cloud base. The toroidal window follows
+// the field. New strips bake in full while the rest of the rows refresh in turn.
 
 #include "rtx/pass/clouds/cloud_binding_indices.h"
 #include "rtx/pass/clouds/cloud_field.slangh"
+#include "rtx/pass/clouds/cloud_shadow_map.slangh"
 
 layout(binding = CLOUD_BINDING_CONSTANTS)
 ConstantBuffer<CloudConstants> constants;
@@ -41,15 +39,16 @@ Texture3D<float> nvdf;
 layout(binding = CLOUD_BINDING_DETAIL_NOISE)
 Texture3D<float4> detailNoise;
 
-layout(binding = CLOUD_BINDING_BAKE_OUTPUT, r16f)
-RWTexture2D<float> shadowMapOutput;
+layout(binding = CLOUD_BINDING_BAKE_OUTPUT, rg16f)
+RWTexture2D<float2> shadowRays;
 
 layout(push_constant)
 ConstantBuffer<CloudPassArgs> passArgs;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchId : SV_DispatchThreadID) {
+void main(uint3 dispatchId : SV_DispatchThreadID)
+{
   const CloudArgs cloud = constants.cloud;
   const AtmosphereArgs atmosphere = constants.atmosphere;
 
@@ -61,34 +60,56 @@ void main(uint3 dispatchId : SV_DispatchThreadID) {
   const vec2 fieldXz = vec2(
     cloudWindowTexelToFieldKm(uv.x, cloud.gridOriginKm.z, extentKm),
     cloudWindowTexelToFieldKm(uv.y, cloud.gridOriginKm.w, extentKm));
-  const vec3 baseKm = vec3(fieldXz.x + cloud.windOffsetKm.x, cloud.baseAltitudeKm + 1e-3f, fieldXz.y + cloud.windOffsetKm.y);
+  const vec3 baseKm = vec3(fieldXz.x + cloud.windOffsetKm.x, cloud.baseAltitudeKm, fieldXz.y + cloud.windOffsetKm.y);
 
   const vec3 sunDir = normalize(atmosphere.sunDirection);
-  if (sunDir.y <= 1e-3f) {
-    shadowMapOutput[texel] = kCloudOccludedOpticalDepth;
+  if (sunDir.y <= 1e-3f)
+  {
+    shadowRays[texel] = vec2(1.0f);
     return;
   }
 
   const float tExit = cloudSlabExitDistance(baseKm.y, sunDir.y, cloud, atmosphere.planetRadius);
-  const float span = min(max(tExit, 0.0f), 40.0f);
-  if (cloudSunPathFullyFaded(baseKm.xz, baseKm.xz + sunDir.xz * span, cloud))
+  const float span = clamp(tExit, 0.0f, kCloudShadowRangeKm);
+  if (span <= 0.0f || cloudSunPathFullyFaded(baseKm.xz, baseKm.xz + sunDir.xz * span, cloud))
   {
-    shadowMapOutput[texel] = 0.0f;
+    shadowRays[texel] = vec2(0.0f);
     return;
   }
 
-  const int taps = 20;
-  const float dt = span / float(taps);
-  // Anchored to the field, so the map does not shimmer between bakes.
-  const float jitter = cloudHash31(vec3(fieldXz.x, baseKm.y, fieldXz.y) * 97.1f);
+  // Neighbouring rays sample the same planes perpendicular to the sun in the moving field.
+  // The trapezoids start at zero density on the base and end exactly at the clipped exit.
+  const float spacing = cloudShadowSpacingKm(span);
+  const float along = dot(fieldXz, sunDir.xz) + baseKm.y * sunDir.y;
+  const float first = (1.0f - frac(along / spacing)) * spacing;
+  const float footprint = (extentKm / float(CLOUD_SHADOW_MAP_SIZE)) * exp2(-cloud.detailLodBias);
+  float integral = 0.0f;
+  float previous = 0.0f;
+  float lastDensity = 0.0f;
+  float emptyUntil = 0.0f;
+  for (float plane = first; previous < span; plane += spacing)
+  {
+    const float t = min(plane, span);
+    float density = 0.0f;
+    if (t >= emptyUntil)
+    {
+      const vec3 p = vec3(baseKm.x + sunDir.x * t, cloudAltitudeAlong(baseKm.y, sunDir.y, t, atmosphere.planetRadius), baseKm.z + sunDir.z * t);
+      const vec2 controls = cloudControls(p.xz, cloud);
+      float emptyKm;
+      density = cloudSampleExtinctionDensity(p, controls.x, controls.y, true, footprint, cloud, nvdf, detailNoise, volumeSampler, emptyKm);
+      emptyUntil = t + emptyKm * cloud.nvdfStepScale;
+    }
+    integral += 0.5f * (lastDensity + density) * (t - previous);
+    previous = t;
+    lastDensity = density;
 
-  float opticalDepth = 0.0f;
-  for (int i = 0; i < taps; ++i) {
-    const float t = (float(i) + jitter) * dt;
-    const vec3 p = vec3(baseKm.x + sunDir.x * t, cloudAltitudeAlong(baseKm.y, sunDir.y, t, atmosphere.planetRadius), baseKm.z + sunDir.z * t);
-    const vec2 controls = cloudControls(p.xz, cloud);
-    opticalDepth += cloudSampleExtinctionDensity(p, controls.x, controls.y, true, cloud, nvdf, detailNoise, volumeSampler) * dt;
+    // Beyond nine optical depths both occlusions round to one in half precision.
+    if (integral * cloud.shadowExtinctionKm >= 9.0f)
+    {
+      break;
+    }
   }
 
-  shadowMapOutput[texel] = min(opticalDepth, kCloudOccludedOpticalDepth);
+  // Filter the fraction of light blocked by the cloud. Zero also represents a cleared map.
+  shadowRays[texel] = 1.0f - exp(-integral * vec2(cloud.extinctionKm, cloud.shadowExtinctionKm));
 }

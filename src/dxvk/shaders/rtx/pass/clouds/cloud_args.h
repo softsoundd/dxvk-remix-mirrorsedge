@@ -66,8 +66,7 @@
 #define CLOUD_PHASE_LUT_SIZE 512
 #define CLOUD_PHASE_LUT_RADII 8
 
-// Far field cloud shadow map: optical depth through the layer along the sun, indexed by where the sun ray
-// enters the layer's base.
+// The far shadow map stores blocked sunlight where each ray enters the cloud base.
 #define CLOUD_SHADOW_MAP_SIZE 512
 
 // Bits of CloudArgs.flags.
@@ -162,7 +161,7 @@ struct CloudArgs {
   float maxMarchKm;
 
   uint viewSamplesMax;
-  uint shadowTaps;            // Full resolution taps toward the sun ahead of the grid
+  uint shadowTaps;            // Limits the number of fine shadow taps before the sun grid takes over.
   float shadowTapRangeKm;
   float opticalDepthPerStep;  // Step length limit inside cloud, in optical depths (0 = off)
 
@@ -218,7 +217,7 @@ struct CloudArgs {
   float horizonBiasShiftKm;
 
   float edgeDetailStrength;  // Displacement of the eroded edge by a finer detail octave near the camera, 0 = none
-  float glossyShareCosine;   // Cosine within which a glossy ray takes its 2x2 block's first ray's clouds, above 1 for none
+  float glossyShareCosine;   // Only rays blending with the dome can share a march. Values above 1 disable sharing.
   float development;
   float spreading;
 

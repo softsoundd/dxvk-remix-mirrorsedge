@@ -114,7 +114,7 @@ void main(uint threadIndex : SV_GroupIndex)
   {
     const vec3 positionKm = cloudWorldPositionToKm(visibilityArgs.origin, cb.cloudArgs, cb.atmosphereArgs);
     const float beam = cloudBeamTransmittance(CloudSunGrid, CloudShadowMap, CloudSampler, positionKm, dirYUp,
-      cb.cloudArgs.extinctionKm, cb.cloudArgs, cb.atmosphereArgs.planetRadius, true);
+      cb.cloudArgs, cb.atmosphereArgs, true);
     g_visible[threadIndex] *= cloudReportedTransmittance(beam, cb.cloudArgs.exitTransmittance);
   }
   g_weight[threadIndex] = weight;

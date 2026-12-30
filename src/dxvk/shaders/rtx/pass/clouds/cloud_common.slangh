@@ -243,54 +243,81 @@ float cloudFarWindowWeight(vec2 xzKm, CloudArgs cloud) {
   return cloudWindowWeight(xzKm, cloud.farGridExtentKm, CLOUD_FAR_GRID_SIZE_XZ, kCloudFarWindowBandKm, cloud);
 }
 
-// The camera sees the attenuated disc. The scene and air additionally receive
-// light scattered into its forward peak, so they use the smaller shadow extinction.
+// The projected disc stretches along the sun's horizontal direction at grazing incidence.
+float cloudProjectedRadiusKm(float t, float altitudeKm, float shellKm, float mu, float planetRadiusKm, float verticalRadius)
+{
+  const float incidence = ((planetRadiusKm + altitudeKm) * mu + t) / (planetRadiusKm + shellKm);
+  return max(t, 0.0f) * verticalRadius / max(incidence, 1e-3f);
+}
+
+// The near grid resolves finer edges but samples long sun paths sparsely.
+// Transfer its weight to the filtered map as the solar diameter spans one to two texels.
+// Only transfer the part the moving map still covers at its edge.
+vec2 cloudShadowWeights(float nearWeight, float mapWeight, float radiusTexels)
+{
+  const float transfer = nearWeight * mapWeight * smoothstep(0.5f, 1.0f, radiusTexels);
+  return vec2(nearWeight - transfer, (1.0f - nearWeight) * mapWeight + transfer);
+}
+
+// The sun probe samples individual rays. The scene and air interpolate from the unfiltered
+// cloud base to the disc averages halfway down and at ground level.
+float cloudShadowOcclusion(vec4 shadow, float altitudeKm, float baseKm, bool disc)
+{
+  if (disc)
+  {
+    return shadow.x;
+  }
+  const float height = 2.0f * saturate(altitudeKm / max(baseKm, 1e-3f));
+  return lerp(lerp(shadow.w, shadow.z, saturate(height)), shadow.y, saturate(height - 1.0f));
+}
+
 float cloudLowerBeamTransmittance(
-  Texture3D<float4> sunGrid, Texture2D<float> shadowMap, SamplerState volumeSampler,
-  vec3 positionKm, vec3 sunDirYUp, float extinctionKm, CloudArgs cloud, float planetRadiusKm)
+  Texture3D<float4> sunGrid, Texture2D<float4> shadowMap, SamplerState volumeSampler,
+  vec3 positionKm, vec3 sunDirYUp, CloudArgs cloud, AtmosphereArgs atmosphere, bool disc)
 {
   if (positionKm.y >= cloud.baseAltitudeKm + cloud.thicknessKm || sunDirYUp.y <= 1e-3f)
   {
     return 1.0f;
   }
 
-  // Project to the same curved shell used by the visible march. At a 3 degree
-  // sun a flat projection can miss a 1.3 km base by more than five map texels.
+  // Project the ray and the apparent solar disc onto the same curved base as the view march.
   vec3 entryKm = positionKm;
-  if (positionKm.y < cloud.baseAltitudeKm) {
-    const float t = cloudShellDistance(positionKm.y, sunDirYUp.y, cloud.baseAltitudeKm, planetRadiusKm);
+  float radiusKm = 0.0f;
+  if (positionKm.y < cloud.baseAltitudeKm)
+  {
+    const float t = cloudShellDistance(positionKm.y, sunDirYUp.y, cloud.baseAltitudeKm, atmosphere.planetRadius);
     entryKm.xz += sunDirYUp.xz * t;
     entryKm.y = cloud.baseAltitudeKm;
+    radiusKm = cloudProjectedRadiusKm(t, positionKm.y, entryKm.y, sunDirYUp.y, atmosphere.planetRadius,
+      atmosphere.sunAngularRadius * atmosphere.sunVerticalScale);
   }
 
-  // Cross-fade light, not depth. Mixing optical depths lets even a small
-  // contribution from a dense column black out the other side of the seam.
-  const float nearWeight = cloudNearWindowWeight(entryKm.xz, cloud);
-  float nearT = 1.0f;
-  if (nearWeight > 0.0f)
-  {
-    nearT = exp(-extinctionKm * sunGrid.SampleLevel(volumeSampler, cloudGridUvw(entryKm, cloud), 0).x);
-    if (nearWeight >= 1.0f)
-    {
-      return nearT;
-    }
-  }
-
-  float mapT = 1.0f;
+  const float extent = max(cloud.shadowMapExtentKm, 1e-3f);
+  const float texelKm = extent / float(CLOUD_SHADOW_MAP_SIZE);
+  const vec2 fieldXz = cloudFieldXz(entryKm.xz, cloud);
+  float mapWeight = 0.0f;
   if ((cloud.flags & CLOUD_FLAG_SHADOW_MAP_VALID) != 0 && positionKm.y <= cloud.baseAltitudeKm)
   {
-    const float extent = max(cloud.shadowMapExtentKm, 1e-3f);
-    const vec2 fieldXz = cloudFieldXz(entryKm.xz, cloud);
     const vec2 rel = abs(fieldXz - cloud.gridOriginKm.zw);
     const float edgeKm = 0.5f * extent - max(rel.x, rel.y);
-    const float weight = saturate((edgeKm - 0.5f * extent / float(CLOUD_SHADOW_MAP_SIZE)) / kCloudFarWindowBandKm);
-    if (weight > 0.0f)
-    {
-      const float od = shadowMap.SampleLevel(volumeSampler, frac(fieldXz / extent), 0);
-      mapT = lerp(1.0f, exp(-extinctionKm * od), weight);
-    }
+    mapWeight = saturate((edgeKm - 0.5f * texelKm) / kCloudFarWindowBandKm);
   }
-  return lerp(mapT, nearT, nearWeight);
+
+  // Mixing optical depths would let a dense column black out both sides of the seam.
+  const vec2 weights = cloudShadowWeights(cloudNearWindowWeight(entryKm.xz, cloud), mapWeight, radiusKm / texelKm);
+  float blocked = 0.0f;
+  if (weights.x > 0.0f)
+  {
+    const float extinctionKm = disc ? cloud.extinctionKm : cloud.shadowExtinctionKm;
+    const float depth = sunGrid.SampleLevel(volumeSampler, cloudGridUvw(entryKm, cloud), 0).x;
+    blocked = weights.x * (1.0f - exp(-extinctionKm * depth));
+  }
+  if (weights.y > 0.0f)
+  {
+    const vec4 shadow = shadowMap.SampleLevel(volumeSampler, frac(fieldXz / extent), 0);
+    blocked += weights.y * cloudShadowOcclusion(shadow, positionKm.y, cloud.baseAltitudeKm, disc);
+  }
+  return saturate(1.0f - blocked);
 }
 
 // The thinner deck uses an analytic column shared by the view, the sun probe and shadow rays.
@@ -480,15 +507,15 @@ vec2 cloudReturnOriginKm(CloudArgs cloud)
 }
 
 float cloudBeamTransmittance(
-  Texture3D<float4> sunGrid, Texture2D<float> shadowMap, SamplerState volumeSampler,
-  vec3 positionKm, vec3 sunDirYUp, float extinctionKm, CloudArgs cloud, float planetRadiusKm, bool disc = false, float sunRadius = 0.0f)
+  Texture3D<float4> sunGrid, Texture2D<float4> shadowMap, SamplerState volumeSampler,
+  vec3 positionKm, vec3 sunDirYUp, CloudArgs cloud, AtmosphereArgs atmosphere, bool disc = false)
 {
-  const float lower = cloudLowerBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDirYUp, extinctionKm, cloud, planetRadiusKm);
+  const float lower = cloudLowerBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDirYUp, cloud, atmosphere, disc);
   if (cloud.upperCoverage <= 0.0f || lower <= 0.0f)
   {
     return lower;
   }
-  return lower * cloudUpperBeam(positionKm, sunDirYUp, cloud, planetRadiusKm, disc, sunRadius);
+  return lower * cloudUpperBeam(positionKm, sunDirYUp, cloud, atmosphere.planetRadius, disc, atmosphere.sunAngularRadius);
 }
 
 float cloudReportedTransmittance(float transmittance, float exitTransmittance)
@@ -499,7 +526,7 @@ float cloudReportedTransmittance(float transmittance, float exitTransmittance)
 // Fraction of the sun the cloud layer passes to a world position. Callers test the flag of what they shadow:
 // CLOUD_FLAG_SUN_SHADOWS for the scene, CLOUD_FLAG_FOG_SHADOWS for the air.
 float cloudSunTransmittance(
-  Texture3D<float4> sunGrid, Texture2D<float> shadowMap, SamplerState volumeSampler,
+  Texture3D<float4> sunGrid, Texture2D<float4> shadowMap, SamplerState volumeSampler,
   vec3 worldPosition, CloudArgs cloud, AtmosphereArgs atmosphere)
 {
   if (!cloud.enabled) {
@@ -507,8 +534,7 @@ float cloudSunTransmittance(
   }
 
   const vec3 positionKm = cloudWorldPositionToKm(worldPosition, cloud, atmosphere);
-  const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, atmosphere.sunDirection,
-    cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius, false, atmosphere.sunAngularRadius);
+  const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, atmosphere.sunDirection, cloud, atmosphere);
   return lerp(1.0f, beam, saturate(cloud.shadowStrength));
 }
 

@@ -90,7 +90,7 @@ layout(binding = CLOUD_BINDING_DOME_LUT)
 Texture2D<float4> CloudDome;
 
 layout(binding = CLOUD_BINDING_SHADOW_MAP)
-Texture2D<float> CloudShadowMap;
+Texture2D<float4> CloudShadowMap;
 
 layout(binding = CLOUD_BINDING_LAYER_OUTPUT, rgba16f)
 RWTexture2D<float4> CloudLayerOutput;
@@ -316,7 +316,7 @@ void main(uint2 threadId : SV_DispatchThreadID, uint2 localId : SV_GroupThreadID
   settings.minStepKm = max(cloud.adaptiveStepKm, 1e-3f);
   settings.maxDistanceKm = sceneDistanceKm;
   settings.footprintPerKm = cloud.pixelAngle;
-  settings.fineShadowTaps = cloud.shadowTaps;
+  settings.fineShadowTaps = cloudFineShadowTaps(cloud);
   settings.cameraDetail = true;
   settings.fringeStepScale = 0.5f;
 

@@ -195,9 +195,13 @@ namespace dxvk {
 
     {
       const DropletReadout readout = computeDropletReadout();
-      ImGui::Text("Droplets: r_eff %.1f um, extinction %.0f /km at 1 km (mean free path %.0f m), g %.3f (truncated %.3f, f %.2f)",
-        readout.effectiveRadiusUm, readout.extinctionPerKm, 1000.0f / std::max(readout.extinctionPerKm, 1e-3f), readout.asymmetry,
-        readout.truncatedAsymmetry, readout.forwardPeakFraction);
+      ImGui::Text("Droplets: r_eff %.1f um, extinction %.4g /km at 1 km", readout.effectiveRadiusUm, readout.extinctionPerKm);
+      if (readout.extinctionPerKm > 0.0f) {
+        ImGui::SameLine();
+        ImGui::Text("(mean free path %.4g m)", 1000.0 / readout.extinctionPerKm);
+      }
+      ImGui::SameLine();
+      ImGui::Text("g %.3f (truncated %.3f, f %.2f)", readout.asymmetry, readout.truncatedAsymmetry, readout.forwardPeakFraction);
       const float minRadius = cloud_tables::kEffectiveRadiusUm[0];
       const float maxRadius = cloud_tables::kEffectiveRadiusUm[cloud_tables::kRadiusCount - 1];
       if (readout.extinctionPerKm > 0.0f && (readout.effectiveRadiusUm < minRadius || readout.effectiveRadiusUm > maxRadius)) {
@@ -205,11 +209,11 @@ namespace dxvk {
       }
       const float transportDepth = (1.0f - readout.asymmetry) * readout.verticalOpticalDepth;
       const float twoStreamAlbedo = 1.0f - 1.0f / (1.0f + std::max(diffuseTransmissionK(), 0.0f) * transportDepth);
-      ImGui::Text("Full column: vertical optical depth %.0f, two-stream albedo %.2f", readout.verticalOpticalDepth, twoStreamAlbedo);
+      ImGui::Text("Full column: vertical optical depth %.4g, two-stream albedo %.3g", readout.verticalOpticalDepth, twoStreamAlbedo);
       RemixGui::SetTooltipToLastWidgetOnHover("Through the whole layer where the field's density is 1, as only cloud cores are. Observed: stratus and\nstratocumulus 5-20, fair weather cumulus 10-50, growing cumulus 100 and more. The albedo is the column's diffuse\nreflectance, 1 - 1 / (1 + k (1 - g) tau). Shadows on the ground follow exp(-(1 - f) tau) for the direct sun plus\nthe light the clouds pass on diffusely.");
     }
     RemixGui::DragFloat("Density Scale", &densityScaleObject(), 0.005f, 0.0f, 4.0f, "%.3f", sliderFlags);
-    RemixGui::SetTooltipToLastWidgetOnHover("Stylisation: multiplies the physical extinction. 1 = physical.");
+    RemixGui::SetTooltipToLastWidgetOnHover("Scale the extinction of both cloud layers. 1 uses the physical value and 0 disables both layers.\nThin clouds can cost more to render because rays travel farther through them.");
 
     ImGui::Separator();
     ImGui::Text("Motion:");
@@ -240,10 +244,10 @@ namespace dxvk {
     RemixGui::Checkbox("Sharp Mirror and Glass Clouds", &mirrorReflectionMarchObject());
     RemixGui::SetTooltipToLastWidgetOnHover("March the clouds per pixel along mirrors' and glass's reflections into the sky, and past glass the sky is\nseen straight through, instead of the dome.");
     RemixGui::Checkbox("Sharp Near-Mirror Clouds", &glossyReflectionMarchObject());
-    RemixGui::SetTooltipToLastWidgetOnHover("March the clouds per pixel along the reflections of surfaces a little too rough for PSR (polished floors,\ncurtain walls), instead of the dome, whose coarse texels flicker in them as the clouds drift.");
+    RemixGui::SetTooltipToLastWidgetOnHover("Sharpen cloud reflections on smooth surfaces outside PSR, such as polished floors and curtain walls.\nThe smoothest surfaces march each reflection ray independently to avoid blocks of noise.");
     if (glossyReflectionMarch()) {
       RemixGui::DragFloat("Near-Mirror Sharing Angle", &glossyShareAngleDegreesObject(), 0.1f, 0.0f, 180.0f, "%.1f deg", sliderFlags);
-      RemixGui::SetTooltipToLastWidgetOnHover("A near-mirror reflection within this angle of the first in its 2x2 block of pixels takes the clouds that\none marched instead of marching its own. 0 marches every reflection.");
+      RemixGui::SetTooltipToLastWidgetOnHover("Only reflections that blend with the cloud dome can share a march within a 2x2 pixel block.\nLarger angles allow more sharing. Set to 0 to march each reflection independently.");
     }
     RemixGui::Checkbox("Path Traced Reference", &referenceObject());
     RemixGui::SetTooltipToLastWidgetOnHover("Replace the cloud layer with a progressive path traced reference to judge the march's lighting by\n(debug views Clouds Reference / Clouds Reference Error). Very expensive; the wind stops while it accumulates.");

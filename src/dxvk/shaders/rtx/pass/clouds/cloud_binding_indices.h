@@ -110,3 +110,6 @@
 
 // Fraction of sky radiance lost to cloud shadows in the air along each direction.
 #define CLOUD_BINDING_SKY_SHADOW                 58
+
+// Uses the same compacted slot as the indirect radiance.
+#define CLOUD_BINDING_FIRST_HIT_PERCEPTUAL_ROUGHNESS 59

@@ -40,7 +40,7 @@ layout(binding = CLOUD_BINDING_SUN_GRID)
 Texture3D<float4> sunGrid;
 
 layout(binding = CLOUD_BINDING_SHADOW_MAP)
-Texture2D<float> shadowMap;
+Texture2D<float4> shadowMap;
 
 layout(binding = CLOUD_BINDING_TRANSMITTANCE_LUT)
 Texture2D transmittanceLut;
@@ -113,8 +113,7 @@ void main(uint3 threadId : SV_DispatchThreadID) {
             cloud.cameraPositionKm.x + direction.x * ts,
             cloudAltitudeAlong(origin.y, direction.y, ts, atmosphere.planetRadius),
             cloud.cameraPositionKm.z + direction.z * ts);
-          const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDir,
-            cloud.shadowExtinctionKm, cloud, atmosphere.planetRadius, false, atmosphere.sunAngularRadius);
+          const float beam = cloudBeamTransmittance(sunGrid, shadowMap, volumeSampler, positionKm, sunDir, cloud, atmosphere);
           beamVisibility = lerp(1.0f, beam, saturate(cloud.shadowStrength));
         }
 
