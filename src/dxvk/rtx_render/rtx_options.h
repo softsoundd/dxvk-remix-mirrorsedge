@@ -540,12 +540,11 @@ namespace dxvk {
                  "into view. Does not apply to enableInPrimarySpace.");
       RTX_OPTION("rtx.playerModel", bool, enablePrimaryShadows, true, "");
       RTX_OPTION("rtx.playerModel", bool, autoDetectHeldEquipment, true,
-                 "Treat the world-space copy of a mesh the view model also draws this frame as player-model geometry:\n"
-                 "hidden from primary rays, still casting shadows and appearing in reflections. Such meshes need no\n"
-                 "tagging; see \"First person and the player model\" in documentation/UE3Compatibility.md.");
+                 "Pairs held weapons with their third-person copies. Leave weapon meshes untagged. "
+                 "In first person the body's copy casts shadows and appears in reflections.");
       RTX_OPTION("rtx.playerModel", float, heldEquipmentMaxDistance, 200.f,
-                 "Maximum distance (world units) from the camera for autoDetectHeldEquipment candidates.\n"
-                 "Guards against classifying a distant duplicate when the real held copy is absent (e.g. culled).");
+                 "Limits the search for matching world copies to this distance from the camera in world units. "
+                 "This keeps distant weapons visible when the body's copy is missing.");
       RTX_OPTION("rtx.playerModel", bool, autoDetectMeshSections, true,
                  "Treats a UE3 mesh as the player model when most sections are tagged. "
                  "Other characters keep shared features such as eyes and teeth visible even when those sections match a player tag.");

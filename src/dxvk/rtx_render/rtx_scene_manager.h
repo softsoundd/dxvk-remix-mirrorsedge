@@ -512,9 +512,8 @@ private:
   FogState m_fog;
   fast_unordered_cache<FogState> m_fogStates;
 
-  // Topology hashes of meshes drawn through the view-model camera, accumulated between RTX
-  // injections (view-model draws often happen after injection and belong to the next scene).
-  // Consumed and cleared by the detectHeldEquipmentInstances call during scene preparation.
+  // View-model and foreground equipment topologies accumulate between RTX injections.
+  // Scene preparation consumes them before creating view-model instances.
   fast_unordered_set m_viewModelTopologyHashes;
 
   // Accumulates the draws between RTX injections, like m_viewModelTopologyHashes, and ends a scene at each preparation.

@@ -282,7 +282,7 @@ namespace dxvk {
     // Intentionally NOT synced (identity / lifecycle / per-build state):
     //   m_id, m_instanceVectorId, m_cacheIdentity, m_isMarkedForGC, m_isTracedThroughBillboards, m_isUnlinkedForGC,
     //   m_isInsideFrustum, m_frameLastUpdated, m_frameCreated,
-    //   m_frameLastTransformChanged, m_drawnInUe3Foreground,
+    //   m_frameLastTransformChanged, m_drawnInUe3Foreground, m_equipmentWorldMask,
     //   m_isCreatedByRenderer, m_spatialCacheHash,
     //   OMM request registration state,
     //   m_primInstanceOwner, buildGeometries, buildRanges,
@@ -412,8 +412,18 @@ namespace dxvk {
   // Sets frame id of last update, if this is the first time the frame id is set
   // instance's per frame state is reset as well
   // Returns true if this is the first update this frame
-  bool RtInstance::setFrameLastUpdated(const uint32_t frameIndex) {
+  bool RtInstance::setFrameLastUpdated(const uint32_t frameIndex, bool hasDraw) {
     if (m_frameLastUpdated != frameIndex) {
+      // Restore the original mask for a new draw. A retained weapon has no current pose until the game draws it again.
+      if (m_equipmentWorldMask) {
+        m_vkInstance.mask = hasDraw ? m_equipmentWorldMask : 0;
+        if (hasDraw) {
+          m_equipmentWorldMask = 0;
+        }
+        m_isPlayerModel = false;
+        setCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL, false);
+      }
+
       m_seenCameraTypes.clrAll();
       m_drawnInUe3Foreground = false;
       m_isTracedThroughBillboards = false;
@@ -440,6 +450,18 @@ namespace dxvk {
     const bool isNewCamera = !m_seenCameraTypes.test(drawCall.cameraType);
     m_seenCameraTypes.set(drawCall.cameraType);
     return isNewCamera;
+  }
+
+  void RtInstance::registerHeldViewModel(bool foreground) {
+    m_equipmentWorldMask = m_vkInstance.mask;
+    m_seenCameraTypes.set(CameraType::ViewModel);
+    m_drawnInUe3Foreground = foreground;
+  }
+
+  void RtInstance::registerHeldPlayerModel() {
+    m_equipmentWorldMask = m_vkInstance.mask;
+    m_isPlayerModel = true;
+    m_vkInstance.mask = OBJECT_MASK_PLAYER_MODEL;
   }
 
   bool RtInstance::isCameraRegistered(CameraType::Enum cameraType) const {
@@ -707,7 +729,7 @@ namespace dxvk {
     }
   }
 
-  void InstanceManager::clear() {
+  void InstanceManager::clear(bool cameraCut) {
     notifySceneChanged();
     for (RtInstance* instance : m_instances) {
       removeInstance(instance);
@@ -715,6 +737,10 @@ namespace dxvk {
     }
 
     m_instances.clear();
+    if (!cameraCut) {
+      m_heldEquipmentAnchors.clear();
+      m_heldEquipmentPrevFovDegrees = -1.f;
+    }
     m_viewModelCandidates.clear();
     m_playerModelInstances.clear();
 
@@ -2197,113 +2223,143 @@ namespace dxvk {
 
   void InstanceManager::detectHeldEquipmentInstances(const fast_unordered_set& viewModelTopologyHashes,
                                                      const CameraManager& cameraManager) {
+    ScopedCpuProfileZone();
+
     if (!RtxOptions::PlayerModel::autoDetectHeldEquipment() || viewModelTopologyHashes.empty()) {
+      m_heldEquipmentInstances.clear();
+      m_heldEquipmentAnchors.clear();
+      m_heldEquipmentPrevFovDegrees = -1.f;
       return;
     }
 
     const uint32_t currentFrame = m_device->getCurrentFrameId();
+    const bool firstPerson = !m_externalCameraRegime && cameraManager.isCameraValid(CameraType::ViewModel);
     const Vector3 cameraPosition = cameraManager.getMainCamera().getPosition(/* freecam = */ false);
+    const Matrix3 worldToView(cameraManager.getMainCamera().getWorldToViewf(/* freecam = */ false));
     const float maxDistance = RtxOptions::PlayerModel::heldEquipmentMaxDistance();
     const float maxDistanceSq = maxDistance * maxDistance;
 
-    // Held equipment renders twice: a view-model copy for the POV and a world-space copy the
-    // game keeps as shadow caster. Per view-model topology hash, the world instance closest
-    // to the camera is that shadow copy. Only that one becomes a player-model instance;
-    // other instances of the same mesh (dropped or NPC-held duplicates) stay world geometry.
-    std::unordered_map<XXH64_hash_t, std::pair<RtInstance*, float>> closestPerHash;
+    // Mirror's Edge skins the arms on the CPU. The GPU-skinned legs can switch depth groups independently.
+    using Hands = HeldEquipmentCandidates::Hands;
+    Hands hands = Hands::Hidden;
+    if (firstPerson) {
+      for (const RtInstance* pInstance : m_viewModelCandidates) {
+        const DrawCallState& input = pInstance->getBlas()->input;
+        if (!input.hasSkinnedWorldAnchor() && input.getOriginalGeometryData().ue3MeshIndexBuffer != nullptr) {
+          hands = pInstance->wasDrawnInUe3Foreground() ? Hands::Foreground : Hands::Intermediate;
+          break;
+        }
+      }
+    }
 
-    for (RtInstance* instance : m_instances) {
-      if (instance->isMarkedForGC() || instance->isHidden() ||
-          instance->getFrameLastUpdated() != currentFrame ||
-          instance->getVkInstance().mask == 0) {
-        continue;
-      }
-      // The view-model copies themselves: the hidden reference (mask 0, caught above), the
-      // renderer-created perspective-corrected clone (custom-index view-model bit), and any
-      // other renderer-created instance (virtual copies). Also anything already player-model:
-      // explicitly tagged body/equipment goes through the regular category + body-filter path.
-      if (instance->isCameraRegistered(CameraType::ViewModel) ||
-          instance->isViewModel() ||
-          instance->m_isCreatedByRenderer ||
-          instance->m_isPlayerModel) {
-        continue;
-      }
-      // Particle/billboard topologies are trivial and collide across unrelated systems.
-      if (instance->m_isUnordered) {
-        continue;
-      }
+    // A new camera or an explicit category takes precedence over a previous equipment assignment.
+    const auto canPair = [currentFrame](const RtInstance& instance) {
+      return instance.getFrameLastUpdated() == currentFrame && instance.getVkInstance().mask &&
+             !instance.isMarkedForGC() && !instance.isHidden() && !instance.m_isUnordered &&
+             !instance.m_isCreatedByRenderer && !instance.m_isPlayerModel && !instance.isViewModel() &&
+             !instance.m_seenCameraTypes.isClear() && !instance.isCameraRegistered(CameraType::ViewModel);
+    };
 
-      const XXH64_hash_t topologyHash =
-        instance->getBlas()->input.getGeometryData().getHashForRule<rules::TopologicalHash>();
-      if (!lookupHash(viewModelTopologyHashes, topologyHash)) {
+    fast_unordered_cache<HeldEquipmentCandidates> candidates;
+    for (RtInstance* pInstance : m_instances) {
+      if (!canPair(*pInstance)) {
         continue;
       }
 
-      // Two position sources: the render/TLAS transform (identity for captured draws whose
-      // vertex data is already world-space) and the draw's logical object transform (may
-      // retain the real extracted transform for such draws). Accept whichever is nearer.
-      const DrawCallState& input = instance->getBlas()->input;
-      const float distanceSq = std::min(
-        lengthSqr(getPlayerModelInstancePosition(*instance) - cameraPosition),
-        lengthSqr(input.getGeometryData().boundingBox.getTransformedCentroid(input.getTransformData().objectToWorld) - cameraPosition));
+      const DrawCallState& input = pInstance->getBlas()->input;
+      const XXH64_hash_t topologyHash = input.getOriginalGeometryData().getHashForRule<rules::TopologicalHash>();
+      const bool tracked = lookupHash(viewModelTopologyHashes, topologyHash);
+      if (!tracked && (hands != Hands::Intermediate || !input.hasSkinnedWorldAnchor() || m_heldEquipmentAnchors.empty())) {
+        continue;
+      }
+
+      // Each prim of a mesh replacement needs its own pair, even when several prims share the same topology.
+      XXH64_hash_t section = topologyHash;
+      if (input.isReplacementMesh) {
+        const size_t index = pInstance->getPrimInstanceOwner().getReplacementIndex();
+        section = XXH3_64bits_withSeed(&index, sizeof(index), topologyHash);
+      }
+
+      // In Intermediate both copies can share world depth. Only follow a known first-person weapon there.
+      if (!tracked || input.isUe3ForegroundEquipment()) {
+        const auto previous = m_heldEquipmentAnchors.find(section);
+        const Vector3& anchor = input.getSkinnedWorldAnchor();
+        if (!tracked && (previous == m_heldEquipmentAnchors.end() || !previous->second.viewModel ||
+                         lengthSqr(anchor - cameraPosition) > maxDistanceSq)) {
+          continue;
+        }
+
+        const Vector3 viewPosition = worldToView * (anchor - cameraPosition);
+        const float score = previous != m_heldEquipmentAnchors.end()
+          ? previous->second.scoreViewModel(viewPosition, anchor)
+          : lengthSqr(viewPosition);
+        candidates[section].addWeapon(pInstance, score, input.isUe3ForegroundDpg);
+        continue;
+      }
+
+      float distanceSq = lengthSqr(getPlayerModelInstancePosition(*pInstance) - cameraPosition);
+      if (!input.hasSkinnedWorldAnchor()) {
+        // Rigid draws captured in world space can retain the object transform only on the original draw.
+        const Vector3 center = input.getGeometryData().boundingBox.getTransformedCentroid(input.getTransformData().objectToWorld);
+        distanceSq = std::min(distanceSq, lengthSqr(center - cameraPosition));
+      }
       if (distanceSq > maxDistanceSq) {
         continue;
       }
 
-      auto [iter, isNew] = closestPerHash.emplace(topologyHash, std::make_pair(instance, distanceSq));
-      if (!isNew && distanceSq < iter->second.second) {
-        iter->second = std::make_pair(instance, distanceSq);
+      candidates[section].addWorld(pInstance, distanceSq);
+    }
+
+    m_heldEquipmentAnchors.clear();
+
+    for (const auto& [section, copies] : candidates) {
+      const auto pair = copies.resolve(hands);
+      if (pair.foreground && pair.pViewModel == nullptr) {
+        m_heldEquipmentAnchors[section] = { getPlayerModelInstancePosition(*pair.pPlayerModel), false };
+      }
+      if (!firstPerson) {
+        continue;
+      }
+
+      if (pair.pViewModel != nullptr) {
+        const Vector3 anchor = getPlayerModelInstancePosition(*pair.pViewModel);
+        m_heldEquipmentAnchors[section] = { worldToView * (anchor - cameraPosition), true };
+        pair.pViewModel->registerHeldViewModel(pair.foreground);
+        registerViewModelCandidate(*pair.pViewModel);
+      }
+
+      // The body distance filter runs before pairing so the weapon cannot affect the camera decision.
+      if (pair.pPlayerModel != nullptr) {
+        pair.pPlayerModel->registerHeldPlayerModel();
+        m_heldEquipmentInstances[pair.pPlayerModel] = currentFrame;
       }
     }
 
-    // A moving FOV marks a zoom transition in progress: the game stops the twin draws on
-    // the very first zoom frame, several frames before the FOV crosses the hide threshold,
-    // and twins only resume on the last frame of the zoom-out ramp.
-    const float vmFovDegreesNow =
-      cameraManager.getCamera(CameraType::ViewModel).getFov() * 180.f / 3.14159265f;
-    const bool fovTransitioning = std::abs(vmFovDegreesNow - m_heldEquipmentPrevFovDegrees) > 1.f;
-    m_heldEquipmentPrevFovDegrees = vmFovDegreesNow;
-
-    if (m_externalCameraRegime) {
-      // External cameras show the player model in primary space; held equipment stays
-      // regular world geometry there.
+    if (!firstPerson) {
       m_heldEquipmentInstances.clear();
-    } else {
-      // Fresh winners (re)confirm their classification.
-      for (const auto& [topologyHash, candidate] : closestPerHash) {
-        RtInstance* heldInstance = candidate.first;
-        heldInstance->m_isPlayerModel = true;
-        heldInstance->getVkInstance().mask = OBJECT_MASK_PLAYER_MODEL;
-        m_heldEquipmentInstances[heldInstance] = currentFrame;
-        // Deliberately not registered into m_playerModelInstances: held-ness is proven by the
-        // view-model twin, so the body-anchored distance filter must not second-guess it.
-      }
+      return;
+    }
 
-      // Instances without a twin this frame stay classified while the view model is
-      // force-hidden (scoped zoom) or while the FOV is mid-transition, with a small grace
-      // window bridging frame-to-frame twin jitter. A genuinely dropped weapon (stable FOV,
-      // twin gone) releases within a few frames, before the throw arc makes it noticeable.
-      constexpr uint32_t kTwinJitterGraceFrames = 3;
-      for (auto it = m_heldEquipmentInstances.begin(); it != m_heldEquipmentInstances.end();) {
-        RtInstance* heldInstance = it->first;
-        if (heldInstance->isMarkedForGC() || heldInstance->getFrameLastUpdated() != currentFrame) {
+    // The weapon draws can disappear before the scoped zoom crosses the FOV threshold.
+    const float vmFovDegrees = cameraManager.getCamera(CameraType::ViewModel).getFov() * 180.f / 3.14159265f;
+    const bool holdForZoom = m_viewModelHidden || std::abs(vmFovDegrees - m_heldEquipmentPrevFovDegrees) > 1.f;
+    m_heldEquipmentPrevFovDegrees = vmFovDegrees;
+
+    // Keep the shadow caster through zoom and short gaps between paired draws. Release a dropped weapon promptly.
+    constexpr uint32_t kTwinJitterGraceFrames = 3;
+    for (auto it = m_heldEquipmentInstances.begin(); it != m_heldEquipmentInstances.end();) {
+      if (it->second != currentFrame) {
+        RtInstance& instance = *it->first;
+        if (!canPair(instance) || (!holdForZoom && currentFrame - it->second > kTwinJitterGraceFrames)) {
           it = m_heldEquipmentInstances.erase(it);
           continue;
         }
-        if (it->second != currentFrame) {
-          if (m_viewModelHidden || fovTransitioning) {
-            // Hold, and keep the confirmation fresh so the jitter grace restarts once the
-            // zoom settles (twins resume on the final frame of the zoom-out ramp).
-            it->second = currentFrame;
-          } else if (currentFrame - it->second > kTwinJitterGraceFrames) {
-            it = m_heldEquipmentInstances.erase(it);
-            continue;
-          }
-          heldInstance->m_isPlayerModel = true;
-          heldInstance->getVkInstance().mask = OBJECT_MASK_PLAYER_MODEL;
+        if (holdForZoom) {
+          it->second = currentFrame;
         }
-        ++it;
+        instance.registerHeldPlayerModel();
       }
+      ++it;
     }
   }
 

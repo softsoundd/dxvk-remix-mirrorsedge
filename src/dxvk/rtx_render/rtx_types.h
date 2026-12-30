@@ -886,6 +886,10 @@ struct DrawCallState {
     return nullptr == overrides.geometryData ? geometryData : *overrides.geometryData;
   }
 
+  const RasterGeometry& getOriginalGeometryData() const {
+    return geometryData;
+  }
+
   RasterGeometry& modifyGeometryData() {
     assert(nullptr == overrides.geometryData && "Refusing to modify overridden geometry data!");
     return geometryData;
@@ -942,8 +946,12 @@ struct DrawCallState {
 
   bool finalizePendingFutures(const RtCamera* pLastCamera);
 
-  // Tags a UE3 foreground draw ViewModel, over any texture or geometry tag (FP and TP weapon
-  // components share one mesh). On external cameras it stays world geometry; returns true then.
+  bool canPairHeldEquipment() const;
+
+  // Mirror's Edge can draw the third-person weapon in Foreground even when the camera leaves the player.
+  bool isUe3ForegroundEquipment() const;
+
+  // Returns true when the external camera keeps a foreground view model in world space.
   bool applyUe3ForegroundDpg(bool externalCameraRegime);
 
   bool hasTextureCoordinates() const {

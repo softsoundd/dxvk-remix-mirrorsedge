@@ -69,12 +69,33 @@ namespace dxvk {
 
       manager.clear();
     }
+
+    static void testCameraCutKeepsEquipmentPosition() {
+      InstanceManager manager(nullptr, nullptr);
+      const RtInstance prototype(kInvalidInstanceId, 0);
+      RtInstance* pWeapon = manager.createInstanceCopy(prototype);
+      constexpr XXH64_hash_t kSection = 1;
+      const Vector3 grip(10.f, -11.f, -7.f);
+      manager.m_heldEquipmentInstances[pWeapon] = 1;
+      manager.m_heldEquipmentAnchors[kSection] = { grip, true };
+
+      manager.clear(/* cameraCut = */ true);
+      require(manager.getActiveCount() == 0 && manager.m_heldEquipmentInstances.empty(),
+              "A camera cut must release weapon instances and all references to them.");
+      const auto it = manager.m_heldEquipmentAnchors.find(kSection);
+      require(it != manager.m_heldEquipmentAnchors.end() && it->second.viewModel && it->second.position == grip,
+              "The rebuilt scene needs the first-person grip when both weapons are in Foreground.");
+
+      manager.clear();
+      require(manager.m_heldEquipmentAnchors.empty(), "A new scene must not inherit weapon positions from another map.");
+    }
   };
 }
 
 int main() {
   try {
     dxvk::InstanceManagerTestAccess::testCollectionKeepsOnlyLiveCandidates();
+    dxvk::InstanceManagerTestAccess::testCameraCutKeepsEquipmentPosition();
   } catch (const dxvk::DxvkError& error) {
     std::cerr << "TEST FAILED: " << error.message() << std::endl;
     return -1;

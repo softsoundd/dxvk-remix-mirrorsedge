@@ -273,7 +273,7 @@ namespace dxvk {
                "Keeps whole-level BSP models from being treated as enclosing shells.");
     RTX_OPTION("rtx.d3d9", bool, ue3ForegroundDpgIsViewModel, true,
                "Classifies UE3 foreground draws as view models after the game clears the main scene depth. "
-               "This overrides the player model tag on a shared weapon's first-person copy. "
+               "In Mirror's Edge, automatic equipment detection keeps the body's weapon with the player model. "
                "Requires UE3 engine mode. Enable view models to use the view model camera.");
     RTX_OPTION("rtx.d3d9", bool, ue3DisableFrustumCulling, false,
                "Keeps off-screen geometry in Mirror's Edge for shadows, reflections and indirect lighting. "

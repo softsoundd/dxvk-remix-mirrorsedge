@@ -22,6 +22,7 @@
 #include <algorithm>
 
 #include "rtx_types.h"
+#include "../../d3d9/d3d9_rtx.h"
 #include "rtx_asset_replacer.h"
 #include "rtx_options.h"
 #include "rtx_terrain_baker.h"
@@ -304,10 +305,23 @@ namespace dxvk {
     return false;
   }
 
+  bool DrawCallState::canPairHeldEquipment() const {
+    // Exclude trivial topologies shared by particles and billboards.
+    return RtxOptions::PlayerModel::autoDetectHeldEquipment() && geometryData.calculatePrimitiveCount() > 8;
+  }
+
+  bool DrawCallState::isUe3ForegroundEquipment() const {
+    return isUe3ForegroundDpg && hasSkinnedWorldAnchor() &&
+           !testCategoryFlags(InstanceCategories::ViewModel, InstanceCategories::ThirdPersonPlayerModel) &&
+           D3D9Rtx::isMirrorsEdgeEnabled() && canPairHeldEquipment();
+  }
+
   bool DrawCallState::applyUe3ForegroundDpg(const bool externalCameraRegime) {
-    if (!isUe3ForegroundDpg) {
+    // A weapon alone cannot establish the view-model camera. Pair it at scene preparation.
+    if (!isUe3ForegroundDpg || isUe3ForegroundEquipment()) {
       return false;
     }
+
     if (externalCameraRegime) {
       return true;
     }

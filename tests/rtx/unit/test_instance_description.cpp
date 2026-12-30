@@ -20,12 +20,14 @@
 * DEALINGS IN THE SOFTWARE.
 */
 
-#include "../../test_utils.h"
-#include "../../../src/dxvk/rtx_render/rtx_instance_manager.h"
-#include "../../../src/dxvk/shaders/rtx/pass/instance_definitions.h"
-
 #include <array>
 #include <cstring>
+#include <memory>
+
+#include "../../test_utils.h"
+#include "../../../src/dxvk/rtx_render/rtx_held_equipment.h"
+#include "../../../src/dxvk/rtx_render/rtx_instance_manager.h"
+#include "../../../src/dxvk/shaders/rtx/pass/instance_definitions.h"
 
 namespace dxvk {
 
@@ -94,6 +96,129 @@ namespace dxvk {
       require(!upper.isViewModelVirtual(), "A real foreground section must not count as a portal copy.");
       upper.getVkInstance().mask = OBJECT_MASK_VIEWMODEL_VIRTUAL;
       require(upper.isViewModelVirtual(), "The portal-only mask must still identify virtual instances.");
+    }
+
+    void testHeldEquipmentGeometry() {
+      DrawCallState draw;
+      RasterGeometry& original = draw.modifyGeometryData();
+      original.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      original.vertexCount = 6;
+      require(!draw.canPairHeldEquipment(), "Shared particle quads must stay out of equipment pairing.");
+      original.vertexCount = 36;
+      auto pReplacement = std::make_shared<RasterGeometry>();
+      pReplacement->topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      pReplacement->vertexCount = 6;
+      draw.overrideGeometryData(pReplacement);
+      require(draw.canPairHeldEquipment() && draw.getOriginalGeometryData().vertexCount == 36 && draw.getGeometryData().vertexCount == 6,
+              "A small replacement prim must retain the original weapon's eligibility.");
+
+      draw.isUe3ForegroundDpg = true;
+      require(draw.applyUe3ForegroundDpg(true) && !draw.testCategoryFlags(InstanceCategories::ViewModel),
+              "A regular foreground draw must keep its external-camera demotion.");
+      require(!draw.applyUe3ForegroundDpg(false) && draw.testCategoryFlags(InstanceCategories::ViewModel),
+              "Regular foreground geometry must still establish a view-model camera.");
+    }
+
+    void testHeldEquipmentCopies() {
+      using Hands = HeldEquipmentCandidates::Hands;
+      RtInstance weapon(1, 0);
+      RtInstance shadow(2, 1);
+      RtInstance other(3, 2);
+
+      // A regular view-model reference has already registered its camera.
+      HeldEquipmentCandidates world;
+      world.addWorld(&other, 90.f);
+      world.addWorld(&shadow, 30.f);
+      const auto regular = world.resolve(Hands::Foreground);
+      require(regular.pViewModel == nullptr && regular.pPlayerModel == &shadow,
+              "Only the nearest world copy should join the player model.");
+
+      HeldEquipmentCandidates split;
+      split.addWeapon(&weapon, 30.f, true);
+      split.addWorld(&shadow, 10.f);
+      const auto scoped = split.resolve(Hands::Hidden);
+      require(scoped.pViewModel == nullptr && scoped.pPlayerModel == &weapon && scoped.foreground,
+              "With the hands hidden, a nearby world copy must not displace the body's foreground weapon.");
+      const auto standing = split.resolve(Hands::Foreground);
+      require(standing.pViewModel == &weapon && standing.pPlayerModel == &shadow && standing.foreground,
+              "Foreground hands must keep the foreground weapon even when the world copy is nearer.");
+      const auto climbing = split.resolve(Hands::Intermediate);
+      require(climbing.pViewModel == &shadow && climbing.pPlayerModel == &weapon && !climbing.foreground,
+              "The weapon changes depth groups with the hands while the body can keep its copy in Foreground.");
+
+      for (const bool reversed : { false, true }) {
+        for (const bool foreground : { false, true }) {
+          HeldEquipmentCandidates copies;
+          copies.addWeapon(reversed ? &shadow : &weapon, reversed ? 30.f : 10.f, foreground);
+          copies.addWeapon(reversed ? &weapon : &shadow, reversed ? 10.f : 30.f, foreground);
+          copies.addWorld(&other, 5.f);
+          const auto returning = copies.resolve(foreground ? Hands::Foreground : Hands::Intermediate);
+          require(returning.pViewModel == &weapon && returning.pPlayerModel == &shadow && returning.foreground == foreground,
+                  "Both copies must pair in either draw order and depth group, leaving nearby weapons alone.");
+        }
+      }
+
+      HeldEquipmentCandidates nearby;
+      nearby.addWeapon(&other, 50.f, false);
+      nearby.addWeapon(&shadow, 30.f, false);
+      nearby.addWeapon(&weapon, 10.f, false);
+      const auto intermediate = nearby.resolve(Hands::Intermediate);
+      require(intermediate.pViewModel == &weapon && intermediate.pPlayerModel == &shadow && !intermediate.foreground,
+              "A dropped weapon drawn first in Intermediate must yield to the two closer matches.");
+
+      HeldEquipmentCandidates single;
+      single.addWeapon(&weapon, 15.f, true);
+      const auto external = single.resolve(Hands::Hidden);
+      require(external.pViewModel == nullptr && external.pPlayerModel == &weapon && external.foreground,
+              "The body's lone weapon must stay with the player in free flight.");
+      const auto unpaired = single.resolve(Hands::Foreground);
+      require(unpaired.pViewModel == &weapon && unpaired.pPlayerModel == nullptr && unpaired.foreground,
+              "A foreground weapon must remain visible if its shadow copy was culled.");
+
+      HeldEquipmentCandidates dropped;
+      dropped.addWeapon(&weapon, 15.f, false);
+      const auto pickup = dropped.resolve(Hands::Intermediate);
+      require(pickup.pViewModel == nullptr && pickup.pPlayerModel == nullptr,
+              "A single world copy of a previous weapon may be a pickup.");
+    }
+
+    void testHeldEquipmentAnchors() {
+      // The body can put the stock closer to the camera than the actual first-person grip.
+      const Vector3 grip(15.f, -9.f, -2.f);
+      const Vector3 stock(10.f, -10.f, -6.f);
+      const Vector3 eye(500.f, 300.f, 200.f);
+      const HeldEquipmentAnchor freeflight = { eye + stock, false };
+      require(freeflight.scoreViewModel(grip, eye + grip) < freeflight.scoreViewModel(stock, eye + stock),
+              "Returning from free flight must leave the weapon at the last body position on the body.");
+
+      const HeldEquipmentAnchor firstPerson = { grip, true };
+      const Vector3 crouchedEye = eye - Vector3(0.f, 0.f, 50.f);
+      require(firstPerson.scoreViewModel(grip, crouchedEye + grip) < firstPerson.scoreViewModel(stock, crouchedEye + stock),
+              "The first-person weapon must follow the eye when it moves.");
+    }
+
+    void testPreservedHeldEquipment() {
+      RtInstance weapon(1, 0);
+      weapon.getVkInstance() = {};
+      weapon.setFrameLastUpdated(1);
+      weapon.getVkInstance().mask = OBJECT_MASK_OPAQUE;
+      weapon.registerHeldViewModel(true);
+      weapon.getVkInstance().mask = 0;
+      weapon.setCustomIndexBit(CUSTOM_INDEX_IS_VIEW_MODEL, true);
+      weapon.setFrameLastUpdated(1);
+      require(weapon.isViewModelReference() && weapon.wasDrawnInUe3Foreground() && weapon.isCameraRegistered(CameraType::ViewModel),
+              "The view-model reference must stay hidden for the rest of its frame.");
+
+      weapon.setFrameLastUpdated(2);
+      require(!weapon.isViewModel() && !weapon.wasDrawnInUe3Foreground() && !weapon.isCameraRegistered(CameraType::ViewModel) &&
+              weapon.getVkInstance().mask == OBJECT_MASK_OPAQUE,
+              "An unchanged weapon must be eligible for pairing again in the next frame.");
+      weapon.registerHeldPlayerModel();
+      require(weapon.getVkInstance().mask == OBJECT_MASK_PLAYER_MODEL, "The body copy must retain its shadow mask.");
+      weapon.setFrameLastUpdated(3, /* hasDraw = */ false);
+      require(!weapon.getVkInstance().mask, "Retaining an instance without a new pose must not reveal a stale weapon.");
+      weapon.setFrameLastUpdated(4);
+      require(weapon.getVkInstance().mask == OBJECT_MASK_OPAQUE, "The next draw must recover the original world mask.");
     }
 
     void testPlayerShadowSurfaceFlag() {
@@ -192,6 +317,10 @@ int main() {
   try {
     dxvk::testBillboardsMakeZeroMaskInstanceTraced();
     dxvk::testViewModelDepthGroups();
+    dxvk::testHeldEquipmentGeometry();
+    dxvk::testHeldEquipmentCopies();
+    dxvk::testHeldEquipmentAnchors();
+    dxvk::testPreservedHeldEquipment();
     dxvk::testPlayerShadowSurfaceFlag();
     dxvk::testInstanceJsonDetailLevels();
     dxvk::testInstanceJsonIndented();

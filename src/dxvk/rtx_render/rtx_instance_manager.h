@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include "../util/rc/util_rc_ptr.h"
 #include "rtx_types.h"
+#include "rtx_held_equipment.h"
 #include "../util/util_vector.h"
 #include "../util/util_flags.h"
 #include "../util/util_matrix.h"
@@ -138,8 +139,8 @@ public:
   bool moveAgain(const Matrix4& objectToWorld);
 
   void setFrameCreated(const uint32_t frameIndex);
-  // Returns if this is the first occurence in a given frame
-  bool setFrameLastUpdated(const uint32_t frameIndex);
+  // Returns true on the first update this frame. Retained instances can have no draw from the game.
+  bool setFrameLastUpdated(const uint32_t frameIndex, bool hasDraw = true);
   uint32_t getFrameLastUpdated() const { return m_frameLastUpdated; } 
   uint32_t getFrameAge() const { return m_frameLastUpdated - m_frameCreated; }
   // Signal this object should be collected on the next GC pass
@@ -151,6 +152,11 @@ public:
 
   // Returns true on the first draw from this camera type in the current frame.
   bool registerCamera(const DrawCallState& drawCall);
+
+  // Held equipment can switch roles each frame, including when its draw data is preserved.
+  void registerHeldViewModel(bool foreground);
+  void registerHeldPlayerModel();
+
   bool wasDrawnInUe3Foreground() const { return m_drawnInUe3Foreground; }
   bool isCameraRegistered(CameraType::Enum cameraType) const;
   void setCustomIndexBit(uint32_t oneBitMask, bool value);
@@ -297,6 +303,7 @@ private:
   bool m_isHidden = false;
   bool m_isPlayerModel = false;
   bool m_drawnInUe3Foreground = false;
+  uint8_t m_equipmentWorldMask = 0;
   bool m_isWorldSpaceUI = false;
   bool m_isUnordered = false;
   bool m_isObjectToWorldMirrored = false;
@@ -420,8 +427,8 @@ public:
   
   void removeEventHandler(void* eventHandlerOwnerAddress);
 
-  // Clear all instances currently tracked by manager
-  void clear();
+  // A camera cut rebuilds the instances but keeps the weapon positions used to identify their new copies.
+  void clear(bool cameraCut = false);
 
   // Clean up instances which are deemed as no longer required
   void garbageCollection();
@@ -483,10 +490,7 @@ public:
 
   void createPlayerModelVirtualInstances(Rc<DxvkContext> ctx, const CameraManager& cameraManager, const RayPortalManager& rayPortalManager);
 
-  // Classifies the world-space shadow copies of held equipment as player-model instances:
-  // per topology hash drawn through the view-model camera this frame, the world instance
-  // closest to the camera. Copies without a view-model twin (dropped / NPC-held duplicates
-  // of the same mesh) keep their regular world classification.
+  // Pairs held view-model sections with their player-model shadow casters before creating view-model instances.
   void detectHeldEquipmentInstances(const fast_unordered_set& viewModelTopologyHashes, const CameraManager& cameraManager);
 
   // Caches this frame's main-camera distance to the player (minimum over player-model
@@ -557,11 +561,12 @@ private:
   bool m_externalCameraRegime = false;
   bool m_viewModelHidden = false;
 
-  // World instances currently classified as held equipment, mapped to the frame their
-  // view-model twin last confirmed them. Classification outlives twin loss through a short
-  // jitter grace and through zoom transitions (see detectHeldEquipmentInstances).
-  // Pruned in removeInstance.
+  // Tracks when each shadow caster was last paired so it can survive zoom and brief gaps between draws.
   std::unordered_map<RtInstance*, uint32_t> m_heldEquipmentInstances;
+
+  // Stores positions by mesh section because a camera cut can change instance IDs and draw order.
+  fast_unordered_cache<HeldEquipmentAnchor> m_heldEquipmentAnchors;
+
   std::vector<RtInstance*> m_playerModelInstances;
   uint32_t m_playerModelInstancesFrameId = kInvalidFrameIndex;
   std::vector<IntersectionBillboard> m_billboards;

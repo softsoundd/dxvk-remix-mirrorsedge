@@ -437,7 +437,7 @@ namespace dxvk {
     // game-submitted instance, decrementing texture ref counts and feature counts.
     // The surface material cache must still be valid here so those releases are not
     // silently skipped by the bounds check in releaseSurfaceMaterial.
-    m_instanceManager.clear();
+    m_instanceManager.clear(/* cameraCut = */ m_enqueueDelayedClear);
 
     // After all instances are destroyed their retain/release pairs must be balanced.
     // If any count is non-zero here there is a retain/release mismatch.
@@ -483,6 +483,7 @@ namespace dxvk {
 
     // The scene's meshes can be released after a clear, and new meshes can reuse their index buffer addresses.
     m_playerModelMeshClassifier.clear();
+    m_viewModelTopologyHashes.clear();
   }
 
   void SceneManager::invalidateChangedReplacements(const AssetChanges& changes) {
@@ -1108,7 +1109,8 @@ namespace dxvk {
   // See "First person and the player model" in UE3Compatibility.md.
   void SceneManager::classifyPlayerModelMeshSection(DrawCallState& drawCallState) {
     const void* pMesh = drawCallState.getGeometryData().ue3MeshIndexBuffer;
-    // Foreground draws are left to applyUe3ForegroundDpg, which makes them view model in first person.
+
+    // Foreground sections use depth priority and held-equipment pairing instead of the body vote.
     if (pMesh == nullptr || drawCallState.isUe3ForegroundDpg || !RtxOptions::PlayerModel::autoDetectMeshSections()) {
       return;
     }
@@ -1167,16 +1169,9 @@ namespace dxvk {
       }
     }
 
-
-    // Track meshes drawn through the view-model camera so held-equipment world copies
-    // (shadow casters sharing the same mesh) can be auto-classified at the next scene
-    // preparation. Primitive-count floor keeps trivial shared topologies (particle
-    // quads, billboards) out of the pairing.
-    if (input.cameraType == CameraType::ViewModel &&
-        RtxOptions::PlayerModel::autoDetectHeldEquipment() &&
-        input.getGeometryData().calculatePrimitiveCount() > 8) {
-      m_viewModelTopologyHashes.insert(
-        input.getGeometryData().getHashForRule<rules::TopologicalHash>());
+    // Include foreground equipment whose camera depends on the rest of the scene.
+    if ((input.cameraType == CameraType::ViewModel && input.canPairHeldEquipment()) || input.isUe3ForegroundEquipment()) {
+      m_viewModelTopologyHashes.insert(input.getOriginalGeometryData().getHashForRule<rules::TopologicalHash>());
     }
 
     const XXH64_hash_t activeReplacementHash = input.getHash(RtxOptions::geometryAssetHashRule());
@@ -1419,7 +1414,8 @@ namespace dxvk {
 
     replacementInstance->frameLastSeen = currentFrameId;
     replacementInstance->categoryFlags = input.getCategoryFlags().raw();
-    replacementInstance->isSkinned = input.getSkinningState().numBones > 0;
+    // UE3 vertex shaders provide a bone position without setting the fixed-function bone count.
+    replacementInstance->isSkinned = input.getSkinningState().numBones > 0 || input.hasSkinnedWorldAnchor();
 
     // On the first submission of a new frame, refresh the cached source buffer from this draw. Only
     // the first submission updates it, so the identity is deterministic (the first pass's buffer).
@@ -1953,7 +1949,7 @@ namespace dxvk {
       return;
     }
 
-    instance.setFrameLastUpdated(m_device->getCurrentFrameId());
+    instance.setFrameLastUpdated(m_device->getCurrentFrameId(), /* hasDraw = */ pInput != nullptr);
 
     // One-shot cleanup for the first preserve frame after a dynamic update; isPreservePath is
     // false on the dynamic path, so flipping it here doubles as the "first frame" signal.
@@ -3777,9 +3773,7 @@ namespace dxvk {
     // creation so dropped instances cannot seed either.
     m_instanceManager.hideDistantPlayerModelInstances(m_cameraManager);
 
-    // Held-equipment detection runs before view-model instance creation: its exclusions
-    // rely on camera registration / custom-index bits rather than the reference masks
-    // createViewModelInstances zeroes.
+    // Pair held equipment before creating view-model instances so the weapon gets the same projection as the hands.
     m_instanceManager.detectHeldEquipmentInstances(m_viewModelTopologyHashes, m_cameraManager);
     m_instanceManager.createViewModelInstances(ctx, m_cameraManager, m_rayPortalManager);
     // Consume-and-clear rather than clearing at frame end: view-model draws (e.g. UE3's
