@@ -251,6 +251,12 @@ namespace dxvk::vk {
      */
     void setFrameRateLimit(double frameRate);
 
+    // NV-DXVK start: Reflex Frame Warp
+    bool hasFrameRateLimit() const {
+      return m_fpsLimiter.isEnabled();
+    }
+    // NV-DXVK end
+
     /**
      * \brief Notifies frame rate limiter about the display refresh rate
      *

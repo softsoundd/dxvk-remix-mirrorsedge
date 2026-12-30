@@ -75,6 +75,30 @@ namespace {
     }
   }
 
+  void testRepeatDelay() {
+    const double period = 1000.0 / 62.0;
+    for (int count = 2; count <= 4; count++) {
+      for (int index = 1; index < count; index++) {
+        expectNear(repeatDelayMs(period, 5.0, index, count), period * index / count, 1e-8, "evenly spaced turns");
+      }
+    }
+    expectNear(repeatDelayMs(period, 8.0, 1, 2), period - 9.0, 1e-8, "keeps time for the next game frame");
+    expectNear(repeatDelayMs(period, 8.0, 3, 4), period - 6.0, 1e-8, "bounds overlap with the next tick");
+    expectNear(repeatDelayMs(14.0, 5.0, 1, 2), 7.0, 1e-8, "fastest supported game tick");
+    expectNear(repeatDelayMs(18.0, 5.0, 1, 2), 500.0 / 60.0, 1e-8, "bounds the wait on a slow tick");
+    expect(repeatDelayMs(13.999, 5.0, 1, 2) == 0.0, "just below the supported interval");
+    expect(repeatDelayMs(18.001, 5.0, 1, 2) == 0.0, "just above the supported interval");
+    expect(repeatDelayMs(period, period, 1, 2) == 0.0, "late first turn cannot hold the next frame");
+    expect(repeatDelayMs(period, -1.0, 1, 2) == 0.0, "future read");
+    expect(repeatDelayMs(0.0, 5.0, 1, 2) == 0.0, "repeated game read");
+    expect(repeatDelayMs(8.0, 5.0, 1, 2) == 0.0, "fast game");
+    expect(repeatDelayMs(32.0, 5.0, 1, 2) == 0.0, "missed tick");
+    expect(repeatDelayMs(period, 5.0, 1, 1) == 0.0, "no extra presentations");
+    expect(repeatDelayMs(period, 5.0, 0, 4) == 0.0, "first sample has no delay");
+    expect(repeatDelayMs(period, 5.0, 4, 4) == 0.0, "no fifth sample");
+    expect(repeatDelayMs(period, 5.0, 1, 5) == 0.0, "unsupported presentation count");
+  }
+
   // Turns an angle written in degrees into radians, as in 63.0 * kDegrees.
   constexpr double kDegrees = kRadiansPerDegree;
 
@@ -1822,6 +1846,7 @@ int main() {
   try {
     std::cout << std::endl << "Begin Frame Warp helper tests" << std::endl;
     testWorldAxes();
+    testRepeatDelay();
     testCameraAngles();
     testTurnedWorldToView();
     testTurnMatrices();

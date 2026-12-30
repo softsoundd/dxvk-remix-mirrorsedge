@@ -372,6 +372,8 @@ namespace dxvk {
   }
 
   void RtxContext::endFrame(std::uint64_t cachedReflexFrameId, Rc<DxvkImage> targetImage, bool callInjectRtx) {
+    // Release any unused views of the previous frame even if Frame Warp has since been switched off.
+    m_common->metaFrameWarp().discardRepeats();
 
     if (callInjectRtx) {
       // Second chance for frames that never hit the scene-end trigger. injectRTX returns

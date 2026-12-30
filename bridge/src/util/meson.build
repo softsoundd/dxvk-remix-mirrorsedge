@@ -56,6 +56,7 @@ util_header = files([
 	'util_guid.h',
 	'util_hack_d3d_debug.h',
 	'util_ipcchannel.h',
+	'util_late_input.h',
 	'util_messagechannel.h',
 	'util_once.h',
 	'util_process.h',

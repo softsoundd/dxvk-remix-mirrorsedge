@@ -367,8 +367,10 @@ namespace dxvk {
     bool                            insertReflexPresentMarkers,
     std::uint32_t                   cachedAcquiredImageIndex,
     const Rc<vk::Presenter>&        presenter,
-          DxvkSubmitStatus*         status
-          ) {
+    // NV-DXVK start: Reflex Frame Warp
+          DxvkSubmitStatus*         status,
+          bool                      frameWarpRepeat) {
+    // NV-DXVK end
     ScopedCpuProfileZone();
     
     status->result = VK_NOT_READY;
@@ -380,10 +382,14 @@ namespace dxvk {
     presentInfo.cachedReflexFrameId = cachedReflexFrameId;
     presentInfo.insertReflexPresentMarkers = insertReflexPresentMarkers;
     presentInfo.cachedAcquiredImageIndex = cachedAcquiredImageIndex;
+    presentInfo.frameWarpRepeat = frameWarpRepeat;
 
     m_submissionQueue.present(presentInfo, status);
 
-    incrementPresentCount();
+    // Additional camera updates share the frame ID of the first presentation.
+    if (!frameWarpRepeat) {
+      incrementPresentCount();
+    }
 
     // NV-DXVK end
 

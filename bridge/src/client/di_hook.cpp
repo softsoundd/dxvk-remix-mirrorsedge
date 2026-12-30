@@ -19,6 +19,7 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  * DEALINGS IN THE SOFTWARE.
  */
+#include <atomic>
 #include <cstddef>
 #include <mutex>
 
@@ -31,6 +32,8 @@
 #include "remix_state.h"
 #include "config/global_options.h"
 #include "util_detourtools.h"
+#include "util_late_input.h"
+#include "util_process.h"
 #include "util_sharedmemory.h"
 #include "di_hook.h"
 #include "window.h"
@@ -328,6 +331,27 @@ namespace {
     return kTicksPerSecond;
   }
 
+  bool gInputHooksAttached = false;
+  bool gHookMessagePump = false;
+  std::atomic<int> gLateInputFps{ 0 };
+  thread_local LateInput t_lateInput;
+
+  int lateInputFps() {
+    if (_wcsicmp(getModuleFilePath().filename().c_str(), L"MirrorsEdge.exe") != 0) {
+      return 0;
+    }
+
+    char value[16];
+    const DWORD count = GetEnvironmentVariableA("REMIX_LATE_INPUT_FPS", value, sizeof(value));
+    if (count) {
+      return count < sizeof(value) ? LateInput::parseFps({ value, count }) : 0;
+    }
+    if (!Config::isOptionDefined("client.lateInputFps")) {
+      return LateInput::kAutoFps;
+    }
+    return LateInput::parseFps(Config::getOption<std::string>("client.lateInputFps"));
+  }
+
   // DirectInput takes the mouse's reports on a thread of its own, the game reads the mouse on its game thread,
   // and Present takes the reads on the render thread. This guards the follower and the reads.
   std::mutex gMouseMutex;
@@ -364,6 +388,16 @@ namespace {
   void noteMouseRead(int64_t countsX, int64_t countsY, bool countsKnown, bool emptied) {
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+
+    if (const int fps = gLateInputFps.load(std::memory_order_relaxed)) {
+      t_lateInput.onRead(now.QuadPart, qpcTicksPerSecond(), fps);
+      static thread_local int lastLoggedFps = 0;
+      const int detected = t_lateInput.detectedFps();
+      if (detected && detected != lastLoggedFps) {
+        Logger::info(format_string("Late input detected a game rate of %d FPS.", detected));
+        lastLoggedFps = detected;
+      }
+    }
 
     std::lock_guard<std::mutex> lock(gMouseMutex);
     if (now.QuadPart - gLastMouseReadCall > qpcTicksPerSecond() / 1000) {
@@ -943,50 +977,107 @@ API_HOOK_DECL(PeekMessageW);
 API_HOOK_DECL(GetMessageA);
 API_HOOK_DECL(GetMessageW);
 
+static bool isGameMessagePump() {
+  const HWND hwnd = GetForegroundWindow();
+  return hwnd && hwnd == WndProc::getHwnd() && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId() &&
+         !RemixState::isUIActive() && !InSendMessage();
+}
+
+// UE3 collects key and button messages at the end of the tick, before it waits for the frame cap.
+// Let it keep collecting them through the idle part of that tick.
+static bool waitForLateInput(int64_t deadline) {
+  // A sent message dispatched by PeekMessage can re-enter the game.
+  if (deadline != t_lateInput.deadline()) {
+    return false;
+  }
+
+  if (!isGameMessagePump()) {
+    t_lateInput.finish();
+    return false;
+  }
+
+  // A new message can wake the pump many times in one tick. Keep the original
+  // timer running across those wakes so the deadline never moves.
+  struct PumpTimer {
+    const HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                TIMER_MODIFY_STATE | SYNCHRONIZE);
+    int64_t armedDeadline = 0;
+
+    ~PumpTimer() {
+      if (handle) {
+        CloseHandle(handle);
+      }
+    }
+  };
+  static thread_local PumpTimer timer;
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  const auto frequency = qpcTicksPerSecond();
+  const DWORD timeout = t_lateInput.timeoutMs(now.QuadPart, frequency);
+  if (!timer.handle || !timeout) {
+    t_lateInput.finish();
+    return false;
+  }
+  if (timer.armedDeadline != deadline) {
+    LARGE_INTEGER due;
+    due.QuadPart = (now.QuadPart - deadline) * 10000000 / frequency;
+    if (due.QuadPart >= 0 || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE)) {
+      t_lateInput.finish();
+      return false;
+    }
+    timer.armedDeadline = deadline;
+  }
+
+  // Let WM_MOUSEMOVE coalesce during the wait. DirectInput handles motion.
+  // UE3 retries its unfiltered PeekMessage on every wake, including expiry,
+  // so it still receives those moves and owns translation and dispatch.
+  const DWORD result = MsgWaitForMultipleObjectsEx(1, &timer.handle, timeout, QS_ALLINPUT & ~QS_MOUSEMOVE, 0);
+  if (result != WAIT_OBJECT_0 + 1) {
+    t_lateInput.finish();
+  }
+  return result != WAIT_FAILED;
+}
+
+static BOOL peekGameMessage(decltype(PeekMessageW)* peek, LPMSG msg, HWND hwnd,
+                            UINT first, UINT last, UINT flags) {
+  static thread_local unsigned depth = 0;
+  struct PeekScope {
+    PeekScope() { ++depth; }
+    ~PeekScope() { --depth; }
+  } scope;
+  const bool gamePeek = depth == 1 && msg && !hwnd && !first && !last && flags == PM_REMOVE;
+  const int fps = gamePeek ? gLateInputFps.load(std::memory_order_relaxed) : 0;
+  const int64_t deadline = fps ? t_lateInput.deadline() : 0;
+  for (;;) {
+    const BOOL result = peek(msg, hwnd, first, last, flags);
+    if (result) {
+      if (gHookMessagePump && msg && (flags & PM_REMOVE) &&
+          WndProc::invokeRemixWndProc(msg->message, msg->wParam, msg->lParam)) {
+        continue;
+      }
+    } else if (deadline && waitForLateInput(deadline)) {
+      continue;
+    } else if (fps == LateInput::kAutoFps && isGameMessagePump()) {
+      LARGE_INTEGER now;
+      QueryPerformanceCounter(&now);
+      t_lateInput.onPumpEnd(now.QuadPart);
+    }
+    return result;
+  }
+}
+
 static BOOL WINAPI HookedPeekMessageA(LPMSG lpMsg, HWND hWnd,
                                       UINT wMsgFilterMin, UINT wMsgFilterMax,
                                       UINT wRemoveMsg) {
   LogStaticFunctionCall();
-
-  BOOL result;
-  do {
-    result = OrigPeekMessageA(lpMsg, hWnd, wMsgFilterMin,
-                              wMsgFilterMax, wRemoveMsg);
-
-    if (result && lpMsg && (wRemoveMsg & PM_REMOVE) != 0) {
-      // The message has been removed so we need to process it here.
-      if (WndProc::invokeRemixWndProc(lpMsg->message, lpMsg->wParam, lpMsg->lParam)) {
-        // Swallow the message
-        continue;
-      }
-    }
-    break;
-  } while (true);
-
-  return result;
+  return peekGameMessage(OrigPeekMessageA, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 }
 
 static BOOL WINAPI HookedPeekMessageW(LPMSG lpMsg, HWND hWnd,
                                       UINT wMsgFilterMin, UINT wMsgFilterMax,
                                       UINT wRemoveMsg) {
   LogStaticFunctionCall();
-
-  BOOL result;
-  do {
-    result = OrigPeekMessageW(lpMsg, hWnd, wMsgFilterMin,
-                              wMsgFilterMax, wRemoveMsg);
-
-    if (result && lpMsg && (wRemoveMsg & PM_REMOVE) != 0) {
-      // The message has been removed so we need to process it here.
-      if (WndProc::invokeRemixWndProc(lpMsg->message, lpMsg->wParam, lpMsg->lParam)) {
-        // Swallow the message
-        continue;
-      }
-    }
-    break;
-  } while (true);
-
-  return result;
+  return peekGameMessage(OrigPeekMessageW, lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax, wRemoveMsg);
 }
 
 static BOOL WINAPI HookedGetMessageA(LPMSG lpMsg, HWND hWnd,
@@ -1323,8 +1414,8 @@ static void AttachConventionalInput() {
   API_ATTACH(GetRawInputData);
   API_ATTACH(GetRawInputBuffer);
 
-  if (ClientOptions::getHookMessagePump()) {
-    // Attach to message pump functions
+  gHookMessagePump = ClientOptions::getHookMessagePump();
+  if (gHookMessagePump) {
     OrigPeekMessageA = PeekMessageA;
     OrigPeekMessageW = PeekMessageW;
     OrigGetMessageA = GetMessageA;
@@ -1348,7 +1439,7 @@ static void DetachConventionalInput() {
   API_DETACH(GetRawInputData);
   API_DETACH(GetRawInputBuffer);
 
-  if (ClientOptions::getHookMessagePump()) {
+  if (gHookMessagePump) {
     API_DETACH(PeekMessageA);
     API_DETACH(PeekMessageW);
     API_DETACH(GetMessageA);
@@ -1356,6 +1447,20 @@ static void DetachConventionalInput() {
   }
 
   InputWinHooksDetach();
+}
+
+// If the game doesn't already need message pump hooks, isolate the optional
+// PeekMessage detours. A conflict with an overlay mustn't disable DirectInput.
+static bool updateLateInputHooks(bool attach) {
+  if (DetourTransactionBegin() != NO_ERROR) {
+    return false;
+  }
+  if (DetourUpdateThread(GetCurrentThread()) != NO_ERROR ||
+      !(attach ? DETOURS_ATTACH__UNICODE(PeekMessage) : DETOURS_DETACH__UNICODE(PeekMessage))) {
+    DetourTransactionAbort();
+    return false;
+  }
+  return DetourTransactionCommit() == NO_ERROR;
 }
 
 void InputWinHooksReattach() {
@@ -1368,7 +1473,7 @@ void DInputHookAttach() {
   DetourUpdateThread(GetCurrentThread());
 
   AttachConventionalInput();
-  DirectInput8Hook::attach();
+  const bool hasDirectInput8 = DirectInput8Hook::attach();
   DirectInput7Hook::attach();
 
   // TODO: add other DI versions if needed.
@@ -1377,11 +1482,42 @@ void DInputHookAttach() {
   // versions (in particular, on recent Windows versions) and we
   // may end up with numerous handler invocations.
 
-  DetourTransactionCommit();
+  const LONG result = DetourTransactionCommit();
+  gInputHooksAttached = result == NO_ERROR;
+  if (!gInputHooksAttached) {
+    Logger::err(format_string("Unable to attach input hooks: %ld", result));
+    return;
+  }
   DirectInputForwarder::init();
+
+  const int fps = lateInputFps();
+  if (fps) {
+    if (!hasDirectInput8) {
+      Logger::warn("DirectInput8 hook unavailable. Late input disabled.");
+      return;
+    }
+    if (!gHookMessagePump && !updateLateInputHooks(true)) {
+      Logger::warn("Unable to hook PeekMessage. Late input disabled.");
+      return;
+    }
+    gLateInputFps = fps;
+    if (fps == LateInput::kAutoFps) {
+      Logger::info("Late input enabled for Mirror's Edge with automatic frame rate detection.");
+    } else {
+      Logger::info(format_string("Late input enabled for Mirror's Edge at %d FPS.", fps));
+    }
+  }
 }
 
 void DInputHookDetach() {
+  if (!gInputHooksAttached) {
+    InputWinHooksDetach();
+    return;
+  }
+  if (gLateInputFps.exchange(0) && !gHookMessagePump && !updateLateInputHooks(false)) {
+    Logger::warn("Unable to detach late input hooks.");
+  }
+
   DetourTransactionBegin();
   DetourUpdateThread(GetCurrentThread());
 
@@ -1389,7 +1525,12 @@ void DInputHookDetach() {
   DirectInput8Hook::detach();
   DirectInput7Hook::detach();
 
-  DetourTransactionCommit();
+  const LONG result = DetourTransactionCommit();
+  if (result == NO_ERROR) {
+    gInputHooksAttached = false;
+  } else {
+    Logger::warn(format_string("Unable to detach input hooks: %ld", result));
+  }
 }
 
 void DInputSetDefaultWindow(HWND hwnd) {

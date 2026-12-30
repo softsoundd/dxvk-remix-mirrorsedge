@@ -41,6 +41,19 @@ namespace dxvk {
     constexpr double kPi = 3.14159265358979323846;
     constexpr double kRadiansPerDegree = kPi / 180.0;
 
+    // The first turn starts the clock. Space the others across the idle part of a capped frame.
+    // With three or four turns, allow up to two milliseconds of the next tick's CPU work.
+    inline double repeatDelayMs(double readIntervalMs, double firstAgeMs, int index, int count) {
+      if (readIntervalMs < 14.0 || readIntervalMs > 18.0 || firstAgeMs < 0.0 || index < 1 || index >= count || count > 4) {
+        return 0.0;
+      }
+
+      const double period = std::min(readIntervalMs, 1000.0 / 60.0);
+      const double budget = period - firstAgeMs + (count > 2 ? 2.0 : -1.0);
+      const double spacing = std::clamp(budget / (count - 1), 0.0, period / count);
+      return index * spacing;
+    }
+
     // The warp's pitch stops this far from level. Past it, the pitch is neither measured nor warped,
     // because the game stops the camera there and the axis the pitch turns about is lost in the camera's noise.
     constexpr double kMaxPitchRadians = 89.0 * kRadiansPerDegree;

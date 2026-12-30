@@ -424,8 +424,7 @@ namespace dxvk {
     // Holds how far the mouse turned the camera after a frame's read, in radians, and the counts the turn was taken from.
     struct MouseTurn {
       // Holds the time the turn is current to as QPC ticks, which is now less any input delay, but no earlier than the frame's read.
-      // Holds zero when the history holds no turn for the frame.
-      // Holds zero when the frame's read is too old to follow.
+      // Zero means there is no usable sample, including a stale read or a turn beyond the warp limit.
       int64_t aimTicks = 0;
       double heading = 0.0;
       double pitch = 0.0;
@@ -466,8 +465,7 @@ namespace dxvk {
       turn.pitch = model.pitchPerCount * (turn.aimY - turn.readY);
 
       if (std::abs(turn.heading) > kMaxWarpRadians || std::abs(turn.pitch) > kMaxWarpRadians) {
-        turn.heading = 0.0;
-        turn.pitch = 0.0;
+        return MouseTurn();
       }
 
       return turn;
@@ -514,13 +512,13 @@ namespace dxvk {
       }
 
       // Writes the turn a frame was warped by, and the time the turn was taken as QPC ticks.
-      void writeTurn(uint64_t reflexFrameId, int64_t ticks, const MouseTurn& turn, bool gated) {
+      void writeTurn(uint64_t reflexFrameId, int64_t ticks, const MouseTurn& turn, bool gated, bool repeat = false) {
         std::lock_guard<dxvk::mutex> lock(m_mutex);
         if (!m_file.is_open()) {
           return;
         }
 
-        m_file << "turn," << reflexFrameId << ',' << ticks << ',' << turn.aimTicks << ','
+        m_file << (repeat ? "repeat," : "turn,") << reflexFrameId << ',' << ticks << ',' << turn.aimTicks << ','
                << turn.readX << ',' << turn.readY << ',' << turn.aimX << ',' << turn.aimY << ','
                << turn.heading << ',' << turn.pitch << ',' << gated << '\n';
       }
@@ -554,6 +552,7 @@ namespace dxvk {
         m_file << "# frame,frame_id,reflex_frame_id,reads_counted,latest_read,latest_x,latest_y,previous_read,previous_x,previous_y,"
                   "camera_cut,heading,right_heading,pitch,read_choice,heading_per_count,pitch_per_count\n";
         m_file << "# turn,reflex_frame_id,ticks,aim,read_x,read_y,aim_x,aim_y,heading,pitch,gated\n";
+        m_file << "# repeat,reflex_frame_id,ticks,aim,read_x,read_y,aim_x,aim_y,heading,pitch,gated\n";
         return true;
       }
 
@@ -592,6 +591,11 @@ namespace dxvk {
       double debugPitch = 0.0;
       // Set while rtx.frameWarp.logFrames is on, for the turn to go to the frame log.
       bool logTurn = false;
+      // The extra presentations wait for their turn relative to the first sample.
+      int64_t latestRead = 0;
+      double repeatIntervalMs = 0.0;
+      int updateCount = 1;
+      int updateIndex = 0;
     };
 
     explicit RtxFrameWarpGate(DxvkDevice* device)
@@ -631,10 +635,15 @@ namespace dxvk {
       if (m_thread.joinable()) {
         m_thread.join();
       }
+      if (m_timer != nullptr) {
+        CloseHandle(m_timer);
+      }
     }
 
-    bool isUsable() const {
-      return m_usable;
+    bool canSchedule() const {
+      // Four views can use the entire ring in one frame. A watchdog timeout may release the
+      // next gate before the GPU has finished reading this slot, so check before queuing a write.
+      return m_usable && !matrixBuffer(m_lastValue + 1)->isInUse();
     }
 
     VkSemaphore inputsReadySemaphore() const {
@@ -645,7 +654,7 @@ namespace dxvk {
       return m_gate->handle();
     }
 
-    // Returns the timeline value of the next gated warp. Only the CS thread calls this.
+    // The CS thread reserves the first value. The presenter reserves any others in submission order.
     uint64_t nextValue() {
       return ++m_lastValue;
     }
@@ -655,7 +664,7 @@ namespace dxvk {
     }
 
     // Every value the GPU waits on needs its job, or the GPU waits until the device is lost.
-    void push(Job&& job) {
+    void push(Job job) {
       {
         std::lock_guard<dxvk::mutex> lock(m_mutex);
         m_jobs.push_back(std::move(job));
@@ -680,7 +689,7 @@ namespace dxvk {
     }
 
   private:
-    // Each buffer holds a frame's turn, as frameWarp::writeTurnMatrices writes it.
+    // Each buffer holds one camera update, as frameWarp::writeTurnMatrices writes it.
     static constexpr VkDeviceSize kMatrixBufferSize = kTurnMatricesSize;
     // A frame whose GPU work runs longer than this gets the camera as it stands then, so a stall cannot hold the GPU forever.
     static constexpr uint64_t kWatchdogNs = 100'000'000ull;
@@ -702,7 +711,12 @@ namespace dxvk {
           m_jobs.pop_front();
         }
 
-        waitForInputs(job.value);
+        if (job.updateIndex) {
+          waitForRepeat(job);
+        } else {
+          waitForInputs(job.value);
+          m_firstSample = qpcNow();
+        }
         open(job);
       }
     }
@@ -720,35 +734,68 @@ namespace dxvk {
       }
     }
 
+    void waitForRepeat(const Job& job) {
+      const double delayMs = frameWarp::repeatDelayMs(job.repeatIntervalMs, ticksToMs(m_firstSample - job.latestRead),
+                                                      job.updateIndex, job.updateCount);
+      const double remainingMs = delayMs - ticksToMs(qpcNow() - m_firstSample);
+      if (remainingMs <= 0.0) {
+        return;
+      }
+
+      if (m_timer == nullptr) {
+        m_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+      }
+      LARGE_INTEGER due;
+      due.QuadPart = -std::max<int64_t>(1, int64_t(remainingMs * 10000.0));
+      if (m_timer != nullptr && SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE)) {
+        WaitForSingleObject(m_timer, 10);
+      } else {
+        Sleep(DWORD(remainingMs));
+      }
+    }
+
     void open(const Job& job) {
-      const MouseTurn mouseTurn = turnFromMouse(job.turn, job.pMouse);
+      const bool repeat = job.updateIndex > 0;
+      MouseTurn mouseTurn = turnFromMouse(job.turn, job.pMouse);
+      if (repeat && !mouseTurn.aimTicks) {
+        // Crossing the warp limit between samples must not snap the view back to the original camera.
+        mouseTurn = m_lastTurn;
+      } else {
+        m_lastTurn = mouseTurn;
+      }
       const double heading = mouseTurn.heading + job.debugHeading;
       const double pitch = mouseTurn.pitch + job.debugPitch;
 
       // The camera the frame shows is built here.
-      RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::CameraConstructed);
+      if (!repeat) {
+        RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::CameraConstructed);
+      }
 
       const Matrix4d targetWorldToView =
         frameWarp::turnedWorldToView(job.worldToView, job.viewToWorld, job.isLHS, job.worldUp, heading, pitch);
       publishCameras(frameWarp::makeCameraData(job.worldToView, targetWorldToView, job.viewToClip), job.matrixBuffer, nullptr);
 
       // Opening the gate releases the warp to the GPU, which is the late warp's submission.
-      RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::SubmitStart);
-      m_gate->signal(job.value);
-      RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::SubmitEnd);
+      if (repeat) {
+        m_gate->signal(job.value);
+      } else {
+        RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::SubmitStart);
+        m_gate->signal(job.value);
+        RtxReflex::setLateWarpMarker(job.reflexFrameId, RtxReflex::LateWarpMarker::SubmitEnd);
+      }
 
       const int64_t now = qpcNow();
       m_lastTurnDegrees = float(std::sqrt(heading * heading + pitch * pitch) / kRadiansPerDegree);
 
       // A frame drawn from the same read as the frame before means the game stopped reading the mouse, as on a loading screen.
-      if (mouseTurn.aimTicks != 0 && job.turn.read.ticks != m_ageReadTicks) {
+      if (!repeat && mouseTurn.aimTicks && job.turn.read.ticks != m_ageReadTicks) {
         m_ageReadTicks = job.turn.read.ticks;
         m_frameAgeMs = smoothedAge(m_frameAgeMs.load(), float(ticksToMs(now - job.turn.read.ticks)));
         m_warpAgeMs = smoothedAge(m_warpAgeMs.load(), float(ticksToMs(now - mouseTurn.aimTicks)));
       }
 
       if (job.logTurn) {
-        frameLog().writeTurn(job.reflexFrameId, now, mouseTurn, true);
+        frameLog().writeTurn(job.reflexFrameId, now, mouseTurn, true, repeat);
       }
     }
 
@@ -764,6 +811,9 @@ namespace dxvk {
     std::deque<Job> m_jobs;
     bool m_stopping = false;
     dxvk::thread m_thread;
+    HANDLE m_timer = nullptr;
+    int64_t m_firstSample = 0;
+    MouseTurn m_lastTurn;
 
     // Holds the read the camera ages were last taken for, on the gate thread.
     int64_t m_ageReadTicks = 0;
@@ -774,6 +824,13 @@ namespace dxvk {
     std::atomic<float> m_frameAgeMs = { 0.0f };
     std::atomic<float> m_warpAgeMs = { 0.0f };
     std::atomic<uint64_t> m_watchdogCount = { 0 };
+  };
+
+  struct RtxFrameWarp::Warp {
+    NGXLatewarpContext::Inputs inputs;
+    RtxFrameWarpGate::Job job;
+    OverlayResponse overlays;
+    bool showsUnrendered = false;
   };
 
   RtxFrameWarp::RtxFrameWarp(DxvkDevice* device)
@@ -791,6 +848,7 @@ namespace dxvk {
   RtxFrameWarp::~RtxFrameWarp() = default;
 
   void RtxFrameWarp::onDestroy() {
+    m_repeat.reset();
     // The gate opens its pending warps as it stops, ahead of the device's idle wait.
     m_gate = nullptr;
 
@@ -952,7 +1010,7 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, 1);
   }
 
-  void RtxFrameWarp::dispatchOverlayCompose(RtxContext* ctx, const OverlayResponse& overlays) {
+  void RtxFrameWarp::dispatchOverlayCompose(DxvkContext* ctx, const OverlayResponse& overlays) {
     ScopedGpuProfileZone(ctx, "Frame Warp Overlay Compose");
 
     FrameWarpOverlayComposeArgs args = {};
@@ -977,7 +1035,7 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, 1);
   }
 
-  void RtxFrameWarp::dispatchScale(RtxContext* ctx, const Resources::Resource& image, float scale) {
+  void RtxFrameWarp::dispatchScale(DxvkContext* ctx, const Resources::Resource& image, float scale) {
     ScopedGpuProfileZone(ctx, "Frame Warp HDR Scale");
 
     FrameWarpScaleArgs args = {};
@@ -1018,7 +1076,7 @@ namespace dxvk {
     ctx->dispatch(workgroups.width, workgroups.height, 1);
   }
 
-  void RtxFrameWarp::dispatchUnrendered(RtxContext* ctx, const Rc<DxvkBuffer>& matrices,
+  void RtxFrameWarp::dispatchUnrendered(DxvkContext* ctx, const Rc<DxvkBuffer>& matrices,
                                         const Rc<DxvkImageView>& noWarpMask, const VkExtent2D& noWarpMaskExtent) {
     ScopedGpuProfileZone(ctx, "Frame Warp Unrendered Areas");
 
@@ -1102,8 +1160,7 @@ namespace dxvk {
   void RtxFrameWarp::apply(RtxContext* ctx, DxvkBarrierSet& barriers, const Rc<DxvkImage>& backbufferImage,
                            const MouseReads& mouseReads, uint64_t reflexFrameId) {
     ScopedCpuProfileZone();
-
-    // The overlays' response is this frame's only, and the D3D9 layer's textures are held no longer than this frame's warp.
+    // All views of this frame use the same overlay response.
     const uint32_t frameId = m_device->getCurrentFrameId();
     OverlayResponse overlays;
     if (m_overlayResponseFrameId == frameId) {
@@ -1188,7 +1245,8 @@ namespace dxvk {
                                  " degrees. Camera age ", m_statFrameAgeMs.load(),
                                  " ms without Frame Warp",
                                  m_statWarpAgeMeasured.load() ? str::format(" and ", m_statWarpAgeMs.load(), " ms with it.") : ".",
-                                 m_gate != nullptr ? str::format(" Gate watchdog fired ", m_gate->watchdogCount(), " times.") : ""));
+                                 m_gate != nullptr ? str::format(" Gate watchdog fired ", m_gate->watchdogCount(), " times.") : "",
+                                 cameraUpdatesPerFrame() > 1 ? str::format(" Extra warps: ", m_repeatCount.load(), ".") : ""));
       }
     } else {
       // The camera ages describe the mouse, which the warp is not following.
@@ -1215,7 +1273,7 @@ namespace dxvk {
 
     // A gated warp runs on every frame the model trusts, because the mouse may still move before the GPU reaches it.
     // Otherwise the turn is known now, and a frame without one is left as it was drawn.
-    const bool gated = lateCamera() && m_gate->isUsable();
+    const bool gated = lateCamera() && m_gate->canSchedule();
     double heading = debugHeading;
     double pitch = debugPitch;
     if (!gated) {
@@ -1278,7 +1336,11 @@ namespace dxvk {
     const Matrix4d& renderedWorldToView = camera.getWorldToView();
     const Matrix4d& viewToClip = camera.getViewToProjection();
 
-    NGXLatewarpContext::Inputs inputs;
+    Warp warp;
+    warp.showsUnrendered = showsUnrendered;
+    warp.overlays = std::move(overlays);
+    warp.job.reflexFrameId = reflexFrameId;
+    auto& inputs = warp.inputs;
     inputs.hudlessColor = m_hudless.view;
     inputs.backbuffer = composesOverlays ? m_hudless.view : m_backbufferCopy.view;
     inputs.uiColorAlpha = m_uiColorAlpha.view;
@@ -1300,7 +1362,6 @@ namespace dxvk {
 
     // The runtime reads the turn from a matrix buffer as the GPU runs the warp.
     // The gate thread writes a gated warp's turn there. Any other turn is known now, and its write is recorded ahead of the warp.
-    Rc<DxvkBuffer> turnMatrices;
     if (gated) {
       // The frame so far goes to the GPU and tells the gate thread when it is done.
       // The warp waits for the gate thread, which writes the camera into the matrix buffer as late as it can.
@@ -1309,7 +1370,7 @@ namespace dxvk {
       ctx->flushCommandList();
       ctx->getCommandList()->addWaitSemaphore(m_gate->gateSemaphore(), value);
 
-      RtxFrameWarpGate::Job job;
+      auto& job = warp.job;
       job.value = value;
       job.matrixBuffer = m_gate->matrixBuffer(value);
       job.worldToView = renderedWorldToView;
@@ -1322,15 +1383,8 @@ namespace dxvk {
       job.debugHeading = debugHeading;
       job.debugPitch = debugPitch;
       job.logTurn = logsFrames;
-      job.reflexFrameId = reflexFrameId;
-      turnMatrices = job.matrixBuffer;
       inputs.matrixBuffer = job.matrixBuffer;
-      m_gate->push(std::move(job));
-
-      // The gate thread's write happens on the host, after this command buffer was submitted.
-      barriers.accessMemory(VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
-                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
-      ctx->getCommandList()->trackResource<DxvkAccess::Read>(inputs.matrixBuffer);
+      m_gate->push(job);
     } else {
       if (m_recordedMatrices == nullptr) {
         DxvkBufferCreateInfo info = {};
@@ -1346,7 +1400,7 @@ namespace dxvk {
 
       const Matrix4d targetWorldToView =
         frameWarp::turnedWorldToView(renderedWorldToView, camera.getViewToWorld(), camera.isLHS(), axes.up, heading, pitch);
-      turnMatrices = m_recordedMatrices;
+      const auto& turnMatrices = m_recordedMatrices;
       publishCameras(frameWarp::makeCameraData(renderedWorldToView, targetWorldToView, viewToClip), turnMatrices, ctx);
 
       // The runtime takes the buffer's address from its handle.
@@ -1362,6 +1416,96 @@ namespace dxvk {
         inputs.renderedWorldToView = renderedWorldToViewData;
         inputs.renderedViewToClip = viewToClipData;
       }
+    }
+
+    if (!evaluate(ctx, barriers, warp)) {
+      return;
+    }
+
+    {
+      ScopedGpuProfileZone(ctx, "Frame Warp Output");
+      copyWholeImage(ctx, backbufferImage, m_output.image);
+    }
+
+    // Reuse only the gated path. The recorded path can point at matrices on this stack.
+    const auto& latest = mouseReads.latest;
+    if (cameraUpdatesPerFrame() > 1 && gated && turnsWithMouse && !scene.cameraCut && !showsUnrendered && latest.counted &&
+        latest.ticks > mouseReads.previous.ticks && mouseReads.previous.ticks > 0 && turn.read.ticks > 0) {
+      warp.job.latestRead = latest.ticks;
+      warp.job.updateCount = std::clamp(cameraUpdatesPerFrame(), 1, 4);
+      warp.job.repeatIntervalMs = ticksToMs(latest.ticks - mouseReads.previous.ticks);
+      m_repeat = std::make_unique<Warp>(std::move(warp));
+    }
+
+    // The ages describe the mouse, so they are left as they stand while the warp is not following it.
+    if (gated && followMouse()) {
+      m_statFrameAgeMs = m_gate->frameAgeMs();
+      m_statWarpAgeMs = m_gate->warpAgeMs();
+      m_statWarpAgeMeasured = true;
+    }
+
+    m_lateWarpedFrames[reflexFrameId % m_lateWarpedFrames.size()] = reflexFrameId;
+    m_warpCount++;
+    m_status = gated ? "Active, reading the mouse at the GPU" : "Active";
+  }
+
+  bool RtxFrameWarp::hasRepeatInterval() {
+    const MouseReads reads = getReportedMouseReads();
+    const double intervalMs = ticksToMs(reads.latest.ticks - reads.previous.ticks);
+    return reads.latest.counted && reads.previous.ticks > 0 &&
+           frameWarp::repeatDelayMs(intervalMs, ticksToMs(qpcNow() - reads.latest.ticks), 1, cameraUpdatesPerFrame()) >= 3.0;
+  }
+
+  bool RtxFrameWarp::canRepeat(uint64_t reflexFrameId) const {
+    if (m_repeat == nullptr || m_repeat->job.reflexFrameId != reflexFrameId || !m_gate->canSchedule()) {
+      return false;
+    }
+    const auto& job = m_repeat->job;
+    const double ageMs = ticksToMs(qpcNow() - job.latestRead);
+    return frameWarp::repeatDelayMs(job.repeatIntervalMs, ageMs, job.updateIndex + 1, job.updateCount) >= 3.0;
+  }
+
+  void RtxFrameWarp::discardRepeats() {
+    m_repeat.reset();
+  }
+
+  Rc<DxvkImageView> RtxFrameWarp::repeat(DxvkContext* ctx) {
+    ScopedCpuProfileZone();
+    auto& job = m_repeat->job;
+    job.updateIndex++;
+    job.value = m_gate->nextValue();
+    job.matrixBuffer = m_gate->matrixBuffer(job.value);
+    m_repeat->inputs.matrixBuffer = job.matrixBuffer;
+    ctx->getCommandList()->addWaitSemaphore(m_gate->gateSemaphore(), job.value);
+    m_gate->push(job);
+
+    // This is the first work in a fresh present command list. The original inputs are still intact.
+    DxvkBarrierSet barriers(DxvkCmdBuffer::ExecBuffer);
+    const bool success = evaluate(ctx, barriers, *m_repeat);
+    if (!success || job.updateIndex + 1 == job.updateCount) {
+      m_repeat.reset();
+    }
+    if (!success) {
+      return nullptr;
+    }
+
+    // Both the SDR blit and the HDR encode sample the result in a fragment shader.
+    ctx->emitMemoryBarrier(0, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    m_repeatCount++;
+    return m_output.view;
+  }
+
+  bool RtxFrameWarp::evaluate(DxvkContext* ctx, DxvkBarrierSet& barriers, const Warp& warp) {
+    const auto& inputs = warp.inputs;
+    const uint64_t reflexFrameId = warp.job.reflexFrameId;
+    const bool gated = warp.job.value != 0;
+    const bool showsUnrendered = warp.showsUnrendered;
+    if (gated) {
+      // The gate thread can write after submission, before the semaphore releases the compute pass.
+      barriers.accessMemory(VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+      ctx->getCommandList()->trackResource<DxvkAccess::Read>(inputs.matrixBuffer);
     }
 
     // To show the unrendered areas, the runtime also warps the marker picture, as it warps the frame.
@@ -1393,8 +1537,12 @@ namespace dxvk {
       }
 
       const Rc<DxvkImage>& image = view->image();
+
+      // The last presentation could still be sampling the output or copying it back.
+      const VkPipelineStageFlags readers = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
       barriers.accessImage(image, view->imageSubresources(),
-                           image->info().layout, image->info().stages, image->info().access,
+                           image->info().layout, image->info().stages | readers,
+                           image->info().access | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                            image->info().layout, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
     }
     barriers.recordCommands(ctx->getCommandList());
@@ -1433,6 +1581,8 @@ namespace dxvk {
       barriers.accessImage(image, view->imageSubresources(),
                            image->info().layout, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                            image->info().layout, image->info().stages, image->info().access);
+      // NGX records the Vulkan view handles. Keep the views alive through GPU completion even across a resize.
+      ctx->getCommandList()->trackResource<DxvkAccess::None>(view);
       ctx->getCommandList()->trackResource<DxvkAccess::Read>(image);
     }
 
@@ -1445,6 +1595,7 @@ namespace dxvk {
       barriers.accessImage(image, view->imageSubresources(),
                            image->info().layout, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                            image->info().layout, image->info().stages, image->info().access);
+      ctx->getCommandList()->trackResource<DxvkAccess::None>(view);
       ctx->getCommandList()->trackResource<DxvkAccess::Write>(image);
     }
 
@@ -1458,7 +1609,7 @@ namespace dxvk {
 
     if (!evaluated) {
       m_status = "NGX failed to evaluate the feature";
-      return;
+      return false;
     }
 
     if (m_scalesHdr) {
@@ -1467,28 +1618,13 @@ namespace dxvk {
 
     if (showsUnrendered) {
       // The pass reads the turn the warp ran with from the buffer it was published to.
-      dispatchUnrendered(ctx, turnMatrices, inputs.noWarpMask, inputs.noWarpMaskExtent);
+      dispatchUnrendered(ctx, gated ? inputs.matrixBuffer : m_recordedMatrices, inputs.noWarpMask, inputs.noWarpMaskExtent);
     }
 
-    if (composesOverlays) {
-      dispatchOverlayCompose(ctx, overlays);
+    if (warp.overlays.overWhite != nullptr) {
+      dispatchOverlayCompose(ctx, warp.overlays);
     }
-
-    {
-      ScopedGpuProfileZone(ctx, "Frame Warp Output");
-      copyWholeImage(ctx, backbufferImage, m_output.image);
-    }
-
-    // The ages describe the mouse, so they are left as they stand while the warp is not following it.
-    if (gated && followMouse()) {
-      m_statFrameAgeMs = m_gate->frameAgeMs();
-      m_statWarpAgeMs = m_gate->warpAgeMs();
-      m_statWarpAgeMeasured = true;
-    }
-
-    m_lateWarpedFrames[reflexFrameId % m_lateWarpedFrames.size()] = reflexFrameId;
-    m_warpCount++;
-    m_status = gated ? "Active, reading the mouse at the GPU" : "Active";
+    return true;
   }
 
   void RtxFrameWarp::showImguiUserSettings() {
@@ -1527,6 +1663,7 @@ namespace dxvk {
       }
     }
 
+    RemixGui::SliderInt("Camera Updates per Frame (62 FPS)", &cameraUpdatesPerFrameObject(), 1, 4);
     RemixGui::Checkbox("Keep First Person Meshes Still", &maskFirstPersonObject());
     RemixGui::SliderFloat("Input Delay (ms)", &inputDelayMsObject(), 0.0f, 50.0f, "%.1f");
 

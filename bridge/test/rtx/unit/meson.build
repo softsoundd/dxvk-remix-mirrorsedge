@@ -26,6 +26,14 @@ frame_warp_mouse_exe = executable(
 test('frame_warp_mouse_' + name_suff, frame_warp_mouse_exe)
 tests += frame_warp_mouse_exe
 
+# Late Input Test
+late_input_exe = executable(
+    'test_late_input_' + name_suff,  files('test_late_input.cpp'),
+    include_directories : util_include_path,
+    win_subsystem : 'console')
+test('late_input_' + name_suff, late_input_exe)
+tests += late_input_exe
+
 # Remix API Serializing Test
 write_name = 'test_remix_api_write'
 write_exe = write_name + '_'  + name_suff

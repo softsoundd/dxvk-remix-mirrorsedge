@@ -238,7 +238,11 @@ namespace dxvk {
 
     void PresentImage(UINT PresentInterval);
     
-    void SubmitPresent(const vk::PresenterSync& Sync, uint32_t FrameId, uint32_t imageIndex);
+    // NV-DXVK start: Reflex Frame Warp
+    enum class PresentType { Game, VSyncRepeat, FrameWarpRepeat };
+    void SubmitPresent(const vk::PresenterSync& sync, uint32_t imageIndex, PresentType type);
+    bool PresentExtraWarp(const Rc<DxvkImageView>& backBuffer, VkRect2D srcRect, VkRect2D dstRect);
+    // NV-DXVK end
 
     void SynchronizePresent();
 

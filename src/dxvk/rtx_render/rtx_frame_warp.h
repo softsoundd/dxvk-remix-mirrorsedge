@@ -60,6 +60,7 @@ extern "C" REMIXAPI void REMIXAPI_CALL remixinternal_SetFrameWarpMouseTrack(PFN_
 namespace dxvk {
 
   class DxvkBarrierSet;
+  class DxvkContext;
   class NGXLatewarpContext;
   class RtxContext;
   class RtxFrameWarpGate;
@@ -135,6 +136,13 @@ namespace dxvk {
     void apply(RtxContext* ctx, DxvkBarrierSet& barriers, const Rc<DxvkImage>& backbufferImage, const MouseReads& mouseReads,
                uint64_t reflexFrameId);
 
+    // Check the game cadence before waiting for the first submission. Only after that wait
+    // can the presenter inspect the scene the CS thread prepared for this frame.
+    static bool hasRepeatInterval();
+    bool canRepeat(uint64_t reflexFrameId) const;
+    Rc<DxvkImageView> repeat(DxvkContext* ctx);
+    void discardRepeats();
+
     // Returns whether the warp turned the frame, whose present is then also marked as the late warp's for PC latency tools.
     // The submission thread calls this, which can be after the next frame's warp was recorded.
     bool isLateWarped(uint64_t reflexFrameId) const;
@@ -156,6 +164,9 @@ namespace dxvk {
                "Warps by mouse movement the game has not read yet. When disabled, only the debug yaw and pitch apply.");
     RTX_OPTION("rtx.frameWarp", bool, lateCamera, true,
                "Reads the mouse when the GPU reaches the warp, rather than when the frame is recorded. The wait is a fraction of a millisecond.");
+    RTX_OPTION_ARGS("rtx.frameWarp", int, cameraUpdatesPerFrame, 1,
+                    "Updates the camera up to this many times per game frame near 62 FPS. For extra updates, enable Read the Mouse at the GPU and turn off V-Sync, the DXVK frame limiter and present throttling. Extra updates use more GPU time and can widen the filled edges.",
+                    args.minValue = 1, args.maxValue = 4);
     RTX_OPTION_ARGS("rtx.frameWarp", float, inputDelayMs, 0.0f,
                     "Aims where the mouse was this many milliseconds ago. Higher values make a smaller warp and narrower edge artifacts, and the turn shows up later. At 0, the warp makes up the game's whole delay.",
                     args.minValue = 0.0f, args.maxValue = 50.0f);
@@ -175,7 +186,7 @@ namespace dxvk {
                     "Adds this many degrees of pitch, on top of the mouse.",
                     args.minValue = -45.0f, args.maxValue = 45.0f);
     RTX_OPTION("rtx.frameWarp", bool, debugShowUnrendered, false,
-               "White marks what a turn brings into view that the game never drew, and the dither beside it.");
+               "White marks what a turn brings into view that the game never drew, and the dither beside it. This diagnostic limits Frame Warp to one camera update per game frame.");
     RTX_OPTION_FLAG_ENV("rtx.frameWarp", bool, logFrames, false, RtxOptionFlags::NoSave, "RTX_FRAME_WARP_LOG_FRAMES",
                         "Writes mouse reports, each frame's reads, camera and turn to frame_warp.csv in the log folder. Times are QueryPerformanceCounter ticks.");
 
@@ -191,6 +202,9 @@ namespace dxvk {
     };
 
   private:
+    struct Warp;
+    bool evaluate(DxvkContext* ctx, DxvkBarrierSet& barriers, const Warp& warp);
+
     // Holds how old the camera is when the warp reads the mouse, in milliseconds, averaged over about half a second.
     // Without the warp, the frame shows the camera from the game's own read, and with it the camera from the warp's read.
     // See documentation/FrameWarp.md, "What to expect".
@@ -212,14 +226,14 @@ namespace dxvk {
     // Takes the overlays' response when the D3D9 layer handed one over for this frame, and null views otherwise.
     void dispatchUiAlpha(RtxContext* ctx, const OverlayResponse& overlays);
     // Puts the overlays back over the warped output, which the runtime turned without them.
-    void dispatchOverlayCompose(RtxContext* ctx, const OverlayResponse& overlays);
+    void dispatchOverlayCompose(DxvkContext* ctx, const OverlayResponse& overlays);
     // Multiplies the color of one of the warp's pictures by the scale, in place.
-    void dispatchScale(RtxContext* ctx, const Resources::Resource& image, float scale);
+    void dispatchScale(DxvkContext* ctx, const Resources::Resource& image, float scale);
     // Makes the marker pictures for rtx.frameWarp.debugShowUnrendered, once for each back buffer size.
     void ensureUnrenderedResources(RtxContext* ctx);
     // Paints white the areas of the warped frame that the game never drew, and the pixels the runtime filled in the warped marker.
     // matrices holds the frame's turn as the warp's matrix buffer does, and the mask is the warp's own, which may be null.
-    void dispatchUnrendered(RtxContext* ctx, const Rc<DxvkBuffer>& matrices,
+    void dispatchUnrendered(DxvkContext* ctx, const Rc<DxvkBuffer>& matrices,
                             const Rc<DxvkImageView>& noWarpMask, const VkExtent2D& noWarpMaskExtent);
     // Feeds the model the turn between the previous frame and this one, against the counts the game read in between.
     void updateMouseModel(const frameWarp::CameraAngles& angles, const MouseReads& mouseReads, bool cameraCut);
@@ -230,6 +244,8 @@ namespace dxvk {
     // Points to the process's mouse history once Frame Warp follows the mouse.
     RtxFrameWarpMouse* m_pMouse = nullptr;
     std::unique_ptr<RtxFrameWarpGate> m_gate;
+    std::unique_ptr<Warp> m_repeat;
+    std::atomic<uint64_t> m_repeatCount = { 0 };
     // Learns how the mouse turns the camera. See documentation/FrameWarp.md, "Following the mouse".
     std::unique_ptr<frameWarp::MouseModel> m_mouseModel;
     // Holds the reads of the frame the model saw last, which the next frame's counts are taken from.

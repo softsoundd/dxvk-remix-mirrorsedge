@@ -473,6 +473,7 @@ namespace dxvk {
       bool                          isRemixShader = false);
 // NV-DXVK end
     
+    // NV-DXVK start: Reflex and Frame Warp presentation
     /**
      * \brief Presents a swap chain image
      * 
@@ -486,15 +487,16 @@ namespace dxvk {
      * \param [in] cachedAcquiredImageIndex The acquired image index to use for presentation at the time of calling.
      * \param [in] presenter The presenter
      * \param [out] status Present status
-     * \param [in] swapchainImage DxvkImageView for the swapchain image being presented
+     * \param [in] frameWarpRepeat Presents another view of the same game frame.
      */
     void presentImage(
       std::uint64_t                   cachedReflexFrameId,
       bool                            insertReflexPresentMarkers,
       std::uint32_t                   cachedAcquiredImageIndex,
       const Rc<vk::Presenter>&        presenter,
-            DxvkSubmitStatus*         status
-            );
+            DxvkSubmitStatus*         status,
+            bool                      frameWarpRepeat = false);
+    // NV-DXVK end
 
     void incrementPresentCount();
 

@@ -101,6 +101,9 @@ namespace dxvk {
      * \param [in] surfaceSize Image size, in pixels
      */
     void render(const Rc<DxvkContext>&  ctx,  VkExtent2D surfaceSize);
+
+    // Draws the same UI on additional presentations without processing input again.
+    void redraw(const Rc<DxvkContext>& ctx, VkExtent2D surfaceSize);
     
     static bool checkHotkeyState(const VirtualKeys& virtKeys, const bool allowContinuousPress = false);
     // Shows a message in the HUD for a few seconds. A message with the same text replaces the earlier one.

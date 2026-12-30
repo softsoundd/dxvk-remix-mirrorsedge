@@ -1190,7 +1190,11 @@ namespace dxvk {
 
   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
     ScopedCpuProfileZone();
-    m_parent->Flush();
+    // NV-DXVK start: EndFrame already flushed unless more work arrived during swap chain setup.
+    if (m_parent->GetCurrentSequenceNumber() != m_parent->m_flushSeqNum) {
+      m_parent->Flush();
+    }
+    // NV-DXVK end
 
     // NV-DXVK start: Reflex integration
     auto& reflex = m_device->getCommon()->metaReflex();
@@ -1365,7 +1369,22 @@ namespace dxvk {
       if (i + 1 >= SyncInterval)
         m_context->signal(m_frameLatencySignal, m_frameId);
 
-      SubmitPresent(sync, i, imageIndex);
+      // NV-DXVK start: Reflex Frame Warp
+      SubmitPresent(sync, imageIndex, i ? PresentType::VSyncRepeat : PresentType::Game);
+
+      if (!SyncInterval && RtxFrameWarp::cameraUpdatesPerFrame() > 1 && RtxFrameWarp::lateCamera() && RtxFrameWarp::enable() &&
+          m_presenter != nullptr && info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR && !presenter->hasFrameRateLimit() &&
+          !RtxOptions::enablePresentThrottle() && !RtxFrameWarp::debugShowUnrendered() &&
+          !RtxNgxPassthrough::debugVisualization() && !m_device->getCommon()->metaHdrAnalysis().enabled() &&
+          RtxFrameWarp::hasRepeatInterval()) {
+        const int updates = std::clamp(RtxFrameWarp::cameraUpdatesPerFrame(), 1, 4);
+        for (int update = 1; update < updates; update++) {
+          if (!PresentExtraWarp(swapImageView, srcRect, dstRect)) {
+            break;
+          }
+        }
+      }
+      // NV-DXVK end
 
       // NV-DXVK start: surfaces without a swap chain
       presented = true;
@@ -1423,7 +1442,65 @@ namespace dxvk {
   }
 
 
-  void D3D9SwapChainEx::SubmitPresent(const vk::PresenterSync& Sync, uint32_t FrameId, uint32_t imageIndex) {
+  // NV-DXVK start: Reflex Frame Warp
+  bool D3D9SwapChainEx::PresentExtraWarp(const Rc<DxvkImageView>& backBuffer, VkRect2D srcRect, VkRect2D dstRect) {
+    ScopedCpuProfileZone();
+
+    auto& warp = m_device->getCommon()->metaFrameWarp();
+    const uint64_t reflexFrameId = m_parent->m_rtx.GetReflexFrameId();
+
+    // Avoid a submission wait while the model is still learning how the mouse turns the camera.
+    if (!reflexFrameId || !warp.isLateWarped(reflexFrameId - 1)) {
+      return false;
+    }
+
+    // The submission thread pre-acquires the next image. Its status also publishes this frame's warp inputs.
+    RtxGpuPassTimer* passTimer = RtxGpuPassTimer::isEnabled() ? &m_device->getCommon()->metaGpuPassTimer() : nullptr;
+    {
+      RtxGpuPassTimer::CpuScope prevPresentWaitScope(passTimer, RtxGpuPassTimer::CpuCounter::AppPrevPresentWait);
+      if (m_device->waitForSubmission(&m_presentStatus) != VK_SUCCESS) {
+        return false;
+      }
+    }
+    if (!warp.canRepeat(reflexFrameId)) {
+      return false;
+    }
+
+    vk::PresenterSync sync;
+    uint32_t imageIndex = 0;
+    {
+      RtxGpuPassTimer::CpuScope acquireWaitScope(passTimer, RtxGpuPassTimer::CpuCounter::AppAcquireWait);
+      const VkResult status = m_presenter->acquireNextImage(sync, imageIndex);
+      if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR) {
+        m_presentStatus.result = status;
+        return false;
+      }
+    }
+
+    // Once acquired, the image must be presented even if NGX fails. The back buffer still holds the first view.
+    m_context->beginRecording(m_device->createCommandList());
+    const auto output = warp.repeat(m_context.ptr());
+    const auto& source = output != nullptr ? output : backBuffer;
+    const auto& target = m_imageViews.at(imageIndex);
+    auto& hdr = m_device->getCommon()->metaHdr();
+    if (hdr.isOutputHdr()) {
+      // The first present already drew the HUD and Remix menu into the HDR overlay.
+      hdr.encode(m_context.ptr(), target, dstRect, source, srcRect, true);
+    } else {
+      m_blitter->presentImage(m_context.ptr(), target, dstRect, source, srcRect);
+      const auto info = m_presenter->info();
+      if (m_hud != nullptr) {
+        m_hud->render(m_context, info.format, info.imageExtent);
+      }
+      m_device->getCommon()->getImgui().redraw(m_context, info.imageExtent);
+    }
+
+    SubmitPresent(sync, imageIndex, PresentType::FrameWarpRepeat);
+    return output != nullptr;
+  }
+
+  void D3D9SwapChainEx::SubmitPresent(const vk::PresenterSync& sync, uint32_t imageIndex, PresentType type) {
+  // NV-DXVK end
     ScopedCpuProfileZone();
 
     // NV-DXVK start: Reflex integration
@@ -1437,10 +1514,12 @@ namespace dxvk {
     m_presentStatus.result = VK_NOT_READY;
 
     m_parent->EmitCs([this,
+      // NV-DXVK start: Reflex Frame Warp
+      type,
       cReflexFrameId = currentReflexFrameId,
       cAcquiredImageIndex = imageIndex,
-      cFrameId     = FrameId,
-      cSync        = Sync,
+      cSync        = sync,
+      // NV-DXVK end
       cHud         = m_hud,
       cCommandList = m_context->endRecording()
     ] (DxvkContext* ctx) {
@@ -1450,7 +1529,7 @@ namespace dxvk {
         cSync.acquire, cSync.present);
       
       // NV-DXVK start: DLFG integration
-      if (cHud != nullptr && !cFrameId) {
+      if (cHud != nullptr && type == PresentType::Game) {
         if (m_dlfgPresenter != nullptr) {
           cHud->update(m_dlfgPresenter->getPresentFrameCount());
         } else if (m_fsrfgPresenter != nullptr) {
@@ -1466,7 +1545,8 @@ namespace dxvk {
       // (unless the workaround is enabled as this requires that the Present markers stay where they usually are).
       const bool insertReflexPresentMarkers = !m_context->isDLFGEnabled() || (__DLFG_REFLEX_WORKAROUND != 0);
 
-      m_device->presentImage(cReflexFrameId, insertReflexPresentMarkers, cAcquiredImageIndex, GetPresenter(), &m_presentStatus);
+      m_device->presentImage(cReflexFrameId, insertReflexPresentMarkers, cAcquiredImageIndex, GetPresenter(), &m_presentStatus,
+                             type == PresentType::FrameWarpRepeat);
       // NV-DXVK end
     });
 

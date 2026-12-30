@@ -58,6 +58,9 @@ namespace dxvk {
     // (namely the DLFG Presenter) will insert their own Reflex markers due to having more complex
     // requirements.
     bool                insertReflexPresentMarkers;
+    // NV-DXVK start: Reflex Frame Warp
+    bool                frameWarpRepeat = false;
+    // NV-DXVK end
     // Represents the acquired presenter image index at the time of image presentation for usage in presentation submission.
     uint32_t            cachedAcquiredImageIndex;
   };

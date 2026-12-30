@@ -1300,6 +1300,9 @@ namespace dxvk {
         static_cast<RtxContext*>(ctx)->injectRTX(cReflexFrameId);
       }
     });
+
+    // Let the CS thread record the upscaler while the game submits postprocessing and UI draws.
+    m_parent->FlushCsChunk();
   }
 
   D3D9Rtx::NgxCameraCtabRegs D3D9Rtx::scanNgxCameraCtabRegs(const std::vector<uint8_t>& bytecode) const {
@@ -8701,8 +8704,8 @@ namespace dxvk {
       });
     }
 
-    // Wait for injectRTX to finish upscaling the backbuffer before the external presenter
-    // (or deferred UI replay) touches it on the same thread.
+    // Queue the end-of-frame work before the presenter uses the back buffer.
+    // Flush dispatches the commands to the CS thread without waiting for GPU completion.
     if (callInjectRtx) {
       m_parent->Flush();
     }

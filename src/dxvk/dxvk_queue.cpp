@@ -245,10 +245,12 @@ namespace dxvk {
           m_lastPresenter = entry.present.presenter;
 
           // NV-DXVK start: Reflex and Frame Warp present start
-          const auto insertReflexPresentMarkers = entry.present.insertReflexPresentMarkers;
+          const bool gamePresent = !entry.present.frameWarpRepeat;
+          const bool insertReflexPresentMarkers = gamePresent && entry.present.insertReflexPresentMarkers;
           const auto cachedReflexFrameId = entry.present.cachedReflexFrameId;
-          // A frame that Frame Warp turned has no separate late warp present, so its own present is marked as the late warp's.
-          const bool lateWarped = m_device->getCommon()->metaFrameWarp().isLateWarped(cachedReflexFrameId);
+
+          // Each Reflex frame ID gets one pair of late warp present markers.
+          const bool lateWarped = gamePresent && m_device->getCommon()->metaFrameWarp().isLateWarped(cachedReflexFrameId);
 
           // Note: Only insert Reflex Present markers around the Presenter's present call if requested.
           if (insertReflexPresentMarkers) {
@@ -265,7 +267,9 @@ namespace dxvk {
           // NV-DXVK end
 
           // NV-DXVK start: AMD Radeon Anti-Lag 2
-          m_device->getCommon()->metaAntiLag().markPresent(cachedReflexFrameId);
+          if (gamePresent) {
+            m_device->getCommon()->metaAntiLag().markPresent(cachedReflexFrameId);
+          }
           // NV-DXVK end
 
           // m_device->vkd()->vkQueueWaitIdle(m_device->queues().graphics.queueHandle);

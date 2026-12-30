@@ -2500,7 +2500,19 @@ namespace dxvk {
 
     update(ctx);
 
-    ImGui_ImplDxvk::RenderDrawData(ImGui::GetDrawData(), ctx.ptr(), surfaceSize.width, surfaceSize.height);
+    redraw(ctx, surfaceSize);
+  }
+
+  void ImGUI::redraw(const Rc<DxvkContext>& ctx, VkExtent2D surfaceSize) {
+    if (!m_init || m_gameHwnd != ctx->getCommonObjects()->getLastKnownWindowHandle()) {
+      return;
+    }
+
+    ImGui::SetCurrentContext(m_context);
+    ImDrawData* pDrawData = ImGui::GetDrawData();
+    if (pDrawData != nullptr && pDrawData->CmdListsCount) {
+      ImGui_ImplDxvk::RenderDrawData(pDrawData, ctx.ptr(), surfaceSize.width, surfaceSize.height);
+    }
   }
 
   // The rightwards arrow's width, side bearing and head size are fractions of the font size, tuned against NVIDIA Sans.
