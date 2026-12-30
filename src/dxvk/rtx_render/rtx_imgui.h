@@ -413,6 +413,9 @@ namespace RemixGui {
       // Remove the corresponding elements in containers
       m_comboEntries.erase(m_comboEntries.begin() + comboIdx);
       m_keyToComboIdx.erase(it);
+      for (int i = comboIdx; i < static_cast<int>(m_comboEntries.size()); ++i) {
+        m_keyToComboIdx[m_comboEntries[i].key] = i;
+      }
     }
 
     void addComboEntry(const ComboEntry& comboEntry) {

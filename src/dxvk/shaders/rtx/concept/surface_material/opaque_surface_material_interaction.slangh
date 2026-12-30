@@ -809,11 +809,20 @@ void overrideMaterialInteractionForEye(
 
 // rtx.enableAlphaBlendDissolve Helper Functions
 
+#if defined(ENABLE_RESTIR_PT) && ENABLE_RESTIR_PT
+// Additional paths and reused paths have their own sampling streams.
+static RNG ptDissolveRng;
+#endif
+
 // Creates the random number generator of rtx.enableAlphaBlendDissolve. One blue-noise value per pixel and frame is shared by
 // every layer and pass at this dispatch index, so a surface, and every part of a replacement, fades as a whole.
 RNG createAlphaBlendDissolveRNG()
 {
+#if defined(ENABLE_RESTIR_PT) && ENABLE_RESTIR_PT
+  return ptDissolveRng;
+#else
   return createRNGAnywhere(cb.frameIdx, 1033);
+#endif
 }
 
 // Returns the noise that AlphaBlendDissolvePattern::SpatialNoise compares against the game's fade at a world space position.

@@ -329,9 +329,9 @@ namespace dxvk {
       return false;
     }
 
-    // ReSTIR GI would have to apply bsdfFactor2.x to inactive pixels as well, which the sparse path does not do.
-    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
-      ONCE(Logger::warn("[RTX Sparse Rendering] ReSTIR GI indirect illumination is not supported with sparse rendering; sparse rendering will not run. "
+    // ReSTIR GI needs BSDF factors for inactive pixels. ReSTIR PT pairs pixels on a dense grid.
+    if (RtxOptions::useReSTIRGI() || RtxOptions::useReSTIRPT()) {
+      ONCE(Logger::warn("[RTX Sparse Rendering] ReSTIR GI and ReSTIR PT require dense rendering. "
                         "It will resume automatically when another indirect illumination mode is selected."));
       return false;
     }
@@ -1121,7 +1121,7 @@ namespace dxvk {
     if (!RtxOptions::isRayReconstructionEnabled()) {
       return false;
     }
-    if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
+    if (RtxOptions::useReSTIRGI() || RtxOptions::useReSTIRPT()) {
       return false;
     }
     return true;

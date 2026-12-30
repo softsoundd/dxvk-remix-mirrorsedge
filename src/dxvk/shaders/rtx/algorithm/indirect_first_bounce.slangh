@@ -1,0 +1,140 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/algorithm/integrator.slangh"
+#ifdef RESTIR_PT_REPLAY
+#include "rtx/pass/restir_pt/reconnect.slangh"
+#endif
+
+float calculateRussianRouletteOnFirstBounce(
+  inout RNG randomState,
+  inout vec3 throughput,
+  inout float firstSampledSolidAnglePdf)
+{
+  // Both caches need the first indirect hit for training and lookup.
+  if (!(cb.enableRussianRoulette && cb.pathMinBounces == 0) || cb.enableNrc || cb.enableSharc)
+  {
+    return 1.0f;
+  }
+
+  const float continueProbability = calculateBlueNoisePassProbability(
+    clamp(calcBt709Luminance(throughput),
+          cb.russianRoulette1stBounceMinContinueProbability,
+          cb.russianRoulette1stBounceMaxContinueProbability));
+#ifdef RESTIR_PT_REPLAY
+  // The donor already survived roulette. Only the sampling density needs the factor on replay.
+  firstSampledSolidAnglePdf *= continueProbability;
+#else
+  const float continueSample = getNextSampleBlueNoise(randomState);
+
+  // Zero survival must terminate even when the sample is exactly zero.
+  if (continueProbability <= continueSample)
+  {
+    throughput = 0.0f;
+  }
+  else
+  {
+    throughput *= 1.0f / continueProbability;
+    firstSampledSolidAnglePdf *= continueProbability;
+  }
+#endif
+  return continueProbability;
+}
+
+// The direct pass and PT replay must consume the same sequence of random draws.
+void sampleIndirectRayForFirstBounce(
+  u16vec2 pixelCoordinate,
+  uint sampleFrame,
+#if defined(ENABLE_RESTIR_PT) && ENABLE_RESTIR_PT
+  uint blueNoiseMask,
+#endif
+#ifdef RESTIR_PT_REPLAY
+  PTReservoir source,
+#endif
+  Ray primaryRay,
+  float integrationSurfacePdf,
+  MinimalRayInteraction primaryMinimalRayInteraction,
+  MinimalSurfaceInteraction primaryMinimalSurfaceInteraction,
+  PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction,
+  bool disableThinOpaque,
+  inout uint mediumMaterialIndex,
+  inout bool insideMedium,
+  out bool mediumChanged,
+  out Ray sampledRay,
+  out vec3 throughput,
+  out float perceptualRoughness,
+  out uint8_t firstRayPathSampledLobe,
+  out float firstSampledLobePdf,
+  out float firstSampledSolidAnglePdf,
+  out bool firstSampledLobeIsSpecular,
+  out float firstBounceSurvival)
+{
+  RNG randomState = createRNG(pixelCoordinate, sampleFrame,
+    PathState::calculateRNGOffsetOnFirstBounce(kRNGOffsetSampleFirstBounceDirection));
+#if defined(ENABLE_RESTIR_PT) && ENABLE_RESTIR_PT
+  randomState.blueNoiseMask = blueNoiseMask;
+#endif
+
+  PolymorphicSurfaceMaterialInteraction indirectSurfaceMaterialInteraction =
+    disableThinOpaque
+      ? polymorphicSurfaceMaterialInteractionWithoutThinOpaque(primaryPolymorphicSurfaceMaterialInteraction)
+      : primaryPolymorphicSurfaceMaterialInteraction;
+
+  perceptualRoughness = 0;
+
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    perceptualRoughness = roughnessToPerceptualRoughness(
+      opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction).isotropicRoughness);
+  }
+
+  // Compensate for the G-buffer's stochastic choice of integration surface during PSR.
+  throughput = 1.0f / integrationSurfacePdf;
+
+  const bool oldInsideMedium = insideMedium;
+
+  // An invalid direction sets throughput to zero and terminates the indirect path.
+  sampledRay = sampleDirection(randomState, insideMedium, throughput,
+                               primaryRay, primaryMinimalRayInteraction, primaryMinimalSurfaceInteraction,
+                               indirectSurfaceMaterialInteraction,
+                               firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf,
+                               true);
+
+#ifdef RESTIR_PT_REPLAY
+  ptRedirect(source, 1u, indirectSurfaceMaterialInteraction, primaryMinimalRayInteraction,
+    firstRayPathSampledLobe, firstSampledLobePdf, integrationSurfacePdf,
+    sampledRay, firstSampledSolidAnglePdf, throughput);
+#endif
+
+  mediumChanged = evalMediumChange(oldInsideMedium, insideMedium, indirectSurfaceMaterialInteraction, mediumMaterialIndex);
+
+  firstSampledLobeIsSpecular = true;
+
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(indirectSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+  {
+    // Denoise opacity transmission on opaque surfaces as a reflection.
+    firstSampledLobeIsSpecular = firstRayPathSampledLobe != opaqueLobeTypeDiffuseReflection;
+  }
+
+  firstBounceSurvival = calculateRussianRouletteOnFirstBounce(randomState, throughput, firstSampledSolidAnglePdf);
+}

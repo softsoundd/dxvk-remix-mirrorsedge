@@ -39,6 +39,7 @@
 #include "rtx/algorithm/cloud_lighting_helpers.slangh"
 #include "rtx/pass/sparse_rendering/sparse_rendering.slangh"
 #include "integrator.slangh"
+#include "rtx/algorithm/indirect_first_bounce.slangh"
 
 // From 'Predictable and Targeted Softening of the Shadow Terminator'.
 // Returns a [0,1] weight to smooth the shadow terminator on the diffuse lobe.
@@ -276,132 +277,6 @@ void evalNEEPrimary(
   illuminance = isValidLightSample ? calcBt709Luminance(commonLightThroughput * lightSample.radiance) : 0.0f;
 }
 
-void calculateRussianRouletteOnFirstBounce(
-  inout RNG randomState,
-  inout vec3 throughput,
-  inout float firstSampledSolidAnglePdf)
-{
-  if (!(cb.enableRussianRoulette && cb.pathMinBounces == 0) ||
-    // Unbiased NRC training paths don't use RR, but for sake of simplicity
-    // and not having to specialize direct pass we disable RR for all NRC training and query paths.
-    // Also NRC paths should be shorter and it results in better IQ if they end up in the cache 
-    // rather than being terminated at bounce 0
-      cb.enableNrc ||
-    // Same for SHaRC paths, they are not RR'd at bounce 0
-      cb.enableSharc)
-  {
-    return;
-  }
-
-  // Russian Roulette
-  // Note: This logic will conditionally terminate paths based on the effective throughput, allowing for
-  // paths which contribute little to the final image to be shorter while paths which are more important
-  // are allowed to be longer.
-
-  const float continueProbability = calculateBlueNoisePassProbability(
-    clamp(calcBt709Luminance(throughput),
-          cb.russianRoulette1stBounceMinContinueProbability,
-          cb.russianRoulette1stBounceMaxContinueProbability));
-  const float continueSample = getNextSampleBlueNoise(randomState);
-  
-  // Note: <= used to ensure path never continues if the probability is 0 (and to avoid NaNs in the
-  // throughput when the probability is divided into it).
-  const bool terminate = continueProbability <= continueSample;
-
-  if (terminate)
-  {
-    // Denote discarded paths with 0 throughput
-    throughput = 0;
-  }
-  else
-  {
-    // Note: Factor the probability of continuing the path into the throughput. This causes odd brightness
-    // in denoising when the continue probability is very low, but this math has been validated to be
-    // correct as far as I can tell.
-    throughput *= 1.0f / continueProbability;
-
-    // Multiply RR probability into the first sampled solid angle pdf as well so that RR probability carries
-    // over into calculateReSTIRGIRadianceFactor() in indirect pass
-    firstSampledSolidAnglePdf *= continueProbability;
-  }
-}
-
-// Samples an indirect ray at ray path's first bounce
-void sampleIndirectRayForFirstBounce(
-  u16vec2 pixelCoordinate,
-  Ray primaryRay,
-  float integrationSurfacePdf,
-  MinimalRayInteraction primaryMinimalRayInteraction, 
-  MinimalSurfaceInteraction primaryMinimalSurfaceInteraction,
-  PolymorphicSurfaceMaterialInteraction primaryPolymorphicSurfaceMaterialInteraction,
-  bool disableThinOpaque,
-  inout uint mediumMaterialIndex,
-  inout bool insideMedium,
-  out bool mediumChanged,
-  out Ray sampledRay,
-  out vec3 throughput,
-  out float perceptualRoughness,
-  out uint8_t firstRayPathSampledLobe,
-  out float firstSampledLobePdf,
-  out float firstSampledSolidAnglePdf,
-  out bool firstSampledLobeIsSpecular)
-{
-  // Construct RNG as it is not carried in the path state
-  RNG randomState = createRNG(pixelCoordinate, cb.frameIdx, PathState::calculateRNGOffsetOnFirstBounce(kRNGOffsetSampleFirstBounceDirection));
-
-  PolymorphicSurfaceMaterialInteraction indirectSurfaceMaterialInteraction =
-    disableThinOpaque
-      ? polymorphicSurfaceMaterialInteractionWithoutThinOpaque(primaryPolymorphicSurfaceMaterialInteraction)
-      : primaryPolymorphicSurfaceMaterialInteraction;
-
-  // Note: Set the perceptual roughness only in the case of a material actually having roughness 
-  // (which for now is only opaque, but may change in the future).
-  perceptualRoughness = 0;
-
-  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(primaryPolymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
-  {
-    perceptualRoughness = roughnessToPerceptualRoughness(
-      opaqueSurfaceMaterialInteractionCreate(primaryPolymorphicSurfaceMaterialInteraction).isotropicRoughness);
-  }
-
-  // Note: Throughput starts off by dividing by the PDF for the integration surface from the g-buffer pass.
-  // This is done to account for PSR-related decisions into the throughput so that the integration output (which is
-  // stochastic, unlike the emissive outputs from the g-buffer pass) will not lose energy.
-  throughput = 1.0f / integrationSurfacePdf;
-
-  const bool oldInsideMedium = insideMedium;
-  
-  // Sample a new direction
-  // Note: If this sample is invalid the throughput and solid angle pdf will be set to 0. Since this throughput is written right out
-  // into the throughput sent to the indirect integration pass though, no check needs to exist to handle this, as it will indicate that
-  // the path should terminate properly. This is in contrast to the indirect pass where the throughput from sampling a direction is not
-  // immediately accumulated into the path's throughput and requires more careful handling, especially since russian roulette plays more
-  // a role in setting the continuation flag there, whereas here it just modifies the throughput. This is because russian roulette may
-  // not be throughput based or may clamp the minimum probability like it does here in the direct integrator, so care must be taken to
-  // not have this dispatch rays on otherwise invalid direction samples.
-  sampledRay = sampleDirection(randomState, insideMedium, throughput,
-                               primaryRay, primaryMinimalRayInteraction, primaryMinimalSurfaceInteraction,
-                               indirectSurfaceMaterialInteraction,
-                               firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf,
-                               true);
-
-  // Set the material medium index if a medium was entered or exited
-  mediumChanged = evalMediumChange(oldInsideMedium, insideMedium, indirectSurfaceMaterialInteraction, mediumMaterialIndex);
-  
-  // Set the first sampled lobe type
-
-  firstSampledLobeIsSpecular = true;
-
-  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(indirectSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
-  {
-    // Note: Opacity on opaque objects treated as a specular lobe as it should be filtered like a reflection (not blurred).
-    firstSampledLobeIsSpecular = firstRayPathSampledLobe != opaqueLobeTypeDiffuseReflection;
-  }
-
-  // Apply Russian Roulette prior to checking this ray path being valid to integrate
-  calculateRussianRouletteOnFirstBounce(randomState, throughput, firstSampledSolidAnglePdf);
-}
-
 void sampleAndStoreIndirectRayPathSample(
   u16vec2 pixelCoordinate,
   uvec2 compactedCoordinate,
@@ -424,19 +299,21 @@ void sampleAndStoreIndirectRayPathSample(
   float firstSampledSolidAnglePdf;
   float firstSampledLobePdf;
   bool firstSampledLobeIsSpecular;
+  float firstBounceSurvival;
 
   // SHaRC and NRC primary-query paths share this sample, so it must retain the full training BSDF.
   bool disableThinOpaque = cb.sssArgs.disableThinOpaqueInSecondaryRays && !cb.enableSharc && !cb.nrcArgs.queryForThinOpaquePrimaryView;
 
   // Sample an indirect ray
-  sampleIndirectRayForFirstBounce(pixelCoordinate, primaryRay, integrationSurfacePdf,
+  sampleIndirectRayForFirstBounce(pixelCoordinate, cb.frameIdx, primaryRay, integrationSurfacePdf,
                                   primaryMinimalRayInteraction, 
                                   primarySurfaceInteraction,
                                   primaryPolymorphicSurfaceMaterialInteraction,
                                   disableThinOpaque,
                                   mediumMaterialIndex, insideMedium, 
                                   mediumChanged, sampledRay, throughput, perceptualRoughness, 
-                                  firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular);
+                                  firstRayPathSampledLobe, firstSampledLobePdf, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular,
+                                  firstBounceSurvival);
 
   // Serialize out the Medium Material Index if it changed
   if (mediumChanged)
@@ -472,7 +349,9 @@ void sampleAndStoreIndirectRayPathSample(
     totalPdf = NEECacheUtils.calculateBSDFSampleTotalPDF(opaqueSurfaceMaterialInteraction, primaryMinimalRayInteraction.viewDirection, sampledRay.direction, firstSampledSolidAnglePdf, firstSampledLobeIsSpecular);
   }
   
-  NeeCacheThreadTask[compactedCoordinate] = asuint(vec2(totalPdf, 0));
+  // The second component is free between direct and indirect integration.
+  // PT needs the exact first-bounce survival probability before PDF packing.
+  NeeCacheThreadTask[compactedCoordinate] = asuint(vec2(totalPdf, firstBounceSurvival));
 
   // Store the Geometry Flags with the new path information if it changed
   if (insideMedium != geometryFlags.insideMedium || firstSampledLobeIsSpecular != geometryFlags.firstSampledLobeIsSpecular)

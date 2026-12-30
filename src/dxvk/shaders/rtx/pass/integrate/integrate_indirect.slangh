@@ -202,6 +202,22 @@ void integrate_indirect_pass(uvec2 threadIndex)
   }
 #endif
 
+#if ENABLE_RESTIR_PT
+  // The first draw has already cleared the reservoir for misses and ineligible surfaces.
+  if (ptArgs.extraSamples)
+  {
+    gbufferPixelCoordinate = loadLocalPixelCoordinate(
+      ActiveLocalPixelCoords, gbufferPixelCoordinate, cb.sparseRenderingArgs);
+    ptAddPaths(gbufferPixelCoordinate, geometryFlagsReadFromGBuffer(ivec2(compactedCoordinate), SharedFlags));
+    return;
+  }
+
+  if (cb.debugView == DEBUG_VIEW_RESTIR_PT_EMISSION)
+  {
+    storeInDebugView(gbufferPixelCoordinate, float3(0.0f));
+  }
+#endif
+
   // Deserialize flags
 
   const GeometryFlags geometryFlags = geometryFlagsReadFromGBuffer(ivec2(compactedCoordinate), SharedFlags);
@@ -231,6 +247,9 @@ void integrate_indirect_pass(uvec2 threadIndex)
       return;
     }
 
+#if ENABLE_RESTIR_PT
+    PTCurrent[ptIndex(compactedCoordinate)] = (PackedPTReservoir)0;
+#endif
     IndirectRadianceHitDistance[compactedCoordinate] = vec4(vec3(0), kEmptyPixelHitDistance);
 
     return;
@@ -246,7 +265,8 @@ void integrate_indirect_pass(uvec2 threadIndex)
   const vec4 throughputConeRadius = ThroughputConeRadius[compactedCoordinate];
   IndirectSampleData indirectSampleData;
   indirectSampleData.load(compactedCoordinate, FirstSampledLobeData);
-  const float firstBounceNeePdf = asfloat(NeeCacheThreadTask[compactedCoordinate].x);
+  const uint2 firstBounceData = NeeCacheThreadTask[compactedCoordinate];
+  const float firstBounceNeePdf = asfloat(firstBounceData.x);
 
   const vec3 rayOrigin = rayOriginDirection.xyz;
   const vec3 rayDirection = signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(floatBitsToUint(rayOriginDirection.w)));
@@ -277,6 +297,12 @@ void integrate_indirect_pass(uvec2 threadIndex)
   indirectPathTextures.PrimaryWorldPositionWorldTriangleNormal = PrimaryWorldPositionWorldTriangleNormal;
   indirectPathTextures.IndirectRadianceHitDistance = IndirectRadianceHitDistance;
   
+#if ENABLE_RESTIR_PT
+  float3 pathRadiance;
+  PTTrace trace = ptInitialPath(gbufferPixelCoordinate, geometryFlags, rayOrigin, rayDirection, firstSampledSolidAnglePdf);
+  trace.survival = asfloat(firstBounceData.y);
+#endif
+
   integrateIndirectPath(
     u16vec2(gbufferPixelCoordinate), u16vec2(cacheUpdatePixelCoordinate), u16vec2(compactedCoordinate), u16vec2(nrcPixelIndex),
     INTEGRATE_INDIRECT_SBT_OFFSET_STANDARD, indirectPathTextures,
@@ -287,5 +313,11 @@ void integrate_indirect_pass(uvec2 threadIndex)
     // NV-DXVK start: Pass first-sample camera visibility for query and training paths.
     isSpecularVisibilityPath,
     // NV-DXVK end
+#if ENABLE_RESTIR_PT
+    trace, pathRadiance,
+#endif
     gbufferSurfaceHitDistance, isCacheUpdate);
+#if ENABLE_RESTIR_PT
+  ptStoreInitial(gbufferPixelCoordinate, trace);
+#endif
 }

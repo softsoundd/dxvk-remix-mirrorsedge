@@ -1,0 +1,90 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/algorithm/integrator.slangh"
+#include "rtx/pass/restir_pt/trace.slangh"
+#include "rtx/utility/geometry_flags.slangh"
+#include "rtx/algorithm/cloud_lighting_helpers.slangh"
+
+// The secondary surface is already aliased to the first ray. Leave it,
+// camera-relative geometry and transmission on the original integration.
+bool ptEligiblePrimary(GeometryFlags flags)
+{
+  return flags.primarySelectedIntegrationSurface && !flags.insideMedium && !flags.isViewModel &&
+    flags.portalSpace == PORTAL_SPACE_NONE && !flags.performPSTR;
+}
+
+// The direct pass evaluates thin-film Fresnel on the first ray. Extra paths and replay omit it.
+// Partial opacity changes the reflectivity stored for denoising.
+// Cloud replacement needs the throughput of the original near-mirror ray.
+bool ptEligibleMaterial(OpaqueSurfaceMaterialInteraction material)
+{
+  return material.opacity >= 1.0f && material.thinFilmThickness == 0.0f &&
+    !isThinOpaqueSubsurfaceMaterial(material) &&
+    !(cb.cloudArgs.enabled && (cb.cloudArgs.flags & CLOUD_FLAG_GLOSSY_REFLECTIONS) != 0 &&
+      cloudGlossyReflectionWeight(material.isotropicRoughness) > 0.0f);
+}
+
+// Only reflective, non-delta components have a continuous connection density.
+// Use the conditional directional PDF because lobe selection is replayed.
+bool ptCanReconnect(OpaqueSurfaceMaterialInteraction material, bool specular, float pdf)
+{
+  return material.opacity == 1.0f && !isThinOpaqueSubsurfaceMaterial(material) &&
+    pdf > 0.0f && isfinite(pdf) &&
+    (!specular || (material.isotropicRoughness >= 0.1f && pdf < 32.0f));
+}
+
+void ptRedirect(PTReservoir source, uint bounce, PolymorphicSurfaceMaterialInteraction interaction,
+  MinimalRayInteraction view, uint lobe, float lobePdf, float pathPdf,
+  inout Ray ray, inout float pdf, inout float3 throughput)
+{
+  if (source.reconnectDepth() != bounce)
+  {
+    return;
+  }
+
+  const bool specular = (source.path & kPTReconnectSpecular) != 0;
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(interaction) != surfaceMaterialTypeOpaque ||
+      lobe != (specular ? opaqueLobeTypeSpecularReflection : opaqueLobeTypeDiffuseReflection) ||
+      !(lobePdf > 0.0f && pathPdf > 0.0f))
+  {
+    throughput = 0.0f;
+    return;
+  }
+
+  const OpaqueSurfaceMaterialInteraction material = opaqueSurfaceMaterialInteractionCreate(interaction);
+  const float3 direction = normalize(source.reconnect.xyz - ray.origin);
+  const OpaqueTangentFrame tangent = opaqueSurfaceMaterialInteractionCalcTangentFrame(material, view, direction);
+  const SurfaceMaterialInteractionSplitWeight bsdf = opaqueSurfaceMaterialInteractionCalcProjectedWeight(material, tangent);
+  pdf = specular ? opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(material, tangent)
+                 : opaqueSurfaceMaterialInteractionCalcDiffuseReflectionSolidAnglePdf(material, view, direction);
+  if (!ptCanReconnect(material, specular, pdf))
+  {
+    throughput = 0.0f;
+    return;
+  }
+
+  ray.direction = direction;
+  const float3 projected = specular ? bsdf.specularReflectionWeight : bsdf.diffuseReflectionWeight;
+  throughput = clampedMaximumPositiveDivide(projected, pdf * lobePdf * pathPdf, kThroughputClampedDivisionMaximum);
+}

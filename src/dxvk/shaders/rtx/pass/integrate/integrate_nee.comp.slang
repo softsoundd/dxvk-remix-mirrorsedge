@@ -26,7 +26,15 @@
 //!variant integrate_nee_restir_gi.comp
 //!>       INTEGRATE_NEE_RESTIR_GI=1
 
+//!variant integrate_nee_restir_pt.comp
+//!>       INTEGRATE_NEE_RESTIR_GI=0
+//!>       INTEGRATE_NEE_RESTIR_PT=1
+
 //!end-variants
+
+#ifndef INTEGRATE_NEE_RESTIR_PT
+#define INTEGRATE_NEE_RESTIR_PT 0
+#endif
 
 #define RAB_HAS_CURRENT_GBUFFER 1
 #define RAB_HAS_RESTIR_GI_RESERVOIRS 1
@@ -47,6 +55,18 @@
 #include "rtx/algorithm/integrator.slangh"
 #include "rtx/pass/nrc/nrc_utilities.slangh"
 #include "rtx/pass/nrc/nrc_debug_view_utilities.slangh"
+
+#if INTEGRATE_NEE_RESTIR_PT
+#include "rtx/pass/restir_pt/reconnect.slangh"
+
+struct ReSTIRPTNEEArgs
+{
+  uint sampleCount;
+};
+
+layout(push_constant)
+ConstantBuffer<ReSTIRPTNEEArgs> ptNEE;
+#endif
 
 float getLobeAngleFromMaterial(OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteraction)
 {
@@ -181,8 +201,34 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
       PrimaryWorldShadingNormal, PrimaryPerceptualRoughness, PrimaryAlbedo, PrimaryBaseReflectivity,
       SharedMaterialData0, SharedMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, SharedSubsurfaceDiffusionProfileData);
 
-    if (polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+#if INTEGRATE_NEE_RESTIR_PT
+    // Stratify the candidate CDF only for materials that support extra paths.
+    // A retained sample without a candidate list gets one draw.
+    const bool opaque = polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque;
+    uint sampleCount = 1u;
+    if (opaque && hasCandidates && ptEligiblePrimary(geometryFlags))
     {
+      const OpaqueSurfaceMaterialInteraction material = opaqueSurfaceMaterialInteractionCreate(polymorphicSurfaceMaterialInteraction);
+      sampleCount = ptEligibleMaterial(material) ? ptNEE.sampleCount : 1u;
+    }
+
+    // Cache feedback can change the cell after the first draw.
+    const float firstThreshold = sampleThreshold;
+    const NEECell sourceCell = cell;
+
+    [loop]
+    for (uint draw = 0u; opaque && draw < sampleCount; ++draw)
+#else
+    if (polymorphicSurfaceMaterialInteractionGetTypeHelper(polymorphicSurfaceMaterialInteraction) == surfaceMaterialTypeOpaque)
+#endif
+    {
+#if INTEGRATE_NEE_RESTIR_PT
+      if (draw)
+      {
+        sampleThreshold = frac(firstThreshold + float(draw) / float(sampleCount));
+        cell = sourceCell;
+      }
+#endif
       const Ray originalPrimaryRay = rayCreatePrimaryFromPixel(cb.camera, pixelCoordinate);
       MinimalRayInteraction minimalRayInteraction = minimalRayInteractionReadFromGBuffer(
         originalPrimaryRay, compactedCoordinate, PrimaryViewDirection, PrimaryConeRadius);
@@ -237,6 +283,15 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
 
         evaluateUnshadowedLight(lightSample, opaqueSurfaceMaterialInteraction, minimalRayInteraction, inputDirection, diffuseLight, specularLight);
 
+#if INTEGRATE_NEE_RESTIR_PT
+        // A zero BSDF contribution needs no visibility ray or cache feedback.
+        // Keep the draw in the denominator and preserve debug shadow tests.
+        if (!cb.debugView && !any(diffuseLight != 0.0f) && !any(specularLight != 0.0f))
+        {
+          continue;
+        }
+#endif
+
         uint8_t rayMask = OBJECT_MASK_OPAQUE | (geometryFlags.objectMask & OBJECT_MASK_ALL_DYNAMIC);
         rayMask |= (cb.enableIndirectAlphaBlendShadows) ? OBJECT_MASK_ALPHA_BLEND : 0;
 
@@ -255,6 +310,18 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
           SharedSurfaceIndex[compactedCoordinate],
           SharedTextureCoord[compactedCoordinate],
           texcoordBounds);
+
+#if INTEGRATE_NEE_RESTIR_PT
+        // Occluded and invalid draws count as zero.
+        indirectDiffuseOutput.xyz += diffuseLight / float(sampleCount);
+        indirectSpecularOutput.xyz += specularLight / float(sampleCount);
+
+        // Only the first draw supplies unscaled cache feedback.
+        if (draw)
+        {
+          continue;
+        }
+#endif
 
         // Coordinate of a training path in NRC training pixel coordinate space
         uvec2 nrcTrainingPixelCoordinate;
@@ -283,8 +350,10 @@ void main(uint2 dispatchThreadId : SV_DispatchThreadID, uint3 groupId : SV_Group
           cell.insertSlotTask(prefixTask, diffuseLight + specularLight, false);
         }
 
+#if !INTEGRATE_NEE_RESTIR_PT
         indirectDiffuseOutput.xyz += diffuseLight;
         indirectSpecularOutput.xyz += specularLight;
+#endif
 
         // Add the sampled NEE Cache light radiance to NRC training paths
         if (hasNrcTrainingPath)

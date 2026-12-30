@@ -21,6 +21,11 @@
 */
 #pragma once
 
+// This header is also used before path_state, including in non-PT passes.
+#ifndef ENABLE_RESTIR_PT
+#define ENABLE_RESTIR_PT 0
+#endif
+
 #include "rtx/utility/common.slangh"
 #include "rtx/utility/packing.slangh"
 
@@ -165,6 +170,9 @@ struct RNG
   uvec2 pixelIdx;
   uint seed;
   uint temporalIdx;
+#if ENABLE_RESTIR_PT
+  uint blueNoiseMask;
+#endif
 };
 
 // Creates a RNG from a pixel index (which should be spatially consistent), a temporal index (which should
@@ -174,6 +182,9 @@ RNG createRNG(uvec2 pixelIdx, uint temporalIdx, uint sampleOffset)
 {
   RNG rng;
   rng.pixelIdx = pixelIdx;
+#if ENABLE_RESTIR_PT
+  rng.blueNoiseMask = 0u;
+#endif
   rng.seed = temporalIdx / RNG_SEED_FRAME_RANGE + sampleOffset;
   rng.temporalIdx = temporalIdx;
   return rng;
@@ -190,6 +201,9 @@ RNG createRNG(uvec2 pixelIdx, uint temporalIdx)
 RNG createRNGPosition(vec3 position, uint temporalIdx, uint sampleOffset)
 {
   RNG rng;
+#if ENABLE_RESTIR_PT
+  rng.blueNoiseMask = 0u;
+#endif
   // Note: Use x/y position values mixed with z position value as the "pixel index".
   rng.pixelIdx = uvec2(
     floatBitsToUint(position.x) ^ floatBitsToUint(position.z),
@@ -238,6 +252,17 @@ float getNextSampleBlueNoise(inout RNG rng)
   // unorm blue noise texture returns values in the range [0, 1], make sure to never return 1.0 exactly
   // as a number of sampling strategies use a [0, 1) range.
   // Remapping to n / 256 does that while keeping the 256 values evenly spaced.
+#if ENABLE_RESTIR_PT
+  // Only extra first-bounce draws request a digital shift. Apply it in
+  // the 8-bit domain, before converting back to the half-open interval.
+  if (rng.blueNoiseMask)
+  {
+    const uint bits = uint(round(value * (kBlueNoiseValueCount - 1.0f)));
+    const uint shift = rng.blueNoiseMask & 255u;
+    rng.blueNoiseMask >>= 8;
+    return float(bits ^ shift) / kBlueNoiseValueCount;
+  }
+#endif
   return value * ((kBlueNoiseValueCount - 1.0f) / kBlueNoiseValueCount);
 }
 

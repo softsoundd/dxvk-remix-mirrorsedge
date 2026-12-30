@@ -1,0 +1,64 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+
+#pragma once
+
+#include "rtx/pass/restir_pt/reservoir.slangh"
+
+uint ptSampleId(uint4 seedAndPath)
+{
+  return ptHash(seedAndPath.x ^ ptHash(seedAndPath.y)) | 1u;
+}
+
+// Sparse support is meaningful only on a patch of similar surfaces.
+// Count black draws as observations, but exclude invalid geometry and
+// copies of the path we are checking. The centre never votes for itself.
+float ptLightingSparsity(uint positive, uint eligible)
+{
+  if (eligible < 24u)
+  {
+    return 0.0f;
+  }
+  return 1.0f - smoothstep(0.35f, 0.70f, float(positive) / float(eligible));
+}
+
+// With sparse lighting a single bright neighbour may itself be an
+// outlier. Interpolate between the peak and the geometric mean of the
+// top two observations. Keep at least one threshold's worth of the
+// strongest nearby path when using the default multiplier of 2.5.
+float ptSupportedPeak(float peak, float second, float sparse)
+{
+  const float support = clamp(sqrt(peak * second), 0.4f * peak, 0.8f * peak);
+  return lerp(peak, support, sparse);
+}
+
+// Sparse contributions can remain correlated for several frames after
+// reconstruction. Use the larger of the sparsity and motion responses.
+// Applying them in series would remove nearly all reuse under motion.
+float ptReconstructionWeight(float base, float2 motion, float sparse,
+                             float freshY, float reusedY, float2 limits)
+{
+  const float moving = ptMotionFreshWeight(base, motion);
+  const float stationary = lerp(base, 1.0f, sparse * base);
+  return ptGuardedFreshWeight(freshY, reusedY, stationary, max(stationary, moving),
+                              freshY > reusedY ? limits.y : limits.x);
+}

@@ -1,0 +1,562 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/restir_pt/restir_pt.h"
+#include "rtx/utility/color.slangh"
+#include "rtx/utility/packing.slangh"
+
+// The replay seed includes the draws for the first lobe.
+// Keep the light endpoint separate from the first reconnectible edge.
+static const uint kPTSegment = 0u;
+static const uint kPTEmission = 1u;
+static const uint kPTNEE = 2u;
+static const uint kPTTriangleNEE = 3u;
+static const uint kPTDrawMask = 3u << 6;
+static const uint kPTFirstSpecular = 1u << 12;
+static const uint kPTReconnectSpecular = 1u << 13;
+static const uint kPTFreshLobeChanged = 1u << 14;
+static const uint kPTSeparateLights = 1u << 15;
+
+uint ptIndex(uint2 pixel)
+{
+  return pixel.y * cb.camera.resolution.x + pixel.x;
+}
+
+uint ptPackPixel(uint2 pixel)
+{
+  return pixel.x | (pixel.y << 16);
+}
+
+uint2 ptUnpackPixel(uint seed)
+{
+  return uint2(seed & 0xffff, seed >> 16);
+}
+
+uint ptHash(uint value)
+{
+  value ^= value >> 16;
+  value *= 0x7feb352du;
+  value ^= value >> 15;
+  value *= 0x846ca68bu;
+  return value ^ (value >> 16);
+}
+
+// Rotate through each 2x2 block in four frames. A per-block phase
+// breaks up the regular grid without changing the number of launches.
+uint2 ptInterleavedCoord(uint2 block, uint frame)
+{
+  const uint phase = (ptHash(ptPackPixel(block)) + frame) & 3u;
+  return 2u * block + uint2(phase & 1u, phase >> 1u);
+}
+
+// Space the replay seeds farther apart than the maximum 8-bit history age.
+// The first bounce shares a blue-noise layer within each set of four draws.
+uint ptSampleFrame(uint frame, uint index)
+{
+  return frame + index * 4099u;
+}
+
+// Pack one 8-bit digital shift for each primary BSDF draw in order:
+// lobe, azimuth, elevation and optional roulette. The four paths cover
+// every quarter in each dimension, and every quadrant of each pair
+// of the first three dimensions.
+// A pair samples opposite azimuths with similar elevation on a diffuse
+// surface. Reflect the low bits for the other pair so the four heights
+// average to the midpoint of the quantized grid for any seed.
+uint ptPrimaryMask(uint index)
+{
+  const uint a = index & 1u;
+  const uint b = (index >> 1) & 1u;
+  const uint lobe = ((a ^ b) << 7) | (a << 6);
+  const uint azimuth = (a << 7) | (b << 6);
+  const uint elevation = (b * 0xbfu) ^ (a << 6);
+  const uint roulette = (a << 7) | ((a ^ b) << 6);
+  return lobe | (azimuth << 8) | (elevation << 16) | (roulette << 24);
+}
+
+uint ptPrimaryFrame(uint frame, uint index)
+{
+  return frame - ptSampleFrame(0u, index);
+}
+
+// The second quartet uses the same four direction masks on a different
+// blue-noise layer. The stored frame carries the quartet offset, leaving
+// the two-bit draw field and all replay operations unchanged.
+uint ptDrawInSet(uint index)
+{
+  return index & 3u;
+}
+
+// Choose the sample count before observing the radiance or the sampled
+// lobe. Conditioning on a black draw would bias the result.
+uint ptLastInitialSample(uint extraSamples, uint flags, uint material)
+{
+  const uint albedo = (material >> 8) & 255u;
+  return extraSamples == 3u && (flags & RESTIR_PT_REFINE_DARK) != 0u && albedo <= 32u ? 7u : extraSamples;
+}
+
+float ptRandomAtFrame(uint2 pixel, uint frame, uint dimension)
+{
+  const uint bits = ptHash(ptPackPixel(pixel) ^ ptHash(frame + dimension * 0x9e3779b9u));
+  return float(bits >> 8) * (1.0f / 16777216.0f);
+}
+
+// Extra paths can sample a different point on an emitter even when
+// several hits land in one cache cell. Reserve dimensions above the
+// reservoir decisions. Replays must use the original pixel and frame.
+float4 ptEmitterRandom(uint2 pixel, uint frame, uint bounce)
+{
+  const uint dimension = 0x10000u + 4u * bounce;
+  return float4(ptRandomAtFrame(pixel, frame, dimension),
+                ptRandomAtFrame(pixel, frame, dimension + 1u),
+                ptRandomAtFrame(pixel, frame, dimension + 2u),
+                ptRandomAtFrame(pixel, frame, dimension + 3u));
+}
+
+float ptRandom(uint2 pixel, uint dimension)
+{
+  return ptRandomAtFrame(pixel, cb.frameIdx, dimension);
+}
+
+// Resolve can output only one first-bounce lobe and one set of guides.
+// Sample a lobe in proportion to its weighted luminance and divide by
+// that probability. Both outcomes then have the same luminance, while
+// the expected RGB in each channel stays equal to its weighted input.
+bool ptMixLobes(inout float3 radiance, float3 fresh, float freshWeight, float random)
+{
+  const float reusedY = calcBt709Luminance(radiance);
+  const float freshY = calcBt709Luminance(fresh);
+  const float freshMass = freshY * freshWeight;
+  const float total = reusedY * (1.0f - freshWeight) + freshMass;
+  if (!(total > 0.0f && isfinite(total)))
+  {
+    radiance = 0.0f;
+    return false;
+  }
+
+  const bool useFresh = random * total < freshMass;
+  const float3 color = useFresh ? fresh : radiance;
+  const float selectedY = useFresh ? freshY : reusedY;
+  radiance = selectedY > 0.0f ? (color / selectedY) * total : 0.0f;
+  return useFresh;
+}
+
+// Projected motion is measured at the input resolution. A glint reused
+// over several pixels can leave a conspicuous trail in Ray Reconstruction.
+// Keep the stationary mix through one pixel of motion. At speed, reduce
+// the share of reused light from (1 - base) to (1 - base)^2.
+float ptMotionFreshWeight(float base, float2 motion)
+{
+  if (!all(isfinite(motion)))
+  {
+    return base;
+  }
+  const float moving = smoothstep(1.0f, 4.0f, length(motion));
+  return lerp(base, 1.0f, moving * base);
+}
+
+// Only favor fresh paths when reuse is the outlier. When a new path
+// causes the spike, ease back to the base weight instead of amplifying
+// it with both the motion and firefly adjustments.
+float ptGuardedFreshWeight(float freshY, float reusedY, float base, float moving, float limit)
+{
+  const float peak = max(freshY, reusedY);
+  if (!(limit > 0.0f && peak > limit))
+  {
+    return moving;
+  }
+  const float difference = saturate(2.0f * abs(freshY - reusedY) / peak);
+  const float amount = smoothstep(1.0f, 2.0f, peak / limit) * difference;
+  return lerp(moving, freshY > reusedY ? base : 1.0f, amount);
+}
+
+// Both estimates can contain the same hot path. Compress the final
+// luminance smoothly above the neighbourhood limit, asymptotically
+// approaching twice the limit. Do not change the chosen lobe, hue,
+// hit distance, or any of the reservoir weights used for replay.
+float3 ptCompressOutlier(float3 radiance, float limit)
+{
+  const float y = calcBt709Luminance(radiance);
+  if (!(limit > 0.0f && y > limit))
+  {
+    return radiance;
+  }
+  const float ratio = limit / y;
+  return radiance * (ratio * (2.0f - ratio));
+}
+
+// Contributions to one lobe can be averaged directly. Keep one actual
+// reflection segment for reconstruction and fog. A path with zero
+// radiance must never displace the segment of a lit path.
+bool ptBlendLobe(inout float3 current, float3 candidate, float weight, float pick)
+{
+  const float first = calcBt709Luminance(current) * (1.0f - weight);
+  const float next = calcBt709Luminance(candidate) * weight;
+  current = lerp(current, candidate, weight);
+  return next > pick * (first + next);
+}
+
+// Each extra ray represents another draw from the full BSDF, including
+// its lobe selection. Carry the complete running mean in luminance, and
+// choose a representative lobe only when a single RGB signal needs it.
+bool ptAccumulateFresh(inout float3 value, float3 extra, uint index, bool sameLobe, float random)
+{
+  const float weight = 1.0f / float(index + 1u);
+  if (sameLobe)
+  {
+    return ptBlendLobe(value, extra, weight, random);
+  }
+  return ptMixLobes(value, extra, weight, random);
+}
+
+// The target is throughput times radiance in the replayed random-number domain.
+// The weight converts the selected target back to an estimate of the integral.
+struct PTReservoir
+{
+  float4 reconnect; // World position and forward area density at the first eligible edge.
+  float3 target;
+  float weight;
+  uint seed;
+  uint frame;
+
+  // Bits 0..3 store the endpoint depth, 4..5 its kind and 6..7 the draw within its quartet.
+  // Bits 8..11 store the connection depth. Zero means full replay.
+  // Bits 12..13 identify the replay lobes. Bit 14 marks a change from the first ray's lobe.
+  // Bit 15 selects separate light proposals. Bits 16..31 distinguish transparent segments.
+  uint path;
+
+  float hitDistance; // Full reflection segment. A negative value denotes a miss.
+  float confidence;
+  uint normal;
+  uint material; // Perceptual roughness, albedo luminance and PSR flags, one byte each.
+  uint reconnectNormal;
+  uint age;
+
+  uint depth()
+  {
+    return path & 15u;
+  }
+
+  uint endpoint()
+  {
+    return (path >> 4) & 3u;
+  }
+
+  // The first draw can outlive a change in sample count. Replay its
+  // original light proposal regardless of the current setting.
+  bool separateLights()
+  {
+    return (path & kPTSeparateLights) != 0u;
+  }
+
+  bool isLightEndpoint()
+  {
+    return endpoint() == kPTNEE || endpoint() == kPTTriangleNEE;
+  }
+
+  uint drawIndex()
+  {
+    return (path & kPTDrawMask) >> 6;
+  }
+
+  uint reconnectDepth()
+  {
+    return (path >> 8) & 15u;
+  }
+
+  bool specular()
+  {
+    return (path & kPTFirstSpecular) != 0;
+  }
+
+  bool freshLobeChanged()
+  {
+    return (path & kPTFreshLobeChanged) != 0u;
+  }
+
+  bool valid()
+  {
+    return weight > 0.0f && confidence > 0.0f;
+  }
+
+  float importance()
+  {
+    return calcBt709Luminance(target);
+  }
+
+  float denoiserHitDistance()
+  {
+    return clamp(hitDistance, 0.0f, float16Max);
+  }
+
+  PackedPTReservoir pack()
+  {
+    PackedPTReservoir packed;
+    packed.seedAndPath = uint4(seed, frame, path, asuint(hitDistance));
+    packed.reconnectPositionDensity = reconnect;
+    packed.targetWeight = float4(target, weight);
+    packed.guides = uint4(normal, material | (age << 24), reconnectNormal, asuint(confidence));
+    return packed;
+  }
+
+  static PTReservoir unpack(PackedPTReservoir packed)
+  {
+    PTReservoir r;
+    r.seed = packed.seedAndPath.x;
+    r.frame = packed.seedAndPath.y;
+    r.path = packed.seedAndPath.z;
+    r.hitDistance = asfloat(packed.seedAndPath.w);
+    r.confidence = asfloat(packed.guides.w);
+    r.reconnect = packed.reconnectPositionDensity;
+    r.target = packed.targetWeight.rgb;
+    r.weight = packed.targetWeight.w;
+    r.normal = packed.guides.x;
+    r.material = packed.guides.y & 0x00ffffffu;
+    r.reconnectNormal = packed.guides.z;
+    r.age = packed.guides.y >> 24;
+    return r;
+  }
+};
+
+// The shift no longer needs the donor's surface normal. The receiver
+// supplies both surface guides when it combines the candidates. Fold the
+// change of measure into W so the exchange needs only one float per lane.
+PackedPTReservoir ptPackShift(PTReservoir shifted, float donorMIS, float jacobian)
+{
+  shifted.normal = asuint(jacobian > 0.0f ? donorMIS : 1.0f);
+  shifted.weight *= jacobian;
+  return shifted.pack();
+}
+
+// The partner supplies the density of the center sample at the neighboring pixel.
+// The two MIS weights apply to different samples and need not sum to one.
+PTReservoir ptCombine(PTReservoir center, PTReservoir shifted, float centerMIS, float donorMIS,
+  float jacobian, float random, bool finalSpatial = false)
+{
+  const float centerWeight = center.importance() * center.weight * centerMIS;
+  const float donorWeight = shifted.importance() * shifted.weight * jacobian * donorMIS;
+  const float total = centerWeight + donorWeight;
+  // Only incoming temporal confidence is capped (Lin et al., section 2.2).
+  // Spatial MIS needs the full sum, including the current frame.
+  const float confidence = center.confidence + shifted.confidence;
+  if (total == 0.0f)
+  {
+    // A zero sample (for example, Russian roulette termination) is still a
+    // draw from the sampling distribution. Do not condition reuse on a hit.
+    center.confidence = confidence;
+    return center;
+  }
+  if (!(total > 0.0f && isfinite(total)))
+  {
+    return center;
+  }
+
+  PTReservoir winner = (random * total < donorWeight) ? shifted : center;
+  winner.path = (winner.path & ~kPTFreshLobeChanged) | (center.path & kPTFreshLobeChanged);
+  winner.normal = center.normal;
+  winner.material = center.material;
+  // A finite sum can still overflow when the selected target is very small.
+  winner.weight = total / winner.importance();
+  if (!isfinite(winner.weight))
+  {
+    return center;
+  }
+  winner.confidence = confidence;
+
+  // Marginalize the spatial choice for shading (Lin et al., section 6.3).
+  // Only combine contributions going to the same denoiser channel. The sum
+  // has luminance "total", so dividing by W changes just the chromaticity.
+  // The winning seed and W still describe one path. A future shift traces
+  // that path again and recomputes its target from scratch.
+  if (finalSpatial && centerWeight > 0.0f && donorWeight > 0.0f && center.specular() == shifted.specular())
+  {
+    const float3 estimate = center.target * (center.weight * centerMIS) +
+      shifted.target * (shifted.weight * jacobian * donorMIS);
+    const float3 target = estimate / winner.weight;
+    if (all(isfinite(target)))
+    {
+      winner.target = target;
+    }
+  }
+  return winner;
+}
+
+// One frame contributes one unit of history, regardless of path count.
+// The averaged weight includes the zero draws. Keep the winner's exact
+// replay target and PDF, including the selected first-bounce lobe.
+PTReservoir ptAddInitial(PTReservoir prior, PTReservoir extra, uint index, float random)
+{
+  const float weight = 1.0f / float(index + 1u);
+  PTReservoir result = ptCombine(prior, extra, 1.0f - weight, weight, 1.0f, random);
+  result.confidence = prior.confidence;
+  return result;
+}
+
+static const uint kPTLaneCount = RESTIR_PT_GROUP_SIZE * RESTIR_PT_GROUP_SIZE;
+
+uint ptPartner(uint lane, uint2 group, uint frame)
+{
+  const uint mask = 1u + ptHash(ptPackPixel(group) ^ ptHash(frame)) % (kPTLaneCount - 1u);
+  return lane ^ mask;
+}
+
+// Translate the grid each frame. XOR with a common nonzero mask is a
+// fixed-point-free involution, including across wave boundaries.
+uint2 ptTranslate(uint2 pixel, uint2 resolution, uint frame)
+{
+  const uint random = ptHash(frame);
+  const uint2 shift = uint2(random, random >> 16) % RESTIR_PT_GROUP_SIZE;
+  return (pixel + shift) % resolution;
+}
+
+// Replay and the reciprocal exchange must use the same full-resolution
+// group for partner selection, including partial tiles along the border.
+void ptExpandSpatialTile(inout uint2 pixel, inout uint2 group, uint phase)
+{
+  group = ptInterleavedCoord(group, phase);
+  pixel = group * RESTIR_PT_GROUP_SIZE + pixel % RESTIR_PT_GROUP_SIZE;
+}
+
+// Invert the grid translation before looking up the scheduled group.
+// The shift itself wraps for images smaller than a workgroup.
+bool ptHasSpatialSample(uint2 pixel, uint2 resolution, uint frame, uint phase)
+{
+  const uint2 shift = ptTranslate(uint2(0u), resolution, frame);
+  const uint2 coord = pixel + uint2(pixel < shift) * resolution - shift;
+  const uint2 group = coord / RESTIR_PT_GROUP_SIZE;
+  return all(ptInterleavedCoord(group / 2u, phase) == group);
+}
+
+static const uint kPTRadius = 8;
+static const uint kPTDiameter = 2u * kPTRadius + 1u;
+static const uint kPTNeighbours = kPTDiameter * kPTDiameter - 1u;
+
+// A confidence cap of M gives an old sample a factor of M/(M+1) per
+// update. Expiring it at age M discards roughly a third of a rare light's
+// contribution. Keep four such windows, bounded by the packed 8-bit age.
+uint ptMaxAge(uint historyLength)
+{
+  return min(4u * historyLength, 255u);
+}
+
+float ptHistoryCap(float limit, uint count)
+{
+  const float duplication = float(count) / float(kPTNeighbours);
+  return lerp(limit, 1.0f, pow(duplication, 0.1f));
+}
+
+float ptHistoryConfidence(float confidence, uint limit, uint duplicates, bool alternate)
+{
+  return min(confidence, alternate ? 1.0f : ptHistoryCap(float(limit), duplicates));
+}
+
+// A rare bright path can be retained through time and shared again with
+// a second pixel. Check both pre-shift estimates, so the reciprocal lanes
+// make the same decision. Rejected pairs keep their full local estimates.
+bool ptCanShare(PTReservoir a, PTReservoir b, float threshold)
+{
+  if (!(threshold > 0.0f) || (!a.age && !b.age))
+  {
+    return true;
+  }
+  const float luminanceA = a.importance() * a.weight;
+  const float luminanceB = b.importance() * b.weight;
+  return max(luminanceA, luminanceB) <= max(1.0f, threshold) * min(luminanceA, luminanceB);
+}
+
+float ptBalance(float own, float shifted)
+{
+  return own > 0.0f ? own / (own + shifted) : 0.0f;
+}
+
+// A history sample can suddenly carry far more energy when replay selects
+// a different light or the receiver moves across a glossy highlight.
+// Bound its contribution by the estimate that actually survived last frame.
+// Give the remaining weight to the current sample, including when it is zero.
+float ptTemporalWeight(float confidence, float historyTarget, float shiftedTarget)
+{
+  const float balance = ptBalance(confidence, 1.0f);
+  return shiftedTarget > 0.0f ? min(balance, historyTarget / shiftedTarget) : balance;
+}
+
+// Reflected hits store motion in the virtual view. A positive w marks a stationary
+// object seen through a remote camera. Neither motion can translate a physical hit.
+bool ptUseWorldMotion(uint material, float4 motion)
+{
+  return (material >> 16) == 0u && motion.w == 0.0f;
+}
+
+bool ptAcceptMotion(uint material, float4 motion)
+{
+  return motion.w > 0.0f || (motion.w == 0.0f && ((material >> 16) == 0u || all(motion.xyz == 0.0f)));
+}
+
+// A second lookup can use the motion of the surface which covered the
+// receiver in the previous frame. Keep it local and do not clamp to a
+// screen edge (that would repeatedly draw from the same boundary texel).
+bool ptAlternatePixel(float2 pixelCenter, float2 previousBlocker, float2 currentBlocker,
+    uint2 extent, out uint2 other)
+{
+  const float2 delta = previousBlocker - currentBlocker;
+  const float2 uv = pixelCenter + delta;
+  const bool valid = dot(delta, delta) < 48.0f * 48.0f &&
+    all(uv >= 0.0f) && all(uv < float2(extent));
+  other = valid ? uint2(uv) : uint2(0u);
+  return valid;
+}
+
+// A thin reveal can be narrower than the 2x2 history lookup. Clearing
+// all new regions would also remove useful reconstruction context from
+// broad, brightly lit surfaces.
+bool ptThinReveal(float2 blockerMotion, float2 receiverMotion)
+{
+  const float2 delta = blockerMotion - receiverMotion;
+  const float width = 2.0f;
+  return dot(delta, delta) <= width * width;
+}
+
+// A bright foreground can leave a visible trail over darker surfaces even
+// on wide reveals. Compare diffuse reflectance rather than noisy radiance.
+// Require at least one stop of contrast after accounting for the half-step
+// rounding error in each 8-bit albedo guide (0.5 + 2 * 0.5).
+bool ptAlbedoDrop(uint receiverMaterial, uint blockerMaterial)
+{
+  const uint receiver = (receiverMaterial >> 8) & 255u;
+  const uint blocker = (blockerMaterial >> 8) & 255u;
+  return blocker >= 2u * receiver + 2u;
+}
+
+// A full reprojection footprint on nearer geometry is strong evidence of
+// a newly visible surface. A single nearer tap could just be camera jitter.
+bool ptOccludedFootprint(float4 distancesSquared, float receiverDistance)
+{
+  const float threshold = 0.96f * receiverDistance;
+  return all(distancesSquared > 0.0f) && all(distancesSquared < threshold * threshold);
+}
+
+bool ptValidJacobian(float jacobian)
+{
+  // Apply the same bound in both directions.
+  const float limit = 16.0f;
+  return jacobian >= 1.0f / limit && jacobian <= limit;
+}

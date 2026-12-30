@@ -1,0 +1,228 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/algorithm/rng_offsets.slangh"
+#include "rtx/pass/restir_pt/reservoir.slangh"
+
+// Record the first reversible edge separately from the reservoir. A later light
+// can replace an earlier winner without changing the random choices on the path.
+struct PTTrace
+{
+  PTReservoir result;
+  float4 edge;
+  uint edgeNormal;
+  uint edgeFlags;
+  float4 originPdf;
+  float previousCosine;
+  float minFootprint;
+  float weightSum;
+  float survival;
+  uint eventIndex;
+  uint segmentIndex;
+  float bounceDistance;
+  bool redirected;
+#ifdef RESTIR_PT_REPLAY
+  bool matchedEndpoint;
+#endif
+
+  uint2 rngPixel()
+  {
+    return ptUnpackPixel(result.seed);
+  }
+
+  // A cutout can continue the same bounce in a new closest-hit invocation.
+  // Both tracing backends use the segment ordinal to reproduce the same draws.
+  uint calculateUnorderedSampleOffset()
+  {
+    return 555u + segmentIndex * kApproxRNGSamplesPerBounce;
+  }
+
+  float initialWeight(float maxLuminance = 0.0f)
+  {
+    const float target = result.importance();
+    if (!(result.confidence > 0.0f && target > 0.0f))
+    {
+      return 0.0f;
+    }
+    // Apply the integrator's per-path ceiling once, before combining
+    // local draws. Preserve the replay target and the relative odds of
+    // the endpoints along this path. Only its total contribution changes.
+    const float mass = maxLuminance > 0.0f ? min(weightSum, maxLuminance) : weightSum;
+    const float weight = mass / target;
+    return isfinite(weight) ? weight : 0.0f;
+  }
+
+  bool matchesConnection(float3 position, float3 normal, float distanceSquared, float positionError)
+  {
+    const float tolerance = max(8.0f * positionError, 0.0001f * sqrt(distanceSquared));
+    return length(position - result.reconnect.xyz) <= tolerance &&
+      dot(normal, signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(result.reconnectNormal))) >= 0.95f;
+  }
+
+  uint connectionFlags()
+  {
+    return result.path & (0xf00u | kPTReconnectSpecular);
+  }
+
+  bool matchesEndpoint(uint bounce, uint kind, uint segment)
+  {
+    return result.depth() == bounce && result.endpoint() == kind && (result.path >> 16) == segment &&
+      edgeFlags == connectionFlags();
+  }
+
+  // The first eligible edge is permanent once the entire bounce has
+  // resolved. A later vertex cannot repair a missing or mismatched edge.
+  bool canContinueReplay(uint bounce)
+  {
+    const uint expected = result.reconnectDepth() > bounce ? 0u : connectionFlags();
+    return bounce < result.depth() && edgeFlags == expected;
+  }
+
+  // Resolving a cutout can split a single bounce into several ray segments.
+  // A final miss replaces the partial distance with the negative sky sentinel.
+  [mutating]
+  void recordSegment(uint bounce, float distance)
+  {
+    bounceDistance = distance < 0.0f ? distance : bounceDistance + distance;
+    if (bounce == 1u)
+    {
+      result.hitDistance = bounceDistance;
+    }
+  }
+
+  // A portal or camera ray leaves the sampling domain of the previous vertex.
+  // Preserve any earlier connection and replay the redirected edge.
+  [mutating]
+  void redirectEdge()
+  {
+    originPdf.w = 0.0f;
+    redirected = true;
+  }
+
+  [mutating]
+  void beginEdge(float3 origin, float3 direction, float3 normal, float pdf, bool specular, bool eligible)
+  {
+    redirected = false;
+    const float cosine = dot(direction, normal);
+    originPdf = float4(origin, eligible && cosine > 0.0f ? pdf : 0.0f);
+    previousCosine = specular ? -cosine : cosine;
+  }
+
+  // The dual footprint test bounds density changes at both ends of the edge.
+  // A delta lobe never qualifies. Replay continues through it instead.
+  [mutating]
+  void recordHit(uint bounce, float3 position, float3 normal, float reversePdf, float positionError)
+  {
+    if (edgeFlags || !(originPdf.w > 0.0f))
+    {
+      return;
+    }
+
+    const float3 delta = position - originPdf.xyz;
+    const float distanceSquared = dot(delta, delta);
+    if (!(distanceSquared > 0.0f && reversePdf >= 0.0f && isfinite(reversePdf)))
+    {
+      return;
+    }
+    const float cosine = dot(normal, -delta) * rsqrt(distanceSquared);
+    const float density = originPdf.w * cosine / distanceSquared;
+    const float inverseDensity = reversePdf * abs(previousCosine) / distanceSquared;
+    if (!(cosine > 0.0f && max(density, inverseDensity) * minFootprint <= 1.0f))
+    {
+      return;
+    }
+
+    edgeFlags = (bounce << 8) | (previousCosine < 0.0f ? kPTReconnectSpecular : 0u);
+    edgeNormal = sphereDirectionToSnorm2x16(normal);
+    edge = float4(position, density);
+#ifdef RESTIR_PT_REPLAY
+    // The full material resolver traces the connection, including alpha tests.
+    // A blocker or a moving endpoint invalidates the shift.
+    if (!matchesConnection(position, normal, distanceSquared, positionError))
+    {
+      edgeFlags = ~0u;
+    }
+#endif
+  }
+
+  // A blocked shadow ray still represents a valid draw at a matching light endpoint.
+  bool acceptsReplay(uint bounce, uint kind, uint segment, float importance)
+  {
+    return matchesEndpoint(bounce, kind, segment) && isfinite(importance) &&
+      (importance > 0.0f || (importance == 0.0f && result.isLightEndpoint()));
+  }
+
+  [mutating]
+  void offer(uint bounce, uint kind, float3 contribution)
+  {
+    // Resolving several transparent hits can emit several terms at one depth.
+    uint segment = 0u;
+    if (kind == kPTSegment)
+    {
+      segment = ++segmentIndex;
+    }
+    const float importance = calcBt709Luminance(contribution);
+#ifdef RESTIR_PT_REPLAY
+    if (acceptsReplay(bounce, kind, segment, importance))
+    {
+      matchedEndpoint = true;
+      result.target += contribution;
+      result.reconnect = edge;
+      result.reconnectNormal = edgeNormal;
+    }
+#else
+    if (!(importance > 0.0f) || !isfinite(importance))
+    {
+      return;
+    }
+    weightSum += importance;
+    if (ptRandomAtFrame(rngPixel(), result.frame, ++eventIndex) * weightSum < importance)
+    {
+      result.path = (result.path & (kPTFirstSpecular | kPTDrawMask | kPTSeparateLights)) |
+        bounce | (kind << 4) | edgeFlags | (segment << 16);
+      // The fresh estimate already divides by survival probability.
+      // Keep that factor in W so replay can skip roulette (Lin et al., section 6.2.4).
+      result.target = contribution * survival;
+      result.reconnect = edge;
+      result.reconnectNormal = edgeNormal;
+    }
+#endif
+  }
+
+  // Each endpoint at this vertex has its own outgoing direction. A light's
+  // footprint must not change the edge chosen by the continuation sample.
+  [mutating]
+  void offerAtHit(uint bounce, uint kind, float3 contribution, float3 position,
+    float3 normal, float reversePdf, float positionError)
+  {
+    const bool hadEdge = edgeFlags;
+    recordHit(bounce, position, normal, reversePdf, positionError);
+    offer(bounce, kind, contribution);
+    if (!hadEdge)
+    {
+      edgeFlags = 0u;
+      edge = 0.0f;
+      edgeNormal = 0u;
+    }
+  }
+};

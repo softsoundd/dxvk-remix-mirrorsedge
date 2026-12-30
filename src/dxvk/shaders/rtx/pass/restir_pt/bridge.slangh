@@ -1,0 +1,292 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/restir_pt/restir_pt.h"
+#include "rtx/pass/restir_pt/reconnect.slangh"
+
+layout(push_constant)
+ConstantBuffer<ReSTIRPTArgs> ptArgs;
+
+layout(binding = RESTIR_PT_CURRENT)
+RWStructuredBuffer<PackedPTReservoir> PTCurrent;
+layout(binding = RESTIR_PT_HISTORY)
+RWStructuredBuffer<PackedPTReservoir> PTHistory;
+layout(r16ui, binding = RESTIR_PT_DUPLICATION)
+Texture2D<uint> PTDuplication;
+layout(rg16f, binding = RESTIR_PT_MOTION)
+Texture2D<float2> PTMotion;
+layout(rgba16f, binding = RESTIR_PT_VIRTUAL_MOTION)
+Texture2D<float4> PTVirtualMotion;
+layout(r32ui, binding = RESTIR_PT_SHADING_NORMAL)
+Texture2D<uint> PTShadingNormal;
+layout(rgb10_a2, binding = RESTIR_PT_ALBEDO)
+Texture2D<float4> PTAlbedo;
+layout(rgb10_a2, binding = RESTIR_PT_BASE_REFLECTIVITY)
+RWTexture2D<float4> PTBaseReflectivity;
+layout(r8, binding = RESTIR_PT_ROUGHNESS)
+Texture2D<float> PTRoughness;
+layout(rg16_snorm, binding = RESTIR_PT_VIEW_DIRECTION)
+Texture2D<float2> PTViewDirection;
+layout(r32f, binding = RESTIR_PT_POSITION_ERROR)
+Texture2D<float> PTPositionError;
+layout(r32ui, binding = RESTIR_PT_MATERIAL_DATA_0)
+Texture2D<uint> PTMaterialData0;
+layout(r32ui, binding = RESTIR_PT_MATERIAL_DATA_1)
+Texture2D<uint> PTMaterialData1;
+layout(rg32ui, binding = RESTIR_PT_SUBSURFACE_PROFILE)
+Texture2D<uint2> PTSubsurfaceProfile;
+
+PolymorphicSurfaceMaterialInteraction ptReadMaterial(uint2 pixel)
+{
+  return polymorphicSurfaceMaterialInteractionReadFromGBuffer(
+    pixel, pixel, pixel, PTShadingNormal, PTRoughness, PTAlbedo, PTBaseReflectivity,
+    PTMaterialData0, PTMaterialData1, SharedSurfaceIndex, SharedSubsurfaceData, PTSubsurfaceProfile);
+}
+
+MinimalRayInteraction ptReadView(uint2 pixel)
+{
+  return minimalRayInteractionReadFromGBuffer(rayCreatePrimaryFromPixel(cb.camera, pixel),
+    pixel, PTViewDirection, PrimaryConeRadius);
+}
+
+void ptStartPath(inout PTTrace trace, OpaqueSurfaceMaterialInteraction material, float3 normal,
+  float3 view, float distance, float3 origin, float3 direction, float pdf)
+{
+  // Lin et al., ReSTIR PT Enhanced, Eq. 5, with c = 0.02.
+  trace.minFootprint = (0.02f / 100.0f) * (4.0f * pi) * distance * distance / max(abs(dot(normal, view)), 1e-5f);
+  const bool specular = trace.result.specular();
+  // The packed PDF includes roulette. Survival stays in the reservoir
+  // weight, and lobe selection is replayed separately. Only the directional
+  // PDF belongs in the area Jacobian.
+  MinimalRayInteraction interaction = (MinimalRayInteraction)0;
+  interaction.viewDirection = view;
+  const float directionalPdf = specular
+    ? opaqueSurfaceMaterialInteractionCalcSpecularReflectionSolidAnglePdf(material, interaction, direction)
+    : opaqueSurfaceMaterialInteractionCalcDiffuseReflectionSolidAnglePdf(material, interaction, direction);
+  trace.beginEdge(origin, direction, normal, directionalPdf, specular,
+    pdf > 0.0f && ptCanReconnect(material, specular, directionalPdf));
+}
+
+PTTrace ptInitialPath(uint2 pixel, GeometryFlags flags, float3 origin, float3 direction, float pdf)
+{
+  PTTrace trace = (PTTrace)0;
+  trace.result.seed = ptPackPixel(pixel);
+  trace.result.frame = cb.frameIdx;
+  trace.result.path = flags.firstSampledLobeIsSpecular ? kPTFirstSpecular : 0u;
+
+  if (!ptEligiblePrimary(flags))
+  {
+    return trace;
+  }
+
+  const PolymorphicSurfaceMaterialInteraction interaction = ptReadMaterial(pixel);
+  if (polymorphicSurfaceMaterialInteractionGetTypeHelper(interaction) != surfaceMaterialTypeOpaque)
+  {
+    return trace;
+  }
+
+  const OpaqueSurfaceMaterialInteraction material = opaqueSurfaceMaterialInteractionCreate(interaction);
+  if (!ptEligibleMaterial(material))
+  {
+    return trace;
+  }
+
+  trace.result.confidence = 1.0f;
+  if (ptArgs.reuseFlags & RESTIR_PT_SEPARATE_LIGHTS)
+  {
+    trace.result.path |= kPTSeparateLights;
+  }
+  trace.result.normal = PTShadingNormal[pixel];
+  trace.result.material = uint(f32ToUnorm8(PTRoughness[pixel])) |
+    (uint(f32ToUnorm8(calcBt709Luminance(material.albedo))) << 8) |
+    (uint(flags.performPSRR) << 16);
+  const MinimalSurfaceInteraction surface = minimalSurfaceInteractionReadFromGBuffer(pixel, PrimaryWorldPositionWorldTriangleNormal);
+  ptStartPath(trace, material, surface.geometryNormal, ptReadView(pixel).viewDirection, PrimaryHitDistance[pixel],
+    origin, direction, pdf);
+  return trace;
+}
+
+// Show the contribution selected from the complete local draw set,
+// before either reuse pass can change the path or its weight.
+void ptCommitInitial(uint2 pixel, PTReservoir r)
+{
+  PTCurrent[ptIndex(pixel)] = r.pack();
+  if (cb.debugView == DEBUG_VIEW_RESTIR_PT_ENDPOINT)
+  {
+    const float3 color = r.endpoint() == kPTSegment ? float3(0, 0, 1) :
+      r.endpoint() == kPTEmission ? float3(1, 0, 0) :
+      r.endpoint() == kPTTriangleNEE ? float3(1, 1, 0) : float3(0, 1, 0);
+    storeInDebugView(pixel, color * (r.importance() * r.weight));
+  }
+  else if (cb.debugView == DEBUG_VIEW_RESTIR_PT_PATH)
+  {
+    const float3 color = float3(1.0f, float(r.specular()), float(r.depth() > 1u));
+    storeInDebugView(pixel, color * (r.importance() * r.weight));
+  }
+}
+
+void ptStoreInitial(uint2 pixel, PTTrace trace)
+{
+  PTReservoir r = trace.result;
+  r.weight = trace.initialWeight(cb.fireflyFilteringLuminanceThreshold);
+  ptCommitInitial(pixel, r);
+}
+
+// An extra local draw and a shifted sample share the same first-bounce
+// bridge. Only replay can replace a directional draw with a connection.
+float3 ptTraceSample(uint2 pixel, inout PTTrace trace)
+{
+  const PTReservoir source = trace.result;
+  ptDissolveRng = createRNG(trace.rngPixel(), source.frame, 1033);
+  GeometryFlags flags = geometryFlagsReadFromGBuffer(pixel, SharedFlags);
+  const PolymorphicSurfaceMaterialInteraction interaction = ptReadMaterial(pixel);
+  const OpaqueSurfaceMaterialInteraction material = opaqueSurfaceMaterialInteractionCreate(interaction);
+  const MinimalRayInteraction view = ptReadView(pixel);
+  uint packedTBN;
+  const MinimalSurfaceInteraction surface = minimalSurfaceInteractionReadFromGBufferWithErrorDeferTangents(
+    pixel, PrimaryWorldPositionWorldTriangleNormal, PTPositionError, packedTBN);
+  Ray primary = (Ray)0;
+  primary.spreadAngle = float16_t(cb.screenSpacePixelSpreadHalfAngle);
+  uint medium = SharedMediumMaterialIndex[pixel];
+  bool inside = flags.insideMedium;
+  bool mediumChanged;
+  Ray ray;
+  float3 throughput;
+  float roughness;
+  uint8_t lobe;
+  float lobePdf;
+  float pdf;
+  bool specular;
+  float firstBounceSurvival;
+  // The optional Bayer lobe dither has its own frame sequence. Leave
+  // those paths on the standard independent layers.
+  const uint draw = cb.enableFirstBounceLobeProbabilityDithering ? 0u : source.drawIndex();
+  sampleIndirectRayForFirstBounce(u16vec2(trace.rngPixel()), ptPrimaryFrame(source.frame, draw), ptPrimaryMask(draw),
+#ifdef RESTIR_PT_REPLAY
+    source,
+#endif
+    primary,
+    SharedIntegrationSurfacePdf[pixel], view, surface, interaction, cb.sssArgs.disableThinOpaqueInSecondaryRays,
+    medium, inside, mediumChanged, ray, throughput, roughness, lobe, lobePdf, pdf, specular, firstBounceSurvival);
+  trace.survival = firstBounceSurvival;
+  trace.result.path = (source.path & ~kPTFirstSpecular) | (specular ? kPTFirstSpecular : 0u);
+  if (!(pdf > 0.0f) || !any(throughput > 0.0f) || mediumChanged)
+  {
+    return 0.0f;
+  }
+
+  // Match the first-ray textures written by the direct integrator.
+  const float neePdf = NEECacheUtils.calculateBSDFSampleTotalPDF(material, view.viewDirection, ray.direction, pdf, specular);
+  if (source.reconnectDepth() != 1u)
+  {
+    ray.direction = signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(sphereDirectionToSnorm2x16(ray.direction)));
+  }
+  flags.firstSampledLobeIsSpecular = specular;
+  const float distance = PrimaryHitDistance[pixel];
+  ptStartPath(trace, material, surface.geometryNormal, view.viewDirection, distance, ray.origin, ray.direction, float16_t(pdf));
+
+  IndirectPathTextures textures;
+  textures.PrimaryWorldPositionWorldTriangleNormal = PrimaryWorldPositionWorldTriangleNormal;
+  textures.IndirectRadianceHitDistance = IndirectRadianceHitDistance;
+  float3 radiance;
+  integrateIndirectPath(u16vec2(pixel), u16vec2(pixel), u16vec2(pixel), u16vec2(pixel),
+    INTEGRATE_INDIRECT_SBT_OFFSET_STANDARD, textures, flags, medium, ray.origin, ray.direction,
+    float3(f16vec3(throughput)), float16_t(ray.coneRadius), FirstHitPerceptualRoughness[pixel],
+    float16_t(lobePdf), float16_t(pdf), neePdf, false,
+    cameraVisibilityAfterSample(true, surfaceMaterialTypeOpaque, lobe), trace, radiance, distance, false);
+  return radiance;
+}
+
+#ifndef RESTIR_PT_REPLAY
+void ptAddPaths(uint2 pixel, GeometryFlags flags)
+{
+  PTReservoir prior = PTReservoir::unpack(PTCurrent[ptIndex(pixel)]);
+  if (!(prior.confidence > 0.0f))
+  {
+    return;
+  }
+  const uint last = ptLastInitialSample(ptArgs.extraSamples, ptArgs.reuseFlags, prior.material);
+  float4 fresh = IndirectRadianceHitDistance[pixel];
+  [loop]
+  for (uint index = 1u; index <= last; ++index)
+  {
+    PTTrace trace = (PTTrace)0;
+    trace.result.seed = ptPackPixel(pixel);
+    trace.result.frame = ptSampleFrame(cb.frameIdx, index);
+    trace.result.path = (ptDrawInSet(index) << 6) | kPTSeparateLights;
+    trace.result.confidence = 1.0f;
+    // The first draw is filtered by integrateIndirectPath. Filter each
+    // additional draw before averaging so its position in the sequence
+    // cannot change how much light survives the global firefly limit.
+    const float3 radiance = fireflyFiltering(ptTraceSample(pixel, trace), cb.fireflyFilteringLuminanceThreshold);
+    trace.result.weight = trace.initialWeight(cb.fireflyFilteringLuminanceThreshold);
+    PTReservoir result = ptAddInitial(prior, trace.result, index,
+      ptRandom(pixel, index < 4u ? 131u + index : 136u + index));
+
+    // Track the fresh guides independently of which replay seed won. Resolve
+    // owns SharedFlags, which other rays may still read during this dispatch.
+    const bool freshSpecular = flags.firstSampledLobeIsSpecular != prior.freshLobeChanged();
+    const bool sameLobe = trace.result.specular() == freshSpecular;
+    if (ptAccumulateFresh(fresh.rgb, radiance, index, sameLobe,
+        ptRandom(pixel, index < 4u ? 136u + index : 140u + index)))
+    {
+      if (!sameLobe)
+      {
+        result.path ^= kPTFreshLobeChanged;
+      }
+      fresh.a = trace.result.denoiserHitDistance();
+      if (cb.volumeArgs.enable && !flags.performedAnyPSR() && !flags.secondarySurfaceMask)
+      {
+        ReflectionSegment[pixel] = trace.result.hitDistance;
+      }
+    }
+
+    // Match the RGBA16F round trip between base draws. The fourth draw
+    // and any dark-surface refinement share a full-precision accumulator.
+    if (index < last && index < 3u)
+    {
+      fresh = f16tof32(f32tof16(sanitizeRadianceHitDistance(fresh)));
+    }
+    prior = result;
+  }
+  IndirectRadianceHitDistance[pixel] = sanitizeRadianceHitDistance(fresh.rgb, fresh.a);
+  ptCommitInitial(pixel, prior);
+}
+#else
+// Replay the donor's random choices at the receiving surface. The connection
+// replaces a directional draw, so its change of measure is the area PDF ratio.
+PTReservoir ptShift(uint2 pixel, PTReservoir source, out float jacobian)
+{
+  PTTrace trace = (PTTrace)0;
+  trace.result = source;
+  trace.result.target = 0.0f;
+  jacobian = 0.0f;
+  ptTraceSample(pixel, trace);
+
+  if (trace.matchedEndpoint)
+  {
+    jacobian = source.reconnectDepth() > 0u ? trace.result.reconnect.w / source.reconnect.w : 1.0f;
+  }
+  return trace.result;
+}
+#endif

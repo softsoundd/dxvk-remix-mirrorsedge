@@ -31,6 +31,13 @@
 #include "rtx/external/NRC.slangh"
 #include "rtx/algorithm/rng_offsets.slangh"
 
+#ifndef ENABLE_RESTIR_PT
+#define ENABLE_RESTIR_PT 0
+#endif
+#if ENABLE_RESTIR_PT
+#include "rtx/pass/restir_pt/trace.slangh"
+#endif
+
 // The maximum value to use in throughput-related division operations to prevent an overflow to infinity.
 // This effectively will clamp any throughput values higher than this value to this value during any division
 // operations as well. Set similarly to the materialMaximum value just below the limit of 16 bit floats.
@@ -71,7 +78,13 @@ struct PathState : IBasePayloadState
   // NV-DXVK end
   
   uint mediumMaterialIndex;
+#if ENABLE_RESTIR_PT
+  // Reconnection aims at a world-space point and needs full direction precision.
+  vec3 _direction;
+  PTTrace pt;
+#else
   f16vec3 _direction;
+#endif
   // Four packed bytes, so that they occupy one register instead of four.
   uint _packedBytes; // [0-7]: flags
                      //   continueResolving(bool:1b)
@@ -473,7 +486,11 @@ struct PathState : IBasePayloadState
   property vec3 direction
   {
       get { return _direction; }
+#if ENABLE_RESTIR_PT
+      set { _direction = newValue; }
+#else
       set { _direction = f16vec3(newValue); }
+#endif
   }
 
   // Track the portal ID that an indirect ray crosses
@@ -561,12 +578,31 @@ struct PathState : IBasePayloadState
     return useRussianRoulette;
   }
 
+  // A replay uses the donor's random draws at the receiver's screen position.
+  property uint2 samplePixel
+  {
+#ifdef RESTIR_PT_REPLAY
+    get { return pt.rngPixel(); }
+#else
+    get { return pixelCoordinate; }
+#endif
+  }
+
+  property uint sampleFrame
+  {
+#if ENABLE_RESTIR_PT
+    get { return pt.result.frame; }
+#else
+    get { return cb.frameIdx; }
+#endif
+  }
+
   // Note: Using separate accumulation for particles and whatever else as while they should be visible in reflections
   // through indirect paths, they do not need to be evaluated with particularly high quality. This is only done for the
   // first bounce as past that all particles and similar things will be skipped anyways.
   bool getSeparateUnorderedApproximationsActive()
   {
-    RNG rng = createRNG(pixelCoordinate, cb.frameIdx, 101);
+    RNG rng = createRNG(samplePixel, sampleFrame, 101);
     return cb.enableSeparateUnorderedApproximations &&
            cb.enableUnorderedResolveInIndirectRays &&
            bounceIteration <= 1 && 

@@ -381,6 +381,39 @@ namespace dxvk {
                                                     "Largest resolved FP16 radiance-component occupancy at primary hits.\n"
                                                     "Black: no entry, Green: < 12.5%, Yellow: < 50%, Red: >= 50%." },
 
+        {DEBUG_VIEW_RESTIR_PT_SOURCE, "ReSTIR PT Sample Source",
+                                      "Red marks a path from history. Green marks a new path from a neighbor. Blue "
+                                      "marks a new local path. Black means no reusable path." },
+        {DEBUG_VIEW_RESTIR_PT_RECONNECTION, "ReSTIR PT Reconnection",
+                                            "Green marks a connection at the first hit and orange a later "
+                                            "connection. Blue marks full random replay. Black means no reusable "
+                                            "path." },
+        {DEBUG_VIEW_RESTIR_PT_HISTORY, "ReSTIR PT History",
+                                       "Red shows age and green shows confidence. Blue shows how often the retained "
+                                       "path occurs nearby." },
+        {DEBUG_VIEW_RESTIR_PT_REPLAY_ERROR, "ReSTIR PT Replay Error",
+                                            "Replays each fresh path at its own pixel during temporal reuse. Green "
+                                            "marks agreement within 1%. Red shows larger errors. Blue marks a failed "
+                                            "shift." },
+        {DEBUG_VIEW_RESTIR_PT_REPROJECTION, "ReSTIR PT Reprojection",
+                                            "Green marks receiver motion and blue marks occluder motion. Red marks "
+                                            "rejected history. Black marks unsupported pixels." },
+        {DEBUG_VIEW_RESTIR_PT_RADIANCE, "ReSTIR PT Radiance Comparison",
+                                        "Shows luminance before first-bounce NEE. Red shows fresh light, green shows "
+                                        "reused light and blue shows the final blend." },
+        {DEBUG_VIEW_RESTIR_PT_ENDPOINT, "ReSTIR PT Initial Endpoint",
+                                        "Red marks an emitter hit, green a sampled light and yellow a separate "
+                                        "triangle sample. Blue marks sky or segment lighting." },
+        {DEBUG_VIEW_RESTIR_PT_PATH, "ReSTIR PT Initial Path",
+                                    "Red shows the initial reservoir luminance. Green marks a specular first bounce. "
+                                    "Blue marks paths longer than one bounce." },
+        {DEBUG_VIEW_RESTIR_PT_TEMPORAL_RADIANCE, "ReSTIR PT Temporal Radiance",
+                                                 "Red shows history before shifting. Green shows it after the shift "
+                                                 "and blue after limiting its weight. White indicates stable reuse." },
+        {DEBUG_VIEW_RESTIR_PT_EMISSION, "ReSTIR PT Emissive Hits",
+                                        "Shows fresh emissive hits before filtering. Green marks emitters in the NEE "
+                                        "cache. Red marks missing proposals at the first hit and blue at later hits." },
+
         {DEBUG_VIEW_SSS_DIFFUSION_PROFILE_SAMPLING,       "SSS Diffusion Profile Sampling" },
         {DEBUG_VIEW_NRD_INSTANCE_0_VALIDATION_LAYER,      "NRD Instance 0 Validation Layer", "Requires NRD and \"NRD/Common Settings/Validation Layer\" enabled" },
         {DEBUG_VIEW_NRD_INSTANCE_1_VALIDATION_LAYER,      "NRD Instance 1 Validation Layer", "Requires NRD and \"NRD/Common Settings/Validation Layer\" enabled" },

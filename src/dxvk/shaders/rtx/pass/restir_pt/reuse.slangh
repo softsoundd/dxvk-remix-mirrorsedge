@@ -1,0 +1,365 @@
+/*
+* Copyright (c) 2022-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+#include "rtx/pass/restir_pt/bridge.slangh"
+
+layout(r16f, binding = RESTIR_PT_DISOCCLUSION_MASK)
+RWTexture2D<float> PTDisocclusionMask;
+
+bool ptCompatible(uint2 pixel, uint2 other, PTReservoir center, PTReservoir donor, bool spatial, bool alternate = false)
+{
+  if (!(center.confidence > 0.0f && donor.confidence > 0.0f) ||
+      (center.material >> 16) != (donor.material >> 16))
+  {
+    return false;
+  }
+  const float roughness = float(center.material & 255u) / 255.0f;
+  const float otherRoughness = float(donor.material & 255u) / 255.0f;
+  const float albedoDifference = abs(float((center.material >> 8) & 255u) - float((donor.material >> 8) & 255u));
+  const float3 normal = signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(center.normal));
+  const float3 otherNormal = signedOctahedralToSphereDirection(snorm2x16ToFloat2x32(donor.normal));
+  if (abs(roughness - otherRoughness) > 0.15f || albedoDifference > 64.0f ||
+      dot(normal, otherNormal) < lerp(0.995f, 0.85f, min(roughness, otherRoughness)))
+  {
+    return false;
+  }
+
+  const float3 position = PrimaryWorldPositionWorldTriangleNormal[pixel].xyz;
+  const float distance = PrimaryHitDistance[pixel];
+  if (spatial)
+  {
+    if (!ptCanShare(center, donor, ptArgs.fireflyThreshold))
+    {
+      return false;
+    }
+    const float3 offset = PrimaryWorldPositionWorldTriangleNormal[other].xyz - position;
+    const float scale = min(distance, PrimaryHitDistance[other]);
+    return length(offset) < 0.06f * scale &&
+      max(abs(dot(normal, offset)), abs(dot(otherNormal, offset))) < 0.01f * scale;
+  }
+
+  const float4 motion = PTVirtualMotion[pixel];
+  if (!ptAcceptMotion(center.material, motion))
+  {
+    return false;
+  }
+  const float3 previous = ptUseWorldMotion(center.material, motion) ? position + motion.xyz : position;
+  const float3 delta = PreviousWorldPosition_WorldTriangleNormal[other].xyz - previous;
+  const MinimalSurfaceInteraction receiver = minimalSurfaceInteractionReadFromGBuffer(pixel, PrimaryWorldPositionWorldTriangleNormal);
+  const float depthTolerance = max(3.0f * cb.screenSpacePixelSpreadHalfAngle * distance, 2.0f * PTPositionError[pixel]);
+  return length(delta) < (alternate ? 0.06f : 0.03f) * distance &&
+    abs(dot(delta, receiver.geometryNormal)) < depthTolerance;
+}
+
+// PT history stores jittered hits. Ray Reconstruction uses unjittered motion.
+// Project the actual hit to match the previous sample grid as depth changes.
+float2 ptHistoryPosition(uint2 pixel, PTReservoir center)
+{
+  if (!(center.confidence > 0.0f))
+  {
+    return -1.0f;
+  }
+
+  const float4 motion = PTVirtualMotion[pixel];
+  if (!ptAcceptMotion(center.material, motion))
+  {
+    return -1.0f;
+  }
+  if (ptUseWorldMotion(center.material, motion) && !cb.forceStaticSceneMotionVectors)
+  {
+    const float3 hit = PrimaryWorldPositionWorldTriangleNormal[pixel].xyz + motion.xyz;
+    const float4 clip = mul(cb.camera.prevWorldToProjectionJittered, float4(hit, 1.0f));
+    if (clip.w > 0.0f)
+    {
+      return cameraNDCToScreenUV(cb.camera, clip.xy / clip.w) * float2(cb.camera.resolution);
+    }
+    return -1.0f;
+  }
+  // Reflections and remote cameras supply screen motion for the virtual hit.
+  return float2(pixel) + 0.5f + PTMotion[pixel];
+}
+
+void ptCheckDisocclusion(uint2 pixel, float2 previousPosition, float3 eye, float distance)
+{
+  const int2 base = int2(floor(previousPosition - 0.5f));
+  if (any(base < 0) || any(base + 1 >= int2(cb.camera.resolution)))
+  {
+    return;
+  }
+  float4 d;
+  [unroll]
+  for (uint i = 0u; i < 4u; ++i)
+  {
+    const int2 p = base + int2(i & 1u, i >> 1u);
+    const float3 delta = PreviousWorldPosition_WorldTriangleNormal[p].xyz - eye;
+    d[i] = dot(delta, delta);
+  }
+  if (ptOccludedFootprint(d, distance))
+  {
+    // Use the same discard value and log convention as the G-buffer.
+    // Only set marked pixels, leaving material and water resets intact.
+    PTDisocclusionMask[pixel] = cb.setLogValueForDisocclusionMaskForDLSSRR ? 9.21034037f : 10000.0f;
+  }
+}
+
+// Use the occluder's camera motion for a second history lookup (Lin et al., section 6.4).
+// A point at the same offset from the silhouette may already have history.
+// Replay still evaluates that proposal at the current receiver.
+bool ptFindAlternative(uint2 pixel, uint2 previous, float2 previousPosition, bool albedoDrop, out uint2 other)
+{
+  other = uint2(0u);
+  const float4 motion = PTVirtualMotion[pixel];
+  const float3 eye = cameraGetPreviousWorldPosition(cb.camera);
+  const float3 blocker = PreviousWorldPosition_WorldTriangleNormal[previous].xyz;
+  const float3 surface = PrimaryWorldPositionWorldTriangleNormal[pixel].xyz;
+  const float distance = length(surface + motion.xyz - eye);
+  if (!(motion.w >= 0.0f && length(blocker - eye) < distance * (1.0f - 4.0f * cb.screenSpacePixelSpreadHalfAngle)))
+  {
+    return false;
+  }
+  const float4 view = mul(cb.camera.translatedWorldToView, float4(blocker - cameraGetWorldPosition(cb.camera), 1.0f));
+  const float4 clip = mul(cb.camera.viewToProjection, view);
+  const float4 prevClip = mul(cb.camera.prevTranslatedWorldToProjection, float4(blocker - eye, 1.0f));
+  if (!(clip.w > 0.0f && prevClip.w > 0.0f))
+  {
+    return false;
+  }
+  const float2 resolution = float2(cb.camera.resolution);
+  const float2 from = cameraNDCToScreenUV(cb.camera, prevClip.xy / prevClip.w) * resolution;
+  const float2 to = cameraNDCToScreenUV(cb.camera, clip.xy / clip.w) * resolution;
+  if ((ptArgs.reuseFlags & RESTIR_PT_MARK_DISOCCLUSIONS) != 0u &&
+      (albedoDrop || ptThinReveal(from - to, PTMotion[pixel])))
+  {
+    ptCheckDisocclusion(pixel, previousPosition, eye, distance);
+  }
+  // Apply the blocker motion relative to the receiver. Keep the
+  // subpixel offset of the receiver's jittered history lookup.
+  const float2 origin = previousPosition - PTMotion[pixel];
+  return ptAlternatePixel(origin, from, to, cb.camera.resolution, other) && any(other != previous);
+}
+
+#ifndef RT_TRACE_RAY
+groupshared float ptPartnerMIS[kPTLaneCount];
+#endif
+
+void ptReuse(uint2 dispatchPixel, uint lane, uint2 group)
+{
+  const bool spatial = (ptArgs.reuseFlags & RESTIR_PT_SPATIAL_PASS) != 0u;
+  const bool interleave = (ptArgs.reuseFlags & RESTIR_PT_INTERLEAVE) != 0u;
+  const uint phase = ptArgs.reuseFlags >> RESTIR_PT_PHASE_SHIFT;
+  bool replay = true;
+  if (interleave && spatial)
+  {
+    ptExpandSpatialTile(dispatchPixel, group, phase);
+#ifdef RT_TRACE_RAY
+    // The compact launch covers full tiles. Only compute needs padded
+    // lanes for the subsequent group barrier.
+    if (any(dispatchPixel >= cb.camera.resolution))
+    {
+      return;
+    }
+#endif
+  }
+  else if (interleave)
+  {
+    const uint2 blocks = (cb.camera.resolution + 1u) / 2u;
+    const uint2 page = dispatchPixel / blocks;
+    if (any(page >= 2u))
+    {
+      return;
+    }
+    replay = all(page == 0u);
+    if (!replay && !(ptArgs.reuseFlags & RESTIR_PT_MARK_DISOCCLUSIONS))
+    {
+      return;
+    }
+    dispatchPixel = ptInterleavedCoord(dispatchPixel % blocks, phase + page.x + 2u * page.y);
+  }
+  const uint partner = ptPartner(lane, group, cb.frameIdx);
+  const bool inBounds = all(dispatchPixel < cb.camera.resolution);
+  const uint2 pixel = spatial ? ptTranslate(dispatchPixel, cb.camera.resolution, cb.frameIdx) : dispatchPixel;
+  PTReservoir center = (PTReservoir)0;
+  if (inBounds)
+  {
+    center = PTReservoir::unpack(PTCurrent[ptIndex(pixel)]);
+  }
+  uint2 other = 0u;
+  float2 previousPosition = 0.0f;
+  bool paired = inBounds;
+  if (spatial)
+  {
+    const uint2 partnerPixel = group * RESTIR_PT_GROUP_SIZE +
+      uint2(partner % RESTIR_PT_GROUP_SIZE, partner / RESTIR_PT_GROUP_SIZE);
+    other = ptTranslate(partnerPixel, cb.camera.resolution, cb.frameIdx);
+    paired = paired && all(partnerPixel < cb.camera.resolution) &&
+      all(abs(int2(other) - int2(pixel)) < RESTIR_PT_GROUP_SIZE);
+  }
+  else if (inBounds)
+  {
+    previousPosition = ptHistoryPosition(pixel, center);
+    paired = all(previousPosition >= 0.0f) && all(previousPosition < float2(cb.camera.resolution));
+    other = paired ? uint2(previousPosition) : uint2(0u);
+  }
+
+  PTReservoir donor = (PTReservoir)0;
+  bool alternate = false;
+  const bool checkReplay = cb.debugView == DEBUG_VIEW_RESTIR_PT_REPLAY_ERROR && !spatial;
+  if (checkReplay)
+  {
+    // Check the entire sampling bridge, including first-bounce quantization.
+    paired = inBounds;
+    other = pixel;
+    donor = center;
+  }
+  else if (paired)
+  {
+    // Temporal updates the center in place. Never read another lane's output.
+    if (spatial)
+    {
+      donor = PTReservoir::unpack(PTCurrent[ptIndex(other)]);
+    }
+    else
+    {
+      donor = PTReservoir::unpack(PTHistory[ptIndex(other)]);
+    }
+    paired = ptCompatible(pixel, other, center, donor, spatial);
+    if (!paired && !spatial && ptUseWorldMotion(center.material, PTVirtualMotion[pixel]))
+    {
+      uint2 candidate;
+      const bool albedoDrop = donor.confidence > 0.0f && (donor.material >> 16) == 0u &&
+        ptAlbedoDrop(center.material, donor.material);
+      // Mask-only lanes still check the reveal, but need no second donor.
+      if (ptFindAlternative(pixel, other, previousPosition, albedoDrop, candidate) && replay)
+      {
+        other = candidate;
+        donor = PTReservoir::unpack(PTHistory[ptIndex(other)]);
+        paired = ptCompatible(pixel, other, center, donor, false, true);
+        alternate = paired;
+      }
+    }
+  }
+
+  // The mask-only quadrants have finished reading the previous history.
+  if (!replay)
+  {
+    return;
+  }
+
+  if (inBounds && !spatial && cb.debugView == DEBUG_VIEW_RESTIR_PT_REPROJECTION)
+  {
+    const bool accepted = paired && donor.age < ptMaxAge(ptArgs.historyLength);
+    const float3 color = !accepted ? float3(1, 0, 0) : (alternate ? float3(0, 0, 1) : float3(0, 1, 0));
+    storeInDebugView(pixel, center.confidence > 0.0f ? color : float3(0.0f));
+  }
+
+  PTReservoir shifted = (PTReservoir)0;
+  float jacobian = 0.0f;
+  if (paired && (spatial || donor.age < ptMaxAge(ptArgs.historyLength)))
+  {
+    if (!spatial)
+    {
+      uint duplicates = 0u;
+      if (ptArgs.reduceDuplication)
+      {
+        duplicates = PTDuplication[other];
+      }
+      donor.confidence = ptHistoryConfidence(donor.confidence, ptArgs.historyLength, duplicates, alternate);
+      donor.age++;
+    }
+    if (donor.valid())
+    {
+      shifted = ptShift(pixel, donor, jacobian);
+      if (!ptValidJacobian(jacobian) || !isfinite(shifted.importance()))
+      {
+        shifted = (PTReservoir)0;
+        jacobian = 0.0f;
+      }
+    }
+    else
+    {
+      // Compatible zero-light samples count toward confidence without a ray.
+      shifted.confidence = donor.confidence;
+    }
+  }
+
+  if (checkReplay && inBounds)
+  {
+    const float error = length(shifted.target - center.target) / max(length(center.target), 1e-5f);
+    const float3 color = jacobian == 0.0f ? float3(0, 0, 1) :
+      (error < 0.01f ? float3(0, 1, 0) : float3(saturate(error), 0, 0));
+    storeInDebugView(pixel, center.valid() ? color : float3(0.0f));
+  }
+
+  float centerMIS = 1.0f;
+  float donorMIS = 0.0f;
+  if (spatial)
+  {
+    if (jacobian > 0.0f)
+    {
+      const float own = donor.confidence * donor.importance();
+      donorMIS = ptBalance(own, center.confidence * shifted.importance() * jacobian);
+    }
+#ifdef RT_TRACE_RAY
+    // Ray-generation invocations do not form compute workgroups. Store the
+    // shifted sample for the reciprocal exchange in the old history page.
+    PTHistory[ptIndex(pixel)] = ptPackShift(shifted, donorMIS, jacobian);
+    return;
+#else
+    // Padded lanes must participate in the barrier, even on a partial tile.
+    ptPartnerMIS[lane] = jacobian > 0.0f ? donorMIS : 1.0f;
+    GroupMemoryBarrierWithGroupSync();
+    centerMIS = ptPartnerMIS[partner];
+#endif
+  }
+  else if (shifted.confidence > 0.0f)
+  {
+    // Use confidence MIS in time. Every path is re-evaluated in the current
+    // scene, so no acceleration structure from the last frame is needed.
+    donorMIS = ptTemporalWeight(shifted.confidence, donor.importance(), shifted.importance() * jacobian);
+    centerMIS = 1.0f - donorMIS;
+  }
+
+  if (inBounds && !spatial && cb.debugView == DEBUG_VIEW_RESTIR_PT_TEMPORAL_RADIANCE)
+  {
+    // Apply the same confidence factor on both sides of the shift.
+    // A rejected or expired proposal has zero shifted energy.
+    const float balance = ptBalance(donor.confidence, 1.0f);
+    const float previous = paired ? donor.importance() * donor.weight : 0.0f;
+    const float current = shifted.importance() * shifted.weight * jacobian;
+    storeInDebugView(pixel, float3(balance * previous, balance * current, donorMIS * current));
+  }
+
+  if (inBounds)
+  {
+    const PTReservoir result = ptCombine(center, shifted, centerMIS, donorMIS, jacobian,
+      ptRandom(pixel, spatial ? 129u : 128u), spatial);
+    if (spatial)
+    {
+      PTHistory[ptIndex(pixel)] = result.pack();
+    }
+    else
+    {
+      PTCurrent[ptIndex(pixel)] = result.pack();
+    }
+  }
+}

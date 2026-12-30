@@ -22,6 +22,7 @@
 #pragma once
 
 #include "rtx_resources.h"
+#include "rtx_restir_pt.h"
 #include "rtx/pass/raytrace_args.h"
 
 namespace dxvk {
@@ -58,5 +59,6 @@ namespace dxvk {
     void logIntegrateIndirectMode();
     
     IntegrateIndirectMode m_integrateIndirectMode;
+    ReSTIRPT m_restirPT;
   };
 }

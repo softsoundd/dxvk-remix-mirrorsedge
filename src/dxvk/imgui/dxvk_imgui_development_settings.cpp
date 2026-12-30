@@ -496,6 +496,10 @@ namespace dxvk {
           resourceAliasingQueryText += "NRC)";
         } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
           resourceAliasingQueryText += "ReSTIR-GI)";
+        } else if (RtxOptions::useReSTIRPT()) {
+          resourceAliasingQueryText += "ReSTIR-PT)";
+        } else if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC) {
+          resourceAliasingQueryText += "SHaRC)";
         } else {
           resourceAliasingQueryText += "ImportanceSampled)";
         }

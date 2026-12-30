@@ -75,6 +75,7 @@ foreach name, entry : {
   'cloud_march' : 'testCloudMarch',
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',
+  'restir_pt' : 'testRestirPT',
   'pom_trace' : 'testPomTrace',
   'ue3_game_tiling' : 'testUe3GameTiling',
 }
@@ -95,7 +96,9 @@ foreach name, entry : {
       include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with : [ dxvk_lib ],
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
   else
+    # The CPU prelude lacks the 16-bit min used by normal packing.
     exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
+      cpp_args : name == 'restir_pt' ? ['-DU16_min=U32_min'] : [],
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
   endif
   test('test_' + name, exe, env : test_env)

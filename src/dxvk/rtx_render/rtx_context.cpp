@@ -43,6 +43,7 @@
 #include "rtx_xess.h"
 #include "rtx_rtxdi_rayquery.h"
 #include "rtx_restir_gi_rayquery.h"
+#include "rtx_restir_pt.h"
 #include "rtx_composite.h"
 #include "rtx_debug_view.h"
 
@@ -820,6 +821,14 @@ namespace dxvk {
       // The output rect rather than the whole target, so a letterboxed or resized view renders at its own size.
       const VkExtent3D downscaledExtent = setDownscaleExtent(outputExtent);
 
+      // ReSTIR GI can require different gradient resources. Select it before validating the new extent.
+      if (RtxOptions::useReSTIRPT() && !ReSTIRPT::checkIsSupported(m_device.ptr(), downscaledExtent)) {
+        ONCE(Logger::warn(str::format("[RTX] ReSTIR PT reservoir at ", downscaledExtent.width, "x", downscaledExtent.height,
+          " exceeds maxStorageBufferRange of ", m_device->properties().core.properties.limits.maxStorageBufferRange,
+          " bytes. Switching to ReSTIR GI.")));
+        RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI, RtxOptionLayer::getQualityLayer());
+      }
+
       if (!getResourceManager().validateRaytracingOutput(downscaledExtent, outputExtent)) {
         Logger::debug("Raytracing output resources were not available to use this frame, so we must re-create inline.");
 
@@ -1562,6 +1571,12 @@ namespace dxvk {
     constants.russianRoulette1stBounceMaxContinueProbability = RtxOptions::russianRoulette1stBounceMaxContinueProbability();
     constants.pathMinBounces = RtxOptions::pathMinBounces();
     constants.pathMaxBounces = RtxOptions::pathMaxBounces();
+    if (RtxOptions::useReSTIRPT()) {
+      // In dark rooms the first nonzero contribution often arrives at the second hit.
+      // Share the floor with the direct pass so fresh sampling and replay agree on the PDF.
+      const uint8_t minBounces = std::min<uint8_t>(constants.pathMaxBounces, 2);
+      constants.pathMinBounces = std::max(constants.pathMinBounces, minBounces);
+    }
     // Note: Probability adjustments always in the 0-1 range and therefore less than FLOAT16_MAX.
     constants.opaqueDiffuseLobeSamplingProbabilityZeroThreshold =
       glm::packHalf1x16(RtxOptions::opaqueDiffuseLobeSamplingProbabilityZeroThreshold());
@@ -1956,9 +1971,9 @@ namespace dxvk {
       constants.writePrimaryDenoisingNormal = willNrdDenoise;
 
       // The primary virtual motion vector is not an NRD guide alone - RTXDI temporal reuse and gradients,
-      // ReSTIR GI temporal reuse and the worldMotion debug screenshot all read it.
+      // ReSTIR GI and PT temporal reuse and the worldMotion debug screenshot all read it.
       constants.writePrimaryVirtualMotionVector =
-        willNrdDenoise || RtxOptions::useRTXDI() || restirGI.isActive() || RtxOptions::captureDebugImage();
+        willNrdDenoise || RtxOptions::useRTXDI() || restirGI.isActive() || RtxOptions::useReSTIRPT() || RtxOptions::captureDebugImage();
     }
 
     // Force static-scene primary motion vectors (camera motion still accounted for), avoiding

@@ -205,7 +205,11 @@ bool sampleLightAdvancedRIS(
   float selectedLightTargetPdf = 0.0f;
   float weightSum = 0.0f;
 
+#if defined(ENABLE_RESTIR_PT) && ENABLE_RESTIR_PT
+  RAB_RandomSamplerState rtxdiRNG = RAB_InitRandomSampler(randomState.pixelIdx, randomState.temporalIdx, 3);
+#else
   RAB_RandomSamplerState rtxdiRNG = RAB_InitRandomSampler(randomState.pixelIdx, cb.frameIdx, 3);
+#endif
   float2 sampleCoordinates = float2(RAB_GetNextRandom(rtxdiRNG), RAB_GetNextRandom(rtxdiRNG));
 
   [unroll]

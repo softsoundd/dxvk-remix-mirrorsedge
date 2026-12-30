@@ -231,6 +231,7 @@
 
 #include <rtx_shaders/integrate_nee.h>
 #include <rtx_shaders/integrate_nee_restir_gi.h>
+#include <rtx_shaders/integrate_nee_restir_pt.h>
 #include <rtx_shaders/visualize_nee.h>
 
 #include "dxvk_scoped_annotation.h"
@@ -387,6 +388,11 @@ namespace dxvk {
       END_PARAMETER()
     };
 
+    class ReSTIRPTNEEShader : public IntegrateNEEShader {
+    public:
+      PUSH_CONSTANTS(uint32_t)
+    };
+
     class VisualizeNEEShader : public ManagedShader {
       SHADER_SOURCE(VisualizeNEEShader, VK_SHADER_STAGE_COMPUTE_BIT, visualize_nee)
 
@@ -438,7 +444,11 @@ namespace dxvk {
       return useNeeCache && !includePortals && !pomEnabled && wboitEnabled;
     }
 
-    Rc<DxvkShader> getIntegrateNEEShader(const bool reSTIRGIActive) {
+    Rc<DxvkShader> getIntegrateNEEShader(bool reSTIRGIActive, bool reSTIRPTActive) {
+      if (reSTIRPTActive) {
+        return GET_SHADER_VARIANT(VK_SHADER_STAGE_COMPUTE_BIT, ReSTIRPTNEEShader, integrate_nee_restir_pt);
+      }
+
       if (reSTIRGIActive) {
         return GET_SHADER_VARIANT(VK_SHADER_STAGE_COMPUTE_BIT, IntegrateNEEShader, integrate_nee_restir_gi);
       }
@@ -449,7 +459,8 @@ namespace dxvk {
 
   DxvkPathtracerIntegrateIndirect::DxvkPathtracerIntegrateIndirect(DxvkDevice* device) 
     : CommonDeviceObject(device)
-    , m_integrateIndirectMode(IntegrateIndirectMode::Count) {
+    , m_integrateIndirectMode(IntegrateIndirectMode::Count)
+    , m_restirPT(device) {
   }
 
   void DxvkPathtracerIntegrateIndirect::prewarmShaders(DxvkPipelineManager& pipelineManager) const {
@@ -466,9 +477,14 @@ namespace dxvk {
     // supported on a given platform, as this fact will not change during runtime either).
     const bool portalsEnabled = RtxOptions::rayPortalModelTextureHashes().size() > 0;
 
+    if (RtxOptions::useReSTIRPT() || RtxOptions::Shader::prewarmAllVariants()) {
+      ReSTIRPT::prewarmShaders(pipelineManager, isShaderExecutionReorderingSupported, isOpacityMicromapSupported);
+    }
+
     if (RtxOptions::Shader::prewarmAllVariants()) {
-      getIntegrateNEEShader(false);
-      getIntegrateNEEShader(true);
+      getIntegrateNEEShader(false, false);
+      getIntegrateNEEShader(true, false);
+      getIntegrateNEEShader(false, true);
 
       for (int32_t nrcEnabled = isNrcSupported ? 1 : 0; nrcEnabled >= 0; nrcEnabled--) {
         for (int32_t useNeeCache = 1; useNeeCache >= 0; useNeeCache--) {
@@ -521,7 +537,10 @@ namespace dxvk {
       const bool mayUseCamera = RtxOptions::RaytracedRenderTarget::enable() &&
         (!RtxOptions::raytracedRenderTargetTextures().empty() || D3D9Rtx::autoRaytracedRenderTargetFromFullscreenComposite());
 
-      getIntegrateNEEShader(RtxOptions::useReSTIRGI());
+      getIntegrateNEEShader(RtxOptions::useReSTIRGI(), RtxOptions::useReSTIRPT());
+      if (RtxOptions::useReSTIRPT()) {
+        return;
+      }
 
       for (int32_t includesPortals = portalsEnabled; includesPortals >= 0; includesPortals--) {
         // Prewarm POM on and off, as that can change based on game content (if nothing in the frame has a height texture, then POM turns off)
@@ -595,6 +614,9 @@ namespace dxvk {
       case IntegrateIndirectMode::NeuralRadianceCache:
         Logger::info("[RTX] Integrate Indirect Mode: Neural Radiance Cache - activated");
         break;
+      case IntegrateIndirectMode::ReSTIRPT:
+        Logger::info("[RTX] Integrate Indirect Mode: ReSTIR PT Enhanced - activated");
+        break;
       case IntegrateIndirectMode::SHaRC:
         Logger::info("[RTX] Integrate Indirect Mode: Spatially Hashed Radiance Cache - activated");
         break;
@@ -649,7 +671,7 @@ namespace dxvk {
     ctx->bindResourceView(INTEGRATE_INDIRECT_BINDING_SHARED_SUBSURFACE_DATA_INPUT, rtOutput.m_downscaled.sharedSubsurfaceData.view, nullptr);
     ctx->bindResourceView(
       INTEGRATE_INDIRECT_BINDING_SHARED_INTEGRATION_SURFACE_PDF_INPUT,
-      RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC
+      (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::SHaRC || m_restirPT.isActive())
         ? rtOutput.m_downscaled.sharedIntegrationSurfacePdf.view(Resources::AccessType::Read)
         : nullptr,
       nullptr);
@@ -726,6 +748,11 @@ namespace dxvk {
 
     DebugView& debugView = ctx->getDevice()->getCommon()->metaDebugView();
     ctx->bindResourceView(INTEGRATE_INSTRUMENTATION, debugView.getInstrumentation(), nullptr);
+
+    if (m_restirPT.isActive()) {
+      m_restirPT.dispatch(*ctx, rtOutput);
+      return;
+    }
 
     const bool nrcEnabled = nrc.isActive();
 
@@ -844,7 +871,15 @@ namespace dxvk {
     reSTIRGI.bindIntegrateIndirectNeeResources(*ctx);
 
     // The variant must match cb.enableReSTIRGI, which is also set from isActive().
-    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getIntegrateNEEShader(reSTIRGI.isActive()));
+    const bool usePT = m_restirPT.isActive();
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, getIntegrateNEEShader(reSTIRGI.isActive(), usePT));
+    if (usePT) {
+      // Stratify the primary light independently of the indirect path budget.
+      const uint32_t count = ReSTIRPT::useInterleavedReuse(rtOutput.m_raytraceArgs.enableDLSSRR)
+        ? ReSTIRPT::kMaxInitialSamples : ReSTIRPT::getInitialSampleCount();
+      ctx->setPushConstantBank(DxvkPushConstantBank::RTX);
+      ctx->pushConstants(0, sizeof(count), &count);
+    }
     SparseRendering::dispatchCompactedConsumer(*ctx, rtOutput, workgroups);
 
     // Visualize the nee cache when debug view is chosen.

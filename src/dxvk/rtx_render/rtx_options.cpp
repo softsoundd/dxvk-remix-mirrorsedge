@@ -444,25 +444,29 @@ namespace dxvk {
     };
 
     auto applyIndirectPreset = [&](NeuralRadianceCache::QualityPreset nrcPreset, SpatiallyHashedRadianceCache::QualityPreset sharcPreset) {
+      const auto mode = RtxOptions::integrateIndirectMode();
       // Preserve ReSTIR GI selected by a cache support fallback.
-      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI) {
+      if (mode == IntegrateIndirectMode::ReSTIRGI) {
         return;
       }
 
-      if (RtxOptions::integrateIndirectMode() == IntegrateIndirectMode::NeuralRadianceCache) {
+      if (mode == IntegrateIndirectMode::NeuralRadianceCache) {
         if (NeuralRadianceCache::checkIsSupported(device)) {
-          RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::NeuralRadianceCache);
           common->metaNeuralRadianceCache().setQualityPreset(nrcPreset);
         } else {
           Logger::warn("[RTX] Neural Radiance Cache is not supported. Switching indirect illumination mode to ReSTIR GI.");
           RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI);
         }
       } else if (SpatiallyHashedRadianceCache::checkIsSupported(device)) {
-        RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::SHaRC);
+        // Keep the SHaRC preset current while PT is active.
+        // A quality-layer override would mask subsequent user selections.
+        if (mode != IntegrateIndirectMode::SHaRC && mode != IntegrateIndirectMode::ReSTIRPT) {
+          RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::SHaRC);
+        }
         using SharcOptions = SpatiallyHashedRadianceCache::SharcOptions;
         SharcOptions::qualityPreset.setImmediately(sharcPreset);
         SharcOptions::onQualityPresetChanged(device);
-      } else {
+      } else if (mode != IntegrateIndirectMode::ReSTIRPT) {
         Logger::warn("[RTX] SHaRC requires shaderInt64 and shaderBufferInt64Atomics. Switching to ReSTIR GI.");
         RtxOptions::integrateIndirectMode.setImmediately(IntegrateIndirectMode::ReSTIRGI);
       }

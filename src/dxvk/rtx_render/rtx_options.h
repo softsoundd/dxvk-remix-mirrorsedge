@@ -188,7 +188,8 @@ namespace dxvk {
     ReSTIRGI = 1,            // Importance Sampled + ReSTIR GI integrations
     NeuralRadianceCache = 2, // Implements a live trained neural network to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.
     SHaRC = 3,               // Implements a Spatially Hashed Radiance Cache (SHaRC) to provide a world space radiance cache and allow the pathtracer to terminate paths earlier into the cache.        
-  
+    ReSTIRPT = 4,            // Reuses indirect paths with random replay and reconnection.
+
     Count
   };
 
@@ -633,7 +634,9 @@ namespace dxvk {
                    "2: RTX Neural Radiance Cache (NRC). NRC is an AI based world space radiance cache. It is live trained by the path tracer\n"
                    "   and remains available as an alternative cache path.\n"
                    "3: Spatially Hashed Radiance Cache (SHaRC). SHaRC is the default world-space radiance cache. It uses a spatial hash\n"
-                   "   to store radiance and allows paths to terminate early by looking up cached values.\n",
+                   "   to store radiance and allows paths to terminate early by looking up cached values.\n"
+                   "4: ReSTIR PT Enhanced (experimental). Reuses indirect paths across pixels and frames, including glossy bounces.\n"
+                   "   Requires additional tracing and memory. Sparse rendering is suspended while this mode is active.\n",
                    args.environment = "RTX_INTEGRATE_INDIRECT_MODE",
                    args.flags = RtxOptionFlags::UserSetting);
     RTX_OPTION_ARGS("rtx", UpscalerType, upscalerType, UpscalerType::DLSS, "Upscaling boosts performance with varying degrees of image quality tradeoff depending on the type of upscaler and the quality mode/preset.",
@@ -1925,6 +1928,10 @@ namespace dxvk {
 
     static bool useReSTIRGI() {
       return integrateIndirectMode() == IntegrateIndirectMode::ReSTIRGI;
+    }
+
+    static bool useReSTIRPT() {
+      return integrateIndirectMode() == IntegrateIndirectMode::ReSTIRPT;
     }
 
     static bool shouldConvertToLight(const XXH64_hash_t& h) {
