@@ -281,9 +281,8 @@ namespace dxvk {
                   "Textures on draw calls that should spawn Remix effect lights.\n"
                   "An effect light is a dynamic sphere light placed at the tagged draw call's geometry centroid; radius, intensity, color, and plasma-ball animation are controlled in the Runtime UI's Lighting > Effect Light section.");
     RTX_OPTION("rtx", fast_unordered_set, particleTextures, {},
-                  "Textures on draw calls that should be treated as particles.\n"
-                  "When objects are marked as particles more approximate rendering methods are leveraged allowing for more effecient and typically better looking particle rendering.\n"
-                  "Generally any billboard-like blended particle objects in the original application should be classified this way.");
+                  "Tag textures used by blended game particles such as smoke sprites.\n"
+                  "Remix simplifies lighting and transparency for these draws. Enable rtx.rasterParticles.enabled to rasterize supported particles.");
     RTX_OPTION("rtx", fast_unordered_set, hairCardTextures, {},
                   "Textures on draw calls that should be treated as alpha-tested hair cards.\n"
                   "Tagged materials preserve fine texture detail, render as cutouts instead of alpha blends, and disable backface culling.");
@@ -870,7 +869,7 @@ namespace dxvk {
                "See rtx.unorderedResolveMaxPrimaryCandidates.",
                args.minValue = 1u, args.maxValue = 1024u);
     RTX_OPTION_ARGS("rtx", float, unorderedResolveSkipOpacityThreshold, 0.0f,
-               "Unordered particle candidates whose opacity resolves at or below this value are skipped before the rest of their material and the lighting approximation are evaluated.\n"
+               "Skip particle hits at or below this opacity before evaluating approximate lighting.\n"
                "0 skips only fully transparent hits (the corners of a sprite outside its shape, alpha-tested texels), which contribute nothing to the weighted blend, so the image is unchanged. "
                "Raising it to rtx.resolveTransparencyThreshold matches what the ordered resolve already drops, at a small cost in stacks of very faint layers. A negative value disables the skip. "
                "Only applies with rtx.wboitEnabled.",

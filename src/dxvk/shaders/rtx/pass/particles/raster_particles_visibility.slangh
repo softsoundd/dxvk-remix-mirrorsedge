@@ -1,0 +1,97 @@
+#pragma once
+
+#include "rtx/pass/particles/raster_particles_edge.h"
+#include "rtx/pass/post_fx/post_fx_motion_blur_geometry_flags.slangh"
+#include "rtx/pass/sparse_rendering/compact_active_pixels.slangh"
+#include "rtx/utility/geometry_flags.slangh"
+
+layout(binding = RASTER_PARTICLES_BINDING_LINEAR_VIEW_Z)
+Texture2D<float> PrimaryLinearViewZ;
+
+layout(binding = RASTER_PARTICLES_BINDING_PRIMARY_SURFACE_FLAGS)
+Texture2D<uint> PrimarySurfaceFlags;
+
+layout(binding = RASTER_PARTICLES_BINDING_SHARED_FLAGS)
+Texture2D<uint16_t> SharedFlags;
+
+layout(binding = RASTER_PARTICLES_BINDING_PSR_FIRST_HIT_DISTANCE)
+Texture2D<float> PsrFirstHitDistance;
+
+layout(binding = RASTER_PARTICLES_BINDING_COMPACTED_PIXEL_INDICES)
+Texture2D<uint16_t> CompactedPixelIndices;
+
+layout(binding = RASTER_PARTICLES_BINDING_TILE_ACTIVE_COUNTS)
+Texture2D<uint2> TileActiveCounts;
+
+float rasterParticleTapVisibility(ivec2 tap, float viewDepth, float viewDistance, float fade)
+{
+  if (motionBlurSurfaceFlagsReadFromGBuffer(PrimarySurfaceFlags[tap]).isViewModel)
+  {
+    return 0.0f;
+  }
+
+  // Sparse rendering only stores the secondary G-buffer and shared flags for active pixels.
+  uvec2 slot;
+  if (compactedCoordinateFromPixelIfActive(CompactedPixelIndices, TileActiveCounts, uvec2(tap), cb.sparseRenderingArgs, slot))
+  {
+    const GeometryFlags flags = geometryFlagsReadFromGBuffer(ivec2(slot), SharedFlags);
+    if (flags.isViewModel)
+    {
+      return 0.0f;
+    }
+
+    // A single PSR lobe replaces the primary depth with its virtual hit. The secondary distance holds the mirror or glass.
+    if (flags.performedAnyPSR() && !flags.secondarySurfaceMask)
+    {
+      const float distance = PsrFirstHitDistance[slot];
+      if (distance > 0.0f)
+      {
+        if (viewDistance < distance)
+        {
+          return rasterTaggedParticleVisibility(distance, viewDistance, fade);
+        }
+        if (!flags.performPSTR)
+        {
+          return 0.0f;
+        }
+      }
+    }
+  }
+
+  const float sceneZ = PrimaryLinearViewZ[tap];
+  if (sceneZ == cb.primaryDirectMissLinearViewZ)
+  {
+    return 1.0f;
+  }
+  return rasterTaggedParticleVisibility(abs(sceneZ), viewDepth, fade);
+}
+
+// Interpolate visibility across the four jittered depth samples.
+// Interpolating depth itself would create false intersections at silhouettes.
+float rasterParticleSceneVisibility(vec2 outputPixel, float viewDepth, float viewDistance, float fade, uvec4 resolution,
+                                    vec2 jitter)
+{
+  const vec2 renderSize = vec2(resolution.zw);
+  const vec2 renderPixel = vec2(
+    rasterParticleRenderCoordinate(outputPixel.x, float(resolution.x), renderSize.x, jitter.x),
+    rasterParticleRenderCoordinate(outputPixel.y, float(resolution.y), renderSize.y, jitter.y));
+  const ivec2 base = ivec2(floor(renderPixel));
+  const vec2 f = renderPixel - floor(renderPixel);
+  float visible = 0.0f;
+  float lowest = 1.0f;
+  float highest = 0.0f;
+  for (uint i = 0; i < 4; ++i)
+  {
+    const ivec2 offset = ivec2(i & 1, i >> 1);
+    const ivec2 tap = clamp(base + offset, ivec2(0), ivec2(renderSize) - 1);
+    const float weight = (offset.x != 0 ? f.x : 1.0f - f.x) * (offset.y != 0 ? f.y : 1.0f - f.y);
+    if (weight > 0.0f)
+    {
+      const float tapVisible = rasterParticleTapVisibility(tap, viewDepth, viewDistance, fade);
+      visible += weight * tapVisible;
+      lowest = min(lowest, tapVisible);
+      highest = max(highest, tapVisible);
+    }
+  }
+  return rasterParticleSharpenEdge(visible, lowest, highest);
+}

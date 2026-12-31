@@ -148,8 +148,7 @@ bool opacityLightingApproxApplies(uint8_t resolveMode, Surface surface)
 #endif
 }
 
-// The volume radiance cache lookup of the opacity lighting approximation. Separate from applying it so a caller can
-// issue this lookup while other memory reads of the same hit are still in flight.
+// Callers can reject transparent hits before sampling the volume radiance cache.
 vec3 evalOpacityLightingApproxRadiance(SurfaceInteraction surfaceInteraction, vec3 shadingNormal, PortalSpace2BitsType portalSpace)
 {
 #ifdef RESOLVE_OPACITY_LIGHTING_APPROXIMATION
@@ -991,14 +990,7 @@ float oitDepthWeight(float hitT, float tMax)
   return exp(-cb.wboitDepthWeightTuning * z);
 }
 
-// Evaluates an opaque particle candidate of the unordered resolve through the particle path of
-// opaque_surface_material_interaction.slangh and accumulates its approximations. A pixel inside a dense particle
-// system visits many candidates, each a chain of dependent memory reads, so every texture read and the lighting lookup
-// are issued before any of them is consumed.
-// On the weighted blended path, candidates whose opacity resolves at or below cb.unorderedResolveSkipOpacityThreshold
-// are dropped: a zero-opacity hit changes neither the colour weights, the coverage nor the transmittance of the blend.
-// The binned path accumulates emission independently of opacity, so it never drops. Returns whether the candidate was
-// accumulated; a dropped candidate leaves the lookup's blue noise sequence as if it had never been looked up.
+// Rejected hits still provide sampler feedback but do not advance the volume cache's blue noise sequence.
 bool resolveUnorderedOpaqueParticleCandidate(
   uint8_t resolveMode,
   Surface surface, SurfaceInteraction surfaceInteraction,
@@ -1014,34 +1006,27 @@ bool resolveUnorderedOpaqueParticleCandidate(
   samplerFeedback.add(opaqueSurfaceMaterial.samplerFeedbackStamp, surfaceInteraction);
 #endif
 
-  const bool opacityLightingApprox = opacityLightingApproxApplies(resolveMode, surface);
-  vec3 opacityLightingRadiance = vec3(0.0f);
-
-#if defined(RESOLVE_OPACITY_LIGHTING_APPROXIMATION) && !defined(VOLUME_LIGHTING_NO_JITTER)
-  const RNG volumeSamplingRngBefore = volumeSamplingRng;
-#endif
-
-  if (opacityLightingApprox)
-  {
-    // Note: The lookup ignores the direction; the geometry normal stands in for the shading normal the full path passes.
-    opacityLightingRadiance = evalOpacityLightingApproxRadiance(surfaceInteraction, surfaceInteraction.geometryNormal, portalSpace);
-  }
-
   vec3 albedo;
   float opacity;
   vec3 hitEmissiveRadiance;
   opaqueSurfaceMaterialParticleResolve(opaqueSurfaceMaterial, surface, surfaceInteraction, samples, albedo, opacity, hitEmissiveRadiance);
 
 #ifdef UNORDERED_RESOLVE_WBOIT
+  // Zero opacity has no weight or coverage in WBOIT. The binned path can still add emission.
   if (cb.unorderedResolveSkipOpacityThreshold >= 0.0f && opacity <= cb.unorderedResolveSkipOpacityThreshold)
   {
-#if defined(RESOLVE_OPACITY_LIGHTING_APPROXIMATION) && !defined(VOLUME_LIGHTING_NO_JITTER)
-    volumeSamplingRng = volumeSamplingRngBefore;
-#endif
-
     return false;
   }
 #endif
+
+  const bool opacityLightingApprox = opacityLightingApproxApplies(resolveMode, surface);
+  vec3 opacityLightingRadiance = vec3(0.0f);
+
+  if (opacityLightingApprox)
+  {
+    // Isotropic lighting ignores the direction.
+    opacityLightingRadiance = evalOpacityLightingApproxRadiance(surfaceInteraction, surfaceInteraction.geometryNormal, portalSpace);
+  }
 
   // Note: Return value ignored, should never return false in this path unless there is a bug. Additionally, incoming radiance attenuation
   // set to 1.0 as attenuation will be manually added in later.
@@ -1257,10 +1242,21 @@ float resolveVertexUnorderedParticles<
       continue;
     }
 
-    // The approximations read only albedo, opacity, emission and position, so these hits skip tangents, motion and POM.
+    const uint8_t polymorphicType = rayInteraction.materialType;
+    const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
+    const bool useParticlePath = polymorphicType == surfaceMaterialTypeOpaque &&
+      opaqueSurfaceMaterialParticlePathSupported(opaqueSurfaceMaterial, surface);
+
     if (isTriangle)
     {
-      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(surface, rayInteraction, ray);
+      // Isotropic lighting only needs position. Generated UVs and full materials can need vertex normals.
+      Surface particleSurface = surface;
+      if (useParticlePath && surface.texcoordGenerationMode == uint(TexGenMode::None))
+      {
+        particleSurface.normalBufferIndex = BINDING_INDEX_INVALID;
+      }
+
+      surfaceInteraction = surfaceInteractionCreateWithoutMotion<SurfaceIgnoreTangents>(particleSurface, rayInteraction, ray);
     }
 
     if (!evalViewDistance(cb.viewDistanceArgs, cb.isZUp, cb.camera, surfaceInteraction.position) || isSurfaceClipped(surface, surfaceInteraction))
@@ -1268,17 +1264,13 @@ float resolveVertexUnorderedParticles<
       continue;
     }
 
-    const uint8_t polymorphicType = rayInteraction.materialType;
-
     float currentRadianceAttenuation = 1.0f;
     vec3 currentEmissiveRadiance = vec3(0.0f);
     bool handledInteraction = false;
 
     if (polymorphicType == surfaceMaterialTypeOpaque)
     {
-      const OpaqueSurfaceMaterial opaqueSurfaceMaterial = opaqueSurfaceMaterialCreate(memoryPolymorphicSurfaceMaterial);
-
-      if (opaqueSurfaceMaterialParticlePathSupported(opaqueSurfaceMaterial, surface))
+      if (useParticlePath)
       {
         if (!resolveUnorderedOpaqueParticleCandidate(
               resolveMode | resolveModeForceOpacityLightingApprox,

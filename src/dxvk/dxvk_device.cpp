@@ -35,6 +35,9 @@
 #include "rtx_render/rtx_xess.h"
 
 #include "rtx_render/rtx_sparse_rendering.h"
+// NV-DXVK start: Rasterized game particles
+#include "rtx_render/rtx_raster_particles.h"
+// NV-DXVK end
 
 namespace dxvk {
 
@@ -602,12 +605,22 @@ namespace dxvk {
     return m_dustParticles.get(m_device);
   }
 
+  // NV-DXVK start: Rasterized game particles
+  RtxRasterParticles& DxvkObjects::metaRasterParticles() {
+    return m_rasterParticles.get();
+  }
+  // NV-DXVK end
+
   RtxWaterSim& DxvkObjects::metaWaterSim() {
     return m_waterSim.get(m_device);
   }
 
   void DxvkObjects::onDestroy() {
     getRtxInitializer().onDestroy();
+
+    // NV-DXVK start: Rasterized game particles
+    metaRasterParticles().onDestroy();
+    // NV-DXVK end
 
     metaGeometryUtils().onDestroy();
     getSceneManager().onDestroy();

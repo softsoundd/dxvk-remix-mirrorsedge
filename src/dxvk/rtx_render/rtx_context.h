@@ -150,7 +150,7 @@ namespace dxvk {
     void clearRenderTarget(const Rc<DxvkImageView>& imageView, VkImageAspectFlags clearAspects, VkClearValue clearValue);
     void clearImageView(const Rc<DxvkImageView>& imageView, VkOffset3D offset, VkExtent3D extent, VkImageAspectFlags aspect, VkClearValue value);
 
-    void commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState);
+    void commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState, bool rasterParticle = false);
     void commitExternalGeometryToRT(std::unique_ptr<ExternalDrawState> state);
     void commitExternalLightToRT(remixapi_LightHandle handle);
     void queueExternalSkyDraw(ExternalDrawState&& state);
@@ -276,6 +276,8 @@ namespace dxvk {
     void dispatchPathTracing(const Resources::RaytracingOutput& rtOutput);
     void dispatchDemodulate(const Resources::RaytracingOutput& rtOutput);
     void dispatchNeeCache(const Resources::RaytracingOutput& rtOutput);
+    enum class ParticlePass { Tagged, Dust };
+    void dispatchRasterParticles(const Resources::RaytracingOutput& rtOutput, ParticlePass pass);
     void dispatchDLSS(const Resources::RaytracingOutput& rtOutput);
     void dispatchRayReconstruction(const Resources::RaytracingOutput& rtOutput);
     void dispatchDenoise(const Resources::RaytracingOutput& rtOutput);

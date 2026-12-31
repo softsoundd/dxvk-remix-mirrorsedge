@@ -25,6 +25,7 @@
 #include "rtx_glass_panels.h"
 #include "rtx_instance_manager.h"
 #include "rtx_ray_portal_manager.h"
+#include "rtx_raster_particles.h"
 #include "rtx_intersection_test.h"
 #include "rtx_geometry_initializer.h"
 #include "dxvk_device.h"
@@ -662,13 +663,18 @@ namespace dxvk {
       const bool hasLights = replacementInstance->lightBoundingBox.isValid();
       const bool hasMeshes = replacementInstance->geometryBoundingBox.isValid();
 
-      if (replacementInstance->frameLastSeen + numFramesToKeepObjects <= currentFrame) {
+      // An alpha-blended sprite drawn in both passes would be twice as dense.
+      // Retire only stale particle instances whose material is now being rasterized.
+      const bool movedToRaster = replacementInstance->frameLastSeen < currentFrame &&
+        CategoryFlags(replacementInstance->categoryFlags).test(InstanceCategories::Particle) &&
+        m_device->getCommon()->metaRasterParticles().hasQueuedMaterial(replacementInstance->materialHash);
+      if (movedToRaster || replacementInstance->frameLastSeen + numFramesToKeepObjects <= currentFrame) {
         bool keepAlive = false;
 
         // Only anti-cull RIs that have been matched at least once after creation.
         const bool isStable = (replacementInstance->frameLastSeen > replacementInstance->frameCreated);
 
-        if (!isCameraCut && isStable) {
+        if (!isCameraCut && isStable && !movedToRaster) {
           // Skinned and player model objects should always be GC'd when stale —
           // anti-culling them produces frozen poses or wrong positions.
           // Objects tagged IgnoreAntiCulling by the game config are also exempt.

@@ -95,6 +95,9 @@ namespace dxvk {
   class DxvkXeSS;
   class SpatiallyHashedRadianceCache;
   class SparseRendering;
+  // NV-DXVK start: Rasterized game particles
+  class RtxRasterParticles;
+  // NV-DXVK end
 
   class NGXContext;
 
@@ -353,6 +356,9 @@ namespace dxvk {
     }
 
     RtxDustParticles& metaDustParticles();
+    // NV-DXVK start: Rasterized game particles
+    RtxRasterParticles& metaRasterParticles();
+    // NV-DXVK end
 
     RtxParticleSystemManager& metaParticleSystem() {
       return m_particleSystem.get(m_device);
@@ -454,6 +460,9 @@ namespace dxvk {
     Active<DxvkSRGBDither>                  m_srgbDither;
     Lazy<RtxReflex>                         m_reflex;
     Lazy<RtxDustParticles>                  m_dustParticles;
+    // NV-DXVK start: Rasterized game particles
+    Lazy<RtxRasterParticles>                m_rasterParticles;
+    // NV-DXVK end
     Lazy<RtxParticleSystemManager>          m_particleSystem;
     Lazy<RtxPointInstancerSystem>            m_pointInstancerSystem;
     Lazy<RtxWaterSim>                       m_waterSim;

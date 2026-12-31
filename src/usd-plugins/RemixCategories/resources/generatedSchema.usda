@@ -60,7 +60,7 @@ class "RemixInstanceCategoryAPI" (
         displayName = "Hidden"
     )
     bool remix_category:particle = 0 (
-        doc = "Textures on draw calls that should be treated as particles.\nWhen objects are marked as particles more approximate rendering methods are leveraged allowing for more effecient and typically better looking particle rendering.\nGenerally any billboard-like blended particle objects in the original application should be classified this way."
+        doc = "Tag textures used by blended game particles such as smoke sprites.\nRemix simplifies lighting and transparency for these draws. Enable rtx.rasterParticles.enabled to rasterize supported particles."
         displayGroup = "Remix Categories"
         displayName = "Particle"
     )

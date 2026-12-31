@@ -20,6 +20,7 @@
 * DEALINGS IN THE SOFTWARE.
 */
 #include "rtx_dust_particles.h"
+#include "rtx_raster_particles.h"
 #include "dxvk_device.h"
 #include "rtx_render/rtx_shader_manager.h"
 
@@ -121,9 +122,11 @@ namespace dxvk {
   }
 
 
-  void setupRasterizerState(RtxContext* ctx, const Resources::Resource& output) {
+  void setupParticleRasterState(RtxContext* ctx, const Resources::Resource& output,
+                                VkPrimitiveTopology topology, VkBool32 depthClip,
+                                VkBlendFactor source, VkBlendFactor destination) {
     DxvkInputAssemblyState iaState;
-    iaState.primitiveTopology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    iaState.primitiveTopology = topology;
     iaState.primitiveRestart = VK_FALSE;
     iaState.patchVertexCount = 0;
     ctx->setInputAssemblyState(iaState);
@@ -132,7 +135,7 @@ namespace dxvk {
     rsState.polygonMode = VK_POLYGON_MODE_FILL;
     rsState.cullMode = VK_CULL_MODE_NONE;
     rsState.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rsState.depthClipEnable = VK_FALSE;
+    rsState.depthClipEnable = depthClip;
     rsState.depthBiasEnable = VK_FALSE;
     rsState.conservativeMode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
     rsState.sampleCount = VK_SAMPLE_COUNT_1_BIT;
@@ -168,8 +171,8 @@ namespace dxvk {
 
     DxvkBlendMode blendMode;
     blendMode.enableBlending = VK_TRUE;
-    blendMode.colorSrcFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    blendMode.colorDstFactor = VK_BLEND_FACTOR_ONE;
+    blendMode.colorSrcFactor = source;
+    blendMode.colorDstFactor = destination;
     blendMode.colorBlendOp = VK_BLEND_OP_ADD;
     blendMode.alphaSrcFactor = VK_BLEND_FACTOR_ZERO;
     blendMode.alphaDstFactor = VK_BLEND_FACTOR_ONE;
@@ -255,11 +258,7 @@ namespace dxvk {
 
   static_assert(sizeof(GpuDustParticle) == 8 * 4, "Unexpected, please check perf");// be careful with performance when increasing this!
 
-  void RtxDustParticles::simulateAndDraw(RtxContext* ctx, DxvkContextState& dxvkCtxState, const Resources::RaytracingOutput& rtOutput) {
-    if (!enable()) { 
-      return;
-    }
-
+  void RtxDustParticles::simulateAndDraw(RtxContext* ctx, const Resources::RaytracingOutput& rtOutput) {
     ScopedGpuProfileZone(ctx, "Dust Particles");
     ctx->setFramePassStage(RtxFramePassStage::DustParticles);
 
@@ -283,8 +282,6 @@ namespace dxvk {
 
     ctx->bindCommonRayTracingResources(rtOutput);
 
-    DxvkContextState stateCopy = dxvkCtxState;
-
     Resources& resourceManager = ctx->getResourceManager();
     Rc<DxvkSampler> linearSampler = resourceManager.getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, VK_SAMPLER_ADDRESS_MODE_REPEAT);
 
@@ -297,7 +294,8 @@ namespace dxvk {
     ctx->bindResourceView(DUST_PARTICLES_BINDING_DEPTH_INPUT, rtOutput.m_downscaled.primaryDepth.view, nullptr);
     ctx->bindResourceSampler(DUST_PARTICLES_BINDING_DEPTH_INPUT, linearSampler);
     
-    setupRasterizerState(ctx, rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite));
+    setupParticleRasterState(ctx, rtOutput.m_finalOutput.resource(Resources::AccessType::ReadWrite),
+                             VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_FALSE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE);
     
     ctx->bindShader(VK_SHADER_STAGE_VERTEX_BIT, DustParticleVertexShader::getShader());
     ctx->bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, DustParticlePixelShader::getShader());
@@ -309,7 +307,5 @@ namespace dxvk {
     ctx->pushConstants(0, sizeof(pushArgs), &pushArgs);
 
     ctx->draw(numberOfParticles(), 1, 0, 0);
-
-    dxvkCtxState = stateCopy;
   }
 }

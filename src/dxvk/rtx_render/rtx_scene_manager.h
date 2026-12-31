@@ -290,6 +290,8 @@ public:
 
   using SamplerIndex = uint32_t;
 
+  std::shared_ptr<const LegacyMaterialData> resolveRasterParticleMaterial(const DrawCallState& input, float& metallic);
+
   void trackTexture(const TextureRef& inputTexture,
                     uint32_t& textureIndex,
                     bool hasTexcoords,

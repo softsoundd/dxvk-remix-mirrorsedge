@@ -25,6 +25,7 @@
 #include "../dxso/dxso_uv_dataflow.h"
 #include "../dxso/dxso_tables.h"
 #include "../dxvk/rtx_render/rtx_bridge_message_channel.h"
+#include "../dxvk/rtx_render/rtx_raster_particles.h"
 #include "../dxvk/rtx_render/rtx_terrain_baker.h"
 #include "../dxvk/rtx_render/rtx_ue3_composite.h"
 #include "../dxvk/rtx_render/rtx_ue3_tone_mapping.h"
@@ -220,6 +221,14 @@ namespace dxvk {
     o.raytracedRenderTargetEnable = RtxOptions::RaytracedRenderTarget::enableObject().get();
     o.skipDrawCallsPostRTXInjection = RtxOptions::skipDrawCallsPostRTXInjectionObject().get();
     o.useBuffersDirectly = RtxOptions::useBuffersDirectlyObject().get();
+    o.rasterizeTaggedParticles = RtxRasterParticles::enabledObject().get() && o.enableAlphaBlend;
+    if (o.rasterizeTaggedParticles) {
+      o.translateEmissiveBlends = RtxOptions::enableEmissiveBlendModeTranslationObject().get();
+      o.overrideEmissiveBlends = RtxOptions::enableEmissiveBlendEmissiveOverrideObject().get();
+      o.legacyParticleEffects = LegacyMaterialDefaults::enableEmissiveObject().get() || LegacyMaterialDefaults::enableThinFilmObject().get() ||
+                                !LegacyMaterialDefaults::useAlbedoTextureIfPresentObject().get() || LegacyMaterialDefaults::ignoreAlphaChannelObject().get() ||
+                                LegacyMaterialDefaults::alphaIsThinFilmThicknessObject().get();
+    }
     o.fogIgnoreSky = RtxOptions::fogIgnoreSkyObject().get();
     o.needsMeshBoundingBox = RtxOptions::needsMeshBoundingBox(); // derived helper, not an RtxOption
     o.alwaysCopyDecalGeometries = RtxOptions::alwaysCopyDecalGeometriesObject().get();
@@ -1409,6 +1418,7 @@ namespace dxvk {
 
     m_forceGeometryCopy = m_frameOptions.useBuffersDirectly == false;
     m_forceGeometryCopy |= m_parent->GetOptions()->allowDiscard == false;
+    m_rasterParticleDraw = false;
 
     // The packet we'll send to RtxContext with information about geometry
     RasterGeometry& geoData = m_activeDrawCallState.geometryData;
@@ -1662,11 +1672,11 @@ namespace dxvk {
 
     submitActiveDrawCallState();
 
-    m_parent->EmitCs([params, this](DxvkContext* ctx) {
+    m_parent->EmitCs([params, rasterParticle = m_rasterParticleDraw, this](DxvkContext* ctx) {
       assert(dynamic_cast<RtxContext*>(ctx));
       DrawCallState drawCallState;
       if (m_drawCallStateQueue.pop(drawCallState)) {
-        static_cast<RtxContext*>(ctx)->commitGeometryToRT(params, drawCallState);
+        static_cast<RtxContext*>(ctx)->commitGeometryToRT(params, drawCallState, rasterParticle);
       }
     });
   }
@@ -1821,6 +1831,70 @@ namespace dxvk {
       return texture->GetCubeFaceView(srgb);
     }
     return texture->GetSampleView(srgb);
+  }
+
+  bool D3D9Rtx::selectRasterParticle(uint32_t colorStage) {
+    using namespace tagged_particles;
+    static_assert(kOpDisable == D3DTOP_DISABLE && kOpSelectArg1 == D3DTOP_SELECTARG1 &&
+                  kOpSelectArg2 == D3DTOP_SELECTARG2 && kOpModulate == D3DTOP_MODULATE && kOpAdd == D3DTOP_ADD &&
+                  kArgDiffuse == D3DTA_DIFFUSE && kArgCurrent == D3DTA_CURRENT && kArgTexture == D3DTA_TEXTURE &&
+                  kArgTFactor == D3DTA_TFACTOR);
+
+    const DrawCallState& draw = m_activeDrawCallState;
+    const LegacyMaterialData& material = draw.getMaterialData();
+    const auto& blend = material.blendMode;
+    const auto categories = draw.getCategoryFlags();
+    D3D9CommonTexture* texture = d3d9State().textures[colorStage] != nullptr
+      ? GetCommonTexture(d3d9State().textures[colorStage]) : nullptr;
+    const XXH64_hash_t textureHash = material.getColorTexture().getImageHash();
+
+    Facts facts;
+    facts.particle = categories.test(InstanceCategories::Particle);
+    facts.blend = classifyBlend(blend.enableBlending, blend.colorSrcFactor, blend.colorDstFactor, blend.colorBlendOp,
+                                blend.writeMask, m_frameOptions.translateEmissiveBlends);
+    facts.emissionOverride = m_frameOptions.overrideEmissiveBlends;
+    facts.plainTexture = material.getColorTexture().isValid() && texture && texture->GetType() == D3DRTYPE_TEXTURE;
+    facts.renderTarget = draw.isDrawingToRaytracedRenderTarget || draw.isUsingRaytracedRenderTarget ||
+                         (texture && (texture->IsRenderTarget() || texture->IsDepthStencil()));
+    facts.instanced = m_parent->GetInstanceCount() > 1;
+    facts.skinned = !m_parent->UseProgrammableVS() && d3d9State().renderStates[D3DRS_VERTEXBLEND] != D3DVBF_DISABLE;
+    facts.sky = categories.test(InstanceCategories::Sky);
+    facts.playerModel = categories.any(InstanceCategories::ThirdPersonPlayerModel, InstanceCategories::ThirdPersonPlayerBody);
+    facts.secondaryUv = m_ue3SecondaryTexcoordSet != UINT32_MAX;
+    const auto topology = draw.getGeometryData().topology;
+    facts.geometryReadable = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                             topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
+    facts.otherCategory = categories.any(InstanceCategories::WorldUI, InstanceCategories::WorldMatte,
+      InstanceCategories::IgnoreAlphaChannel, InstanceCategories::Hidden, DECAL_CATEGORY_FLAGS,
+      InstanceCategories::AlphaBlendToCutout, InstanceCategories::Terrain, InstanceCategories::AnimatedWater,
+      InstanceCategories::HairCards, InstanceCategories::GlassPanels, InstanceCategories::Sludge);
+    facts.particleEmitter = categories.test(InstanceCategories::ParticleEmitter);
+
+    // The vertex capture carries sprite tint and alpha. Runner Vision and composite layers need the full material.
+    facts.emissiveTexture = material.ue3HighlightGlowTexture.isValid() || material.ue3HighlightGlow != Vector3(0.f);
+    facts.materialEffect = m_frameOptions.legacyParticleEffects || draw.ue3CompositeRequest != nullptr ||
+                           material.ue3FlowLayer.isValid() || material.ue3HighlightTint != Vector3(1.f) ||
+                           material.textureFactorFade != TextureFactorFade::None;
+
+    // Shader draws use the translated legacy operations. Only fixed-function draws use live D3D9 stage state.
+    if (!m_parent->UseProgrammablePS()) {
+      std::array<Stage, caps::TextureStageCount> stages;
+      for (uint32_t i = 0; i < stages.size(); ++i) {
+        const auto& state = d3d9State().textureStages[i];
+        stages[i] = { state[DXVK_TSS_COLOROP], state[DXVK_TSS_COLORARG1], state[DXVK_TSS_COLORARG2],
+                      state[DXVK_TSS_ALPHAOP], state[DXVK_TSS_ALPHAARG1], state[DXVK_TSS_ALPHAARG2],
+                      state[DXVK_TSS_RESULTARG], state[DXVK_TSS_TEXCOORDINDEX], state[DXVK_TSS_TEXTURETRANSFORMFLAGS] };
+      }
+      facts.stagesReproducible = colorStage == 0 && stagesReproducible(stages.data(), stages.size(), material.isTextureFactorBlend);
+      facts.texcoordsReproducible = m_parent->UseProgrammableVS() || texcoordsReproducible(stages[0]);
+    }
+    facts.texcoordsReproducible &= draw.getTransformData().texgenMode == TexGenMode::None;
+    const Reason reason = decide(facts);
+    if (reason != Reason::None) {
+      RtxRasterParticles::reportPathTraced(textureHash, reason);
+      return false;
+    }
+    return true;
   }
 
   template<bool FixedFunction>
@@ -2228,6 +2302,14 @@ namespace dxvk {
 
     m_texcoordIndex = texcoordIdx;
     m_iaTexcoordIndex = resolveIaTexcoordIndex(iaTexcoordIdx);
+
+    // The final texture mapping can add a composite bake or a flow layer.
+    if (m_frameOptions.rasterizeTaggedParticles && m_activeDrawCallState.testCategoryFlags(InstanceCategories::Particle)) {
+      m_rasterParticleDraw = selectRasterParticle(firstStage);
+
+      // Stage uncaptured streams before the game can discard or rename its buffers.
+      m_forceGeometryCopy |= m_rasterParticleDraw;
+    }
 
     return true;
   }

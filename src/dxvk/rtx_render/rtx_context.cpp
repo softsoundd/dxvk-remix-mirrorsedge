@@ -40,6 +40,7 @@
 #include "rtx_neural_radiance_cache.h"
 #include "rtx_spatially_hashed_radiance_cache.h"
 #include "rtx_ray_reconstruction.h"
+#include "rtx_raster_particles.h"
 #include "rtx_xess.h"
 #include "rtx_rtxdi_rayquery.h"
 #include "rtx_restir_gi_rayquery.h"
@@ -516,6 +517,9 @@ namespace dxvk {
 
     const RtCamera& mainCamera = getSceneManager().getCamera();
     m_resetHistory = m_resetHistory || mainCamera.isViewHistoryInvalidated(m_device->getCurrentFrameId());
+    if (m_common->metaRasterParticles().updateRenderingMode()) {
+      m_resetHistory = true;
+    }
 
     checkIndirectLightingSupport();
 
@@ -561,6 +565,7 @@ namespace dxvk {
   }
 
   void RtxContext::onInjectRtxFrameEnd(bool rayTracedThisFrame) {
+    m_common->metaRasterParticles().onFrameEnd();
     if (rayTracedThisFrame) {
       Resources::RaytracingOutput& rtOutput = getResourceManager().getRaytracingOutput();
 
@@ -958,6 +963,10 @@ namespace dxvk {
 
         // Composition
         dispatchComposite(rtOutput);
+        const bool particlesBeforeUpscaling = m_common->metaRasterParticles().drawsBeforeUpscaling();
+        if (particlesBeforeUpscaling) {
+          dispatchRasterParticles(rtOutput, ParticlePass::Tagged);
+        }
 
         // Post composite Debug View that may overwrite Composite output
         dispatchReplaceCompositeWithDebugView(rtOutput);
@@ -1004,10 +1013,12 @@ namespace dxvk {
 
         m_previousUpscaler = m_currentUpscaler;
 
-        RtxDustParticles& dust = m_common->metaDustParticles();
-        dust.simulateAndDraw(this, m_state, rtOutput);
+        dispatchRasterParticles(rtOutput, ParticlePass::Dust);
 
         const bool dlssNrEnabled = dispatchDlssNR(rtOutput);
+        if (!particlesBeforeUpscaling) {
+          dispatchRasterParticles(rtOutput, ParticlePass::Tagged);
+        }
 
         // Measures the sun's visibility for its glare and the lens flare, before bloom spreads its disc.
         dispatchSunProbe(rtOutput);
@@ -1214,6 +1225,9 @@ namespace dxvk {
       injectRTX(cachedReflexFrameId, targetImage, nullptr, outputRect);
     }
 
+    // A frame without a present can skip injection entirely.
+    m_common->metaRasterParticles().onFrameEnd();
+
     // Sky draws still waiting for a main camera must not leak into the next frame.
     m_delayedRayTracedSky.clear();
     discardPendingExternalSkyDraws();
@@ -1347,7 +1361,147 @@ namespace dxvk {
     m_common->metaUe3ToneMapping().onCapture(capture, m_device->getCurrentFrameId());
   }
 
-  void RtxContext::commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState){
+  // Vertex captures stay alive through buffer references. Copy transfer-only staging ranges
+  // into storage buffers before D3D9 can reuse them.
+  static bool retainParticleGeometry(RtxContext& ctx, RasterGeometry& geometry) {
+    using namespace tagged_particles;
+    const auto attribute = [](const RasterBuffer& buffer) {
+      return buffer.defined() ? Attribute { uint32_t(buffer.vertexFormat()), buffer.offsetFromSlice(), buffer.stride() } : Attribute {};
+    };
+    const auto& position = geometry.positionBuffer;
+    const auto& texcoord = geometry.texcoordBuffer;
+    const auto& color = geometry.color0Buffer;
+    const auto& index = geometry.indexBuffer;
+    const uint32_t count = geometry.vertexCount;
+    if (!geometryReadable(geometry.topology, attribute(position), attribute(texcoord), attribute(color)) ||
+        !attribute(position).fits(count, 12, position.length()) ||
+        !attribute(texcoord).fits(count, texcoord.vertexFormat() == VK_FORMAT_R16G16_SFLOAT ? 4 : 8, texcoord.length()) ||
+        (color.defined() && !attribute(color).fits(count, 4, color.length()))) {
+      return false;
+    }
+    if (index.defined()) {
+      const uint32_t bytes = index.indexType() == VK_INDEX_TYPE_UINT16 ? 2 : index.indexType() == VK_INDEX_TYPE_UINT32 ? 4 : 0;
+      const auto& info = index.buffer()->info();
+      const VkDeviceSize available = (info.usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        ? info.size - index.offset()
+        : align(index.length(), VkDeviceSize(4));
+      if (!indexRangeReadable(bytes, index.stride(), geometry.indexCount, index.offsetFromSlice(), index.length(), available)) {
+        return false;
+      }
+    }
+    const auto& limits = ctx.getDevice()->properties().core.properties.limits;
+    const VkDeviceSize alignment = std::max<VkDeviceSize>(4, limits.minStorageBufferOffsetAlignment);
+    RasterBuffer* streams[] = { &geometry.positionBuffer, &geometry.texcoordBuffer, &geometry.color0Buffer, &geometry.indexBuffer };
+    VkDeviceSize total = 0;
+    for (const auto* stream : streams) {
+      if (!stream->defined()) {
+        continue;
+      }
+      if (align(stream->length(), VkDeviceSize(4)) > limits.maxStorageBufferRange) {
+        return false;
+      }
+      if (stream->buffer()->info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {
+        if (stream->offset() % alignment) {
+          return false;
+        }
+        continue;
+      }
+      if (!stream->mapPtr(0)) {
+        return false;
+      }
+      total += align(stream->length(), alignment);
+    }
+    if (total == 0) {
+      return true;
+    }
+    DxvkBufferCreateInfo info {};
+    info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    info.access = VK_ACCESS_SHADER_READ_BIT;
+    info.size = total;
+    const Rc<DxvkBuffer> storage = ctx.getDevice()->createBuffer(info,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      DxvkMemoryStats::Category::RTXBuffer, "Raster particle inputs");
+    if (storage == nullptr) {
+      return false;
+    }
+    VkDeviceSize offset = 0;
+    for (auto* stream : streams) {
+      if (!stream->defined() || (stream->buffer()->info().usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+        continue;
+      }
+      const VkDeviceSize length = stream->length();
+      std::memcpy(storage->mapPtr(offset), stream->mapPtr(0), length);
+      const DxvkBufferSlice slice(storage, offset, align(length, VkDeviceSize(4)));
+      static_cast<DxvkBufferSlice&>(*stream) = slice;
+      offset += align(length, alignment);
+    }
+    return true;
+  }
+
+  static tagged_particles::Reason queueRasterParticle(RtxContext& ctx, const DrawCallState& state) {
+    using tagged_particles::Reason;
+    if (state.cameraType != CameraType::Main || state.testCategoryFlags(InstanceCategories::ViewModel)) {
+      return Reason::Camera;
+    }
+    if (state.testCategoryFlags(InstanceCategories::Sky)) {
+      return Reason::Sky;
+    }
+    if (state.testCategoryFlags(InstanceCategories::ThirdPersonPlayerModel, InstanceCategories::ThirdPersonPlayerBody)) {
+      return Reason::PlayerModel;
+    }
+    if (state.getSkinningState().numBones || state.hasSkinnedWorldAnchor()) {
+      return Reason::Skinned;
+    }
+    if (state.getGeometryData().hasSecondaryTexcoords()) {
+      return Reason::SecondaryUv;
+    }
+
+    const auto& material = state.getMaterialData();
+    if (RtxOptions::shouldConvertToLight(material.getHash())) {
+      return Reason::LightSource;
+    }
+    size_t portal;
+    if (RtxOptions::getRayPortalTextureIndex(material.getHash(), portal) ||
+        RtxOptions::getRayPortalTextureIndex(material.getColorTexture().getImageHash(), portal)) {
+      return Reason::RayPortal;
+    }
+
+    // Check the current and legacy mesh hashes used by SceneManager.
+    auto& scene = ctx.getSceneManager();
+    const auto& replacer = scene.getAssetReplacer();
+    const XXH64_hash_t mesh = state.getHash(RtxOptions::geometryAssetHashRule());
+    const auto legacyMesh = [&](const HashRule& rule) {
+      return (RtxOptions::geometryHashGenerationRule() & rule) == rule &&
+        replacer->getReplacementsForMesh(state.getGeometryData().getHashForRuleLegacy(rule) ^ material.getHash()) != nullptr;
+    };
+    if (replacer->getReplacementsForMesh(mesh) || legacyMesh(rules::LegacyAssetHash0) || legacyMesh(rules::LegacyAssetHash1)) {
+      return Reason::Replaced;
+    }
+    frontend::RasterParticleDraw draw;
+    draw.material = scene.resolveRasterParticleMaterial(state, draw.metallic);
+    if (!draw.material) {
+      return Reason::Replaced;
+    }
+    auto geometry = std::make_shared<RasterGeometry>(state.getGeometryData());
+    if (!retainParticleGeometry(ctx, *geometry)) {
+      return Reason::Geometry;
+    }
+    const auto& transforms = state.getTransformData();
+    draw.geometry = std::move(geometry);
+    draw.objectToWorld = transforms.objectToWorld;
+    draw.textureTransform = transforms.textureTransform;
+    if (transforms.enableClipPlane) {
+      draw.clipPlane = transforms.clipPlane;
+    }
+    const Reason reason = ctx.getCommonObjects()->metaRasterParticles().queueTaggedDraw(std::move(draw));
+    if (reason == Reason::None) {
+      scene.trackMeshHash(mesh);
+    }
+    return reason;
+  }
+
+  void RtxContext::commitGeometryToRT(const DrawParameters& params, DrawCallState& drawCallState, bool rasterParticle) {
     ScopedCpuProfileZone();
 
     const RasterGeometry& geoData = drawCallState.getGeometryData();
@@ -1391,6 +1545,7 @@ namespace dxvk {
       drawCallState.cameraType = cameraManager.processCameraData(drawCallState);
 
       if (drawCallState.cameraType == CameraType::Unknown) {
+        rasterParticle = false;
         if (RtxOptions::skipObjectsWithUnknownCamera()) {
           return;
         }
@@ -1438,6 +1593,18 @@ namespace dxvk {
         }
       }
 
+      if (rasterParticle && !overrideMaterialData && RtxRasterParticles::enabled() && !getSceneManager().tryGpuResidentScene()) {
+        const auto capturer = m_common->capturer();
+        // Scheduled captures must see all eligible draws before injection starts.
+        capturer->triggerScheduledCapture(m_device->getCurrentFrameId());
+        if (capturer->isIdle() && !capturer->hasPendingCapture()) {
+          const auto reason = queueRasterParticle(*this, drawCallState);
+          if (reason == tagged_particles::Reason::None) {
+            return;
+          }
+          RtxRasterParticles::reportPathTraced(drawCallState.getMaterialData().getColorTexture().getImageHash(), reason);
+        }
+      }
       getSceneManager().submitDrawState(this, drawCallState, overrideMaterialData);
     }
   }
@@ -2402,6 +2569,42 @@ namespace dxvk {
 
       runDenoising(denoiser2, referenceDenoiserSecondLobe2, denoiseInput, denoiseOutput);
     }
+  }
+
+  void RtxContext::dispatchRasterParticles(const Resources::RaytracingOutput& rtOutput, ParticlePass pass) {
+    const bool isDust = pass == ParticlePass::Dust;
+    if (isDust ? !RtxDustParticles::enable() : !m_common->metaRasterParticles().hasDraws()) {
+      return;
+    }
+
+    spillRenderPass(false);
+    const DxvkContextState saved = m_state;
+    const auto layouts = m_rtLayouts;
+
+    // The particle shaders read captured vertices, depth and lighting before blending into HDR.
+    emitMemoryBarrier(0,
+      VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+
+    if (isDust) {
+      m_common->metaDustParticles().simulateAndDraw(this, rtOutput);
+    } else {
+      m_common->metaRasterParticles().dispatch(*this, rtOutput);
+    }
+    spillRenderPass(false);
+
+    // The target can stay in GENERAL. Publish the color writes even without a layout transition.
+    emitMemoryBarrier(0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    unbindComputePipeline();
+    m_state = saved;
+    m_rtLayouts = layouts;
+    m_flags.set(DxvkContextFlag::GpDirtyFramebuffer);
   }
 
   void RtxContext::dispatchDLSS(const Resources::RaytracingOutput& rtOutput) {

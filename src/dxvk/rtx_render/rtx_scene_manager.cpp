@@ -39,6 +39,7 @@
 #include "rtx_water_sim.h"
 #include "rtx_options.h"
 #include "rtx_preserved_object_picking.h"
+#include "rtx_raster_particles.h"
 #include "rtx_terrain_baker.h"
 #include "rtx_texture_manager.h"
 #include "rtx_texture.h"
@@ -1515,6 +1516,68 @@ namespace dxvk {
 
     // Standard legacy material conversion
     return input.getMaterialData().as<OpaqueMaterialData>();
+  }
+
+  std::shared_ptr<const LegacyMaterialData> SceneManager::resolveRasterParticleMaterial(const DrawCallState& input, float& metallic) {
+    if (RtxOptions::useWhiteMaterialMode()) {
+      return nullptr;
+    }
+
+    // Use the same material, shader-family and texture anchors as the ray-traced draw.
+    const MaterialData resolved = determineMaterialData(nullptr, input);
+
+    // A material can spawn particles or hide its emitter even without a Particle Emitter tag.
+    if (resolved.getIgnored() || resolved.getType() != MaterialDataType::Opaque || resolved.getParticleSystemDesc()) {
+      return nullptr;
+    }
+    const auto& mat = resolved.getOpaqueMaterialData();
+    metallic = mat.getMetallicConstant();
+    auto draw = std::make_shared<LegacyMaterialData>(input.getMaterialData());
+    if (!resolved.m_isReplacement) {
+      return draw;
+    }
+
+    // The particle shader samples a single albedo and opacity map with the game's UVs.
+    const TextureRef& albedo = mat.getAlbedoOpacityTexture();
+    if (!albedo.isValid() || mat.getEnableEmission() || mat.getEnableThinFilm() ||
+        mat.getIgnoreAlphaChannel() || mat.getSpriteSheetRows() > 1 || mat.getSpriteSheetCols() > 1 ||
+        mat.getHeightTexture().isValid() || mat.getFlowNormalTexture().isValid() || mat.getNormalTexture().isValid() ||
+        mat.getTangentTexture().isValid() || mat.getRoughnessTexture().isValid() ||
+        mat.getSubsurfaceMeasurementDistance() > 0.f || mat.getSubsurfaceDiffusionProfile() ||
+        mat.getMetallicTexture().isValid() || mat.getTextureScrollRate() != 0.f ||
+        mat.getTextureScale() != Vector2(1.f) || mat.getTextureOffset() != Vector2(0.f) || mat.getTextureRotation() != 0.f) {
+      return nullptr;
+    }
+    if (!mat.getUseLegacyAlphaState()) {
+      if (!mat.getBlendEnabled() || mat.getBlendType() != BlendType::kAlpha) {
+        return nullptr;
+      }
+      draw->blendMode.enableBlending = true;
+      draw->blendMode.colorBlendOp = VK_BLEND_OP_ADD;
+      draw->blendMode.colorSrcFactor = mat.getInvertedBlend() ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_SRC_ALPHA;
+      draw->blendMode.colorDstFactor = mat.getInvertedBlend() ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      draw->alphaTestEnabled = mat.getAlphaTestType() != AlphaTestType::kAlways;
+      draw->alphaTestCompareOp = static_cast<VkCompareOp>(mat.getAlphaTestType());
+      draw->alphaTestReferenceValue = mat.getAlphaTestReferenceValue();
+    }
+
+    // Raster draws lack sampler feedback. Request residency and hold the view until submission.
+    uint32_t textureIndex = 0;
+    trackTexture(albedo, textureIndex, true, false);
+    Rc<DxvkImageView> view(albedo.getImageView());
+    if (view == nullptr) {
+      return nullptr;
+    }
+    draw->colorTextures[0] = TextureRef(view, albedo.getUniqueKey());
+    draw->colorTextureIsSrgb = imageFormatInfo(view->info().format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+    if (resolved.getSamplerOverride() != nullptr) {
+      draw->samplers[0] = resolved.getSamplerOverride();
+    } else if (draw->getSampler() != nullptr) {
+      DxvkSamplerCreateInfo info = draw->getSampler()->info();
+      resolved.populateSamplerInfo(info);
+      draw->samplers[0] = patchSampler(info.magFilter, info.addressModeU, info.addressModeV, info.addressModeW, info.borderColor);
+    }
+    return draw;
   }
 
   void SceneManager::createEffectLight(Rc<DxvkContext> ctx, const DrawCallState& input, const RtInstance* instance) {
@@ -3997,7 +4060,10 @@ namespace dxvk {
     m_device->statCounters().setCtr(DxvkStatCounter::RtxLightCount, m_lightManager.getActiveCount());
     m_device->statCounters().setCtr(DxvkStatCounter::RtxSamplers, m_samplerCache.getActiveCount());
 
-    m_device->getCommon()->capturer()->step(ctx, ctx->getCommonObjects()->getLastKnownWindowHandle());
+    // Defer late requests until the next frame can submit every particle to the scene.
+    if (!m_device->getCommon()->metaRasterParticles().hasDraws()) {
+      m_device->getCommon()->capturer()->step(ctx, ctx->getCommonObjects()->getLastKnownWindowHandle());
+    }
 
     // Clear the ray portal data before the next frame
     m_rayPortalManager.clear();

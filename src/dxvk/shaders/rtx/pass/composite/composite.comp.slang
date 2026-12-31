@@ -701,7 +701,9 @@ void applyVolumetricLighting(
 
       if (surface.hasEmissive)
       {
-        alphaBlendOutput += sharedRadiance;
+        // The final mix already includes shared radiance in the uncovered background.
+        // Add only the covered share to avoid bright outlines on thin geometry.
+        alphaBlendOutput += sharedRadiance * (1.0f - backgroundAlpha);
       }
     }
 

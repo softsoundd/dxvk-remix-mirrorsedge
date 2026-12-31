@@ -1001,6 +1001,7 @@ namespace dxvk {
     bool m_sceneCaptureSuspended = false;
     bool m_rtxInjectTriggered = false;
     bool m_forceGeometryCopy = false;
+    bool m_rasterParticleDraw = false;
     bool m_forceIaTexcoordForOutlier = false;
     DWORD m_texcoordIndex = 0;
     DWORD m_iaTexcoordIndex = 0;
@@ -1417,6 +1418,7 @@ namespace dxvk {
 
     template<bool FixedFunction>
     bool processTextures();
+    bool selectRasterParticle(uint32_t colorStage);
     static Rc<DxvkImageView> getRemixSampleView(D3D9CommonTexture* texture, bool srgb);
     Ue3TextureState beginUe3TextureState(bool programmablePs);
     bool resolveInferredSamplerOffset(const PsSamplerTexcoordEntry* entry, uint32_t stage, float& outU, float& outV) const;
@@ -1780,6 +1782,10 @@ namespace dxvk {
       bool raytracedRenderTargetEnable = false;
       bool skipDrawCallsPostRTXInjection = false;
       bool useBuffersDirectly = false;
+      bool rasterizeTaggedParticles = false;
+      bool translateEmissiveBlends = false;
+      bool overrideEmissiveBlends = false;
+      bool legacyParticleEffects = false;
       bool fogIgnoreSky = false;
       bool needsMeshBoundingBox = false;
       bool alwaysCopyDecalGeometries = false;

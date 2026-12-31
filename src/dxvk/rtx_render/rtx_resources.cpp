@@ -1532,7 +1532,9 @@ namespace dxvk {
     m_raytracingOutput.m_downscaled.bsdfFactor = createImageResource(ctx, "bsdf factor", compactedExtent, VK_FORMAT_R16G16_SFLOAT);
 
     // Final Output
-    m_raytracingOutput.m_downscaled.compositeOutput = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT, "Composite Output", allowCompatibleFormatAliasing);
+    m_raytracingOutput.m_downscaled.compositeOutput = AliasedResource(ctx, m_downscaledExtent, VK_FORMAT_R16G16B16A16_SFLOAT,
+      "Composite Output", allowCompatibleFormatAliasing, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0,
+      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     m_raytracingOutput.m_downscaled.compositeOutputExtent = m_downscaledExtent;
     // The PSR passes last read the dense copy of PSR slot 2 long before composite writes the composite output.
     if (m_compactedGBufferResourcesAllocated) {

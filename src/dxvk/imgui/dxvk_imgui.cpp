@@ -82,6 +82,7 @@
 #include "dxvk_scoped_annotation.h"
 #include "../../d3d9/d3d9_rtx.h"
 #include "rtx_render/rtx_particle_system.h"
+#include "rtx_render/rtx_raster_particles.h"
 #include "rtx_render/rtx_point_instancer_system.h"
 #include "rtx_render/rtx_overlay_window.h"
 
@@ -4227,6 +4228,12 @@ namespace dxvk {
       RemixGui::DragFloat("Emissive Blend Override Intensity", &RtxOptions::emissiveBlendOverrideEmissiveIntensityObject(), 0.001f, 0.0f, FLT_MAX, "%.3f", sliderFlags);
 
       RemixGui::Separator();
+      ImGui::BeginDisabled(!RtxOptions::enableAlphaBlend());
+      RemixGui::Checkbox("Rasterize Tagged Particles", &RtxRasterParticles::enabledObject());
+      ImGui::BeginDisabled(!RtxRasterParticles::enabled());
+      RemixGui::Checkbox("Render Particles Before Upscaling", &RtxRasterParticles::renderBeforeUpscalingObject());
+      ImGui::EndDisabled();
+      ImGui::EndDisabled();
       RemixGui::SliderFloat("Particle Softness", &RtxOptions::particleSoftnessFactorObject(), 0.f, 0.5f);
       RemixGui::Separator();
       if (RemixGui::CollapsingHeader("Weighted Blended OIT", collapsingHeaderClosedFlags)) {
