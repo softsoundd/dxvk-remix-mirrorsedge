@@ -814,10 +814,7 @@ namespace dxvk {
       if (c.registerSet != kD3dxRegisterSetFloat4 || c.registerIndex >= kDxsoColorTermMaxConstRegs) {
         continue;
       }
-      if (containsToken(name, "ambientcolorandskyfactor") || containsToken(name, "upperskycolor") ||
-          containsToken(name, "lowerskycolor")) {
-        inputs.lightingConstRegs.set(c.registerIndex);
-      }
+      inputs.setUe3LightingConstant(name, c.registerIndex, c.registerCount);
     }
     facts.material2dMask &= declaredSamplerMask;
     for (uint32_t s = 0; s < kDxsoColorTermMaxSamplers; s++) {
@@ -844,7 +841,7 @@ namespace dxvk {
         continue;
       }
       const DxsoColorTermRole role =
-        classifyDxsoColorTermSource(terms.samplerTerms[s], terms.samplerReach[s], terms.hasLightConstTerm);
+        classifyDxsoColorTermSource(terms.samplerTerms[s], terms.samplerReach[s], terms);
       if (role == DxsoColorTermRole::Color || role == DxsoColorTermRole::Opacity) {
         continue;
       }

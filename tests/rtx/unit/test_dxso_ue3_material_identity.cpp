@@ -109,6 +109,9 @@ namespace {
       std::cout << std::endl << "Begin DXSO UE3 material identity tests" << std::endl;
       test_textureKeptLightmapDropped();
       test_signatureIgnoresRegisterAssignment();
+      test_skyLightingPermutation();
+      test_simpleLightmapWithSky();
+      test_skyWithoutAmbient();
       test_volatilePannerConstantExcluded();
       test_texturelessSignature();
       test_noCtab();
@@ -150,6 +153,106 @@ namespace {
           identityA.canonicalShaderSignature != identityB.canonicalShaderSignature) {
         throw std::runtime_error("signature depends on register assignment");
       }
+    }
+
+    // UE3 strips the shading ramp and its tint when it compiles out the sky light.
+    // The detail texture also contributes to ambient diffuse, so both compiles keep it.
+    static void test_skyLightingPermutation() {
+      std::cout << "  test_skyLightingPermutation" << std::endl;
+      PsShader lit;
+      lit.ctab({ { "Texture2D_1", kD3dxRegisterSetSampler, 1 },
+                 { "Texture2D_3", kD3dxRegisterSetSampler, 2 },
+                 { "Texture2D_5", kD3dxRegisterSetSampler, 0 },
+                 { "UniformVector_0", kD3dxRegisterSetFloat4, 0 },
+                 { "UniformVector_1", kD3dxRegisterSetFloat4, 1 },
+                 { "UpperSkyColor", kD3dxRegisterSetFloat4, 6 },
+                 { "LowerSkyColor", kD3dxRegisterSetFloat4, 7 },
+                 { "AmbientColorAndSkyFactor", kD3dxRegisterSetFloat4, 8 } })
+        .dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+        .dclSampler(0).dclSampler(1).dclSampler(2)
+        .texld(rd(0), v(0), 1)
+        .texld(rd(1), v(0), 2)
+        .texld(rd(2), r(0), 0)
+        .op2(DxsoOpcode::Mul, rd(0, MaskXYZ), r(0), r(1))
+        .op2(DxsoOpcode::Mul, rd(0, MaskXYZ), r(0), c(0))
+        .op2(DxsoOpcode::Mul, rd(3, MaskXYZ), r(2), c(1))
+        .op2(DxsoOpcode::Mul, rd(3, MaskXYZ), r(3), r(1))
+        .op2(DxsoOpcode::Mul, rd(4, MaskXYZ), r(3), c(6))
+        .op3(DxsoOpcode::Mad, rd(4, MaskXYZ), r(3), c(7), r(4))
+        .op2(DxsoOpcode::Mul, rd(4, MaskXYZ), r(4), c(8, kWWWW))
+        .op3(DxsoOpcode::Mad, oC0(MaskXYZ), r(0), c(8), r(4));
+
+      PsShader ambientOnly;
+      ambientOnly.ctab({ { "Texture2D_1", kD3dxRegisterSetSampler, 0 },
+                         { "Texture2D_3", kD3dxRegisterSetSampler, 1 },
+                         { "UniformVector_0", kD3dxRegisterSetFloat4, 2 },
+                         { "AmbientColorAndSkyFactor", kD3dxRegisterSetFloat4, 3 } })
+        .dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+        .dclSampler(0).dclSampler(1)
+        .texld(rd(0), v(0), 0)
+        .texld(rd(1), v(0), 1)
+        .op2(DxsoOpcode::Mul, rd(0, MaskXYZ), r(0), r(1))
+        .op2(DxsoOpcode::Mul, rd(0, MaskXYZ), r(0), c(2))
+        .op2(DxsoOpcode::Mul, oC0(MaskXYZ), r(0), c(3));
+
+      const auto withSky = lit.identity();
+      const auto withoutSky = ambientOnly.identity();
+      expectIdentity(withSky,
+                     "ctab=1 samplers=0x6 lightingInputs=0x1 textureless=0 signed=1 names=[texture2d_1@s1,texture2d_3@s2] consts=[c0+1] dropped=[c1]",
+                     "sky lighting drops only the ramp and its tint");
+      expectIdentity(withoutSky,
+                     "ctab=1 samplers=0x3 lightingInputs=0x0 textureless=0 signed=1 names=[texture2d_1@s0,texture2d_3@s1] consts=[c2+1] dropped=[]",
+                     "ambient diffuse keeps the detail texture");
+      if (withSky.canonicalShaderSignature != withoutSky.canonicalShaderSignature ||
+          withSky.namedUniformFirstRegistersByNameOrder.size() != 1 ||
+          withoutSky.namedUniformFirstRegistersByNameOrder.size() != 1 ||
+          withSky.namedUniformFirstRegistersByNameOrder[0].first != withoutSky.namedUniformFirstRegistersByNameOrder[0].first) {
+        throw std::runtime_error("sky lighting changes the material signature or tint");
+      }
+
+      lit.op1(DxsoOpcode::Mov, oC0(MaskW), r(2, kWWWW));
+      expectIdentity(lit.identity(),
+                     "ctab=1 samplers=0x7 lightingInputs=0x0 textureless=0 signed=1 names=[texture2d_1@s1,texture2d_3@s2,texture2d_5@s0] consts=[c0+1] dropped=[c1]",
+                     "opacity keeps a ramp that also shades the sky term");
+    }
+
+    // SIMPLE_LIGHTING omits ambient RGB even when the base pass reads the sky weight.
+    static void test_simpleLightmapWithSky() {
+      std::cout << "  test_simpleLightmapWithSky" << std::endl;
+      PsShader ps;
+      ps.ctab({ { "Texture2D_0", kD3dxRegisterSetSampler, 0 },
+                { "Texture2D_1", kD3dxRegisterSetSampler, 1 },
+                { "LightMapTextures", kD3dxRegisterSetSampler, 2 },
+                { "UpperSkyColor", kD3dxRegisterSetFloat4, 0 },
+                { "AmbientColorAndSkyFactor", kD3dxRegisterSetFloat4, 1 } })
+        .dclInput(DxsoUsage::Texcoord, 0, 0, MaskAll)
+        .dclSampler(0).dclSampler(1).dclSampler(2)
+        .texld(rd(0), v(0), 0)
+        .texld(rd(1), v(0), 1)
+        .texld(rd(2), v(0, swz(2, 3, 2, 3)), 2)
+        .op2(DxsoOpcode::Mul, rd(1, MaskXYZ), r(1), c(0))
+        .op3(DxsoOpcode::Mad, rd(2, MaskXYZ), r(1), c(1, kWWWW), r(2))
+        .op2(DxsoOpcode::Mul, oC0(MaskXYZ), r(0), r(2));
+      expectIdentity(ps.identity(),
+                     "ctab=1 samplers=0x1 lightingInputs=0x2 textureless=0 signed=1 names=[texture2d_0@s0] consts=[] dropped=[]",
+                     "simple lightmap keeps diffuse shared with the sky term and drops the sky mask");
+    }
+
+    // Without an independent diffuse term, the sky texture can be the only colour.
+    static void test_skyWithoutAmbient() {
+      std::cout << "  test_skyWithoutAmbient" << std::endl;
+      PsShader ps;
+      ps.ctab({ { "Texture2D_0", kD3dxRegisterSetSampler, 0 },
+                { "UpperSkyColor", kD3dxRegisterSetFloat4, 1 },
+                { "AmbientColorAndSkyFactor", kD3dxRegisterSetFloat4, 2 } })
+        .dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+        .dclSampler(0)
+        .texld(rd(0), v(0), 0)
+        .op2(DxsoOpcode::Mul, rd(0, MaskXYZ), r(0), c(1))
+        .op2(DxsoOpcode::Mul, oC0(MaskXYZ), r(0), c(2, kWWWW));
+      expectIdentity(ps.identity(),
+                     "ctab=1 samplers=0x1 lightingInputs=0x0 textureless=0 signed=1 names=[texture2d_0@s0] consts=[] dropped=[]",
+                     "a shader with no ambient term keeps its colour texture");
     }
 
     // A uniform driving the coordinate animates; the tint reaching the colour is the identity.

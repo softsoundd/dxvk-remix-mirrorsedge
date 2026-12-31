@@ -25,6 +25,8 @@
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <string_view>
 #include <vector>
 
 namespace dxvk {
@@ -41,10 +43,8 @@ namespace dxvk {
 
   // Multiplicative factor classes a colour term can carry.
   enum DxsoColorTermFactor : uint8_t {
-    // multiplied by a value sampled from a designated lightmap sampler
     DxsoColorTermFactor_Lightmap         = 1u << 0,
-    // multiplied by a designated lighting constant (ambient / sky colour)
-    DxsoColorTermFactor_LightConst       = 1u << 1,
+    DxsoColorTermFactor_Ambient          = 1u << 1,
     // multiplied by a vector read of a TEXCOORD interpolant that is neither a texture
     // coordinate nor normalised (vertex lightmap coefficients)
     DxsoColorTermFactor_Interpolant      = 1u << 2,
@@ -53,13 +53,27 @@ namespace dxvk {
     // multiplied by a view-derived vector's dot product with UE3's LightMapBasis literals:
     // the directional lightmap specular transfer coefficient
     DxsoColorTermFactor_SpecularTransfer = 1u << 4,
+    // A simple lightmap and the optional sky term can share a shader with no ambient RGB.
+    DxsoColorTermFactor_Sky              = 1u << 5,
   };
-
-  constexpr uint32_t kDxsoColorTermSignatureCount = 32;
 
   // Bit `s` set: at least one term with factor signature `s` (a DxsoColorTermFactor mask)
   // reaches the colour output.
-  using DxsoColorTermSet = uint32_t;
+  using DxsoColorTermSet = uint64_t;
+  constexpr uint32_t kDxsoColorTermSignatureCount = std::numeric_limits<DxsoColorTermSet>::digits;
+  constexpr uint8_t kDxsoLightmapFactors = DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_Interpolant;
+  constexpr uint8_t kDxsoLightingFactors = kDxsoLightmapFactors | DxsoColorTermFactor_Ambient | DxsoColorTermFactor_Sky;
+
+  // All signatures with at least one of the requested factors.
+  constexpr DxsoColorTermSet dxsoColorTermsWithFactor(uint8_t factors) {
+    DxsoColorTermSet mask = 0;
+    for (uint32_t s = 0; s < kDxsoColorTermSignatureCount; s++) {
+      if (s & factors) {
+        mask |= DxsoColorTermSet{1} << s;
+      }
+    }
+    return mask;
+  }
 
   // Which outputs a source's value reaches at all, colour terms aside.
   enum DxsoColorTermReach : uint8_t {
@@ -81,12 +95,16 @@ namespace dxvk {
   struct DxsoColorTermInputs {
     // samplers whose samples are a lightmap factor
     uint32_t                                 lightmapSamplerMask = 0;
-    // constant registers that are a lighting-constant factor (ambient / sky colour)
-    std::bitset<kDxsoColorTermMaxConstRegs>  lightingConstRegs;
+    // AmbientColorAndSkyFactor packs the ambient colour in RGB and the sky weight in W.
+    std::bitset<kDxsoColorTermMaxConstRegs>  ambientAndSkyFactorRegs;
+    std::bitset<kDxsoColorTermMaxConstRegs>  skyColorRegs;
     // the sources whose colour terms and reach are reported
     uint32_t                                 trackedSamplerMask = 0;
     std::bitset<kDxsoColorTermMaxConstRegs>  trackedConstRegs;
     bool                                     trackLiterals = false;
+
+    // Returns whether the lower-case CTAB name identifies a UE3 lighting constant.
+    bool setUe3LightingConstant(std::string_view name, uint32_t first, uint32_t count);
   };
 
   struct DxsoColorTermLiteral {
@@ -111,10 +129,9 @@ namespace dxvk {
   struct DxsoColorTermResult {
     // False when the bytecode is not a ps_2_0+ pixel shader or could not be decoded.
     bool analyzed = false;
-    // Some value reaching the colour output was multiplied by a lighting constant. UE3's
-    // non-simple base pass always adds `DiffuseColor * AmbientColor`; the simple-lightmap
-    // compile never references the constant.
-    bool hasLightConstTerm = false;
+    // Only the RGB lanes of AmbientColorAndSkyFactor indicate an ambient diffuse path.
+    bool hasAmbientTerm = false;
+    bool hasLightmapTerm = false;
     std::array<DxsoColorTermSet, kDxsoColorTermMaxSamplers>  samplerTerms = {};
     std::array<DxsoColorTermSet, kDxsoColorTermMaxConstRegs> constTerms = {};
     std::array<uint8_t, kDxsoColorTermMaxSamplers>           samplerReach = {};
@@ -153,11 +170,8 @@ namespace dxvk {
   // view-dependent too but never passes through the basis transfer, and stays colour.
   bool isDxsoColorTermSetSpecularOnly(DxsoColorTermSet set);
 
-  // Every term is a lightmap or vertex-lightmap product and none reaches the output via a
-  // lighting constant or unlit: a transfer-coefficient input (TwoSidedLightingMask). Only
-  // meaningful in a shader with a lighting-constant term, where every diffuse input also
-  // carries `DiffuseColor * AmbientColor`.
-  bool isDxsoColorTermSetTransferOnly(DxsoColorTermSet set);
+  // The input contributes only to lighting that UE3 can compile out, leaving diffuse intact.
+  bool isDxsoColorTermSetTransferOnly(DxsoColorTermSet set, const DxsoColorTermResult& shader);
 
   // Some term reaches the output without any lighting factor at all.
   bool dxsoColorTermSetHasUnlitTerm(DxsoColorTermSet set);
@@ -171,13 +185,13 @@ namespace dxvk {
     Opacity,
     // reaches only a texture coordinate - a UV transform, policy independent
     Coordinate,
-    // reaches the colour output only through lighting math the simple-lightmap compile strips
+    // Reaches the colour output only through optional lighting math.
     LightingOnly,
   };
 
   // Colour terms decide Color versus LightingOnly. Without a policy-stable colour path the
   // opacity / coordinate reach names the role, so a lighting input that also drives a
   // coordinate classifies the same way in the compile that has no lighting path at all.
-  DxsoColorTermRole classifyDxsoColorTermSource(DxsoColorTermSet set, uint8_t reach, bool shaderHasLightConstTerm);
+  DxsoColorTermRole classifyDxsoColorTermSource(DxsoColorTermSet set, uint8_t reach, const DxsoColorTermResult& shader);
 
 }

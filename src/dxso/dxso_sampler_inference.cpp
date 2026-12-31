@@ -208,14 +208,8 @@ namespace dxvk {
     constexpr uint8_t kAnchorLightmapValue = 1u << 0;
     constexpr uint8_t kAnchorLightingConst = 1u << 1;
 
-    // Holds the lightmap samplers and lighting constants, which the UE3 base pass multiplies only the diffuse by.
-    struct AnchorSources {
-      uint32_t                              lightmapSamplerMask = 0;
-      std::bitset<kDxsoMaxPsFloatConstants> lightingConstRegs;
-    };
-
-    AnchorSources collectAnchorSources(const DxsoCtab& ctab) {
-      AnchorSources sources;
+    DxsoColorTermInputs collectAnchorSources(const DxsoCtab& ctab) {
+      DxsoColorTermInputs sources;
       for (const DxsoCtab::Constant& c : ctab.m_constantData) {
         if (c.registerCount == 0) {
           continue;
@@ -229,31 +223,14 @@ namespace dxvk {
             }
           }
         } else if (c.registerSet == kD3dxRegisterSetFloat4) {
-          // BasePassPixelShader.usf scales unlit and dynamic diffuse by AmbientColorAndSkyFactor.rgb,
-          // and sky-lit diffuse by UpperSkyColor and LowerSkyColor.
-          if (containsToken(lowerName, "ambientcolorandskyfactor") ||
-              containsToken(lowerName, "upperskycolor") ||
-              containsToken(lowerName, "lowerskycolor")) {
-            const uint32_t end = std::min<uint32_t>(c.registerIndex + c.registerCount, kDxsoMaxPsFloatConstants);
-            for (uint32_t reg = c.registerIndex; reg < end; reg++) {
-              sources.lightingConstRegs.set(reg);
-            }
-          }
+          sources.setUe3LightingConstant(lowerName, c.registerIndex, c.registerCount);
         }
       }
       return sources;
     }
 
-    // Returns the colour-term signatures that carry a lightmap or lighting-constant factor.
-    constexpr DxsoColorTermSet anchoredTermSignatures() {
-      DxsoColorTermSet signatures = 0;
-      for (uint32_t s = 0; s < kDxsoColorTermSignatureCount; s++) {
-        if (s & (DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_LightConst)) {
-          signatures |= 1u << s;
-        }
-      }
-      return signatures;
-    }
+    constexpr auto kAnchoredTerms = dxsoColorTermsWithFactor(
+      DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_Ambient | DxsoColorTermFactor_Sky);
 
     constexpr uint8_t kCoordProvTexcoord    = 1u << 0;
     constexpr uint8_t kCoordProvNonTexcoord = 1u << 1;
@@ -493,7 +470,7 @@ namespace dxvk {
       std::array<ConstDepSet, kTrackedTemps>         m_tempConstDeps = {};
 
       bool                                          m_anchorSourcesCollected = false;
-      AnchorSources                                 m_anchorSources;
+      DxsoColorTermInputs                           m_anchorSources;
 
       // `def` literals are bytecode, so never draw state.
       std::array<uint8_t, kDxsoMaxPsFloatConstants> m_defFloatConstValid = {};
@@ -635,7 +612,8 @@ namespace dxvk {
       }
       if (isFloatConstantRegisterType(r.id.type) && !r.hasRelative) {
         const int32_t reg = getFloatConstantRegisterIndex(r);
-        if (reg >= 0 && reg < int32_t(kDxsoMaxPsFloatConstants) && m_anchorSources.lightingConstRegs.test(reg)) {
+        if (reg >= 0 && reg < int32_t(kDxsoMaxPsFloatConstants) &&
+            (m_anchorSources.ambientAndSkyFactorRegs.test(reg) || m_anchorSources.skyColorRegs.test(reg))) {
           return kAnchorLightingConst;
         }
       }
@@ -1752,14 +1730,8 @@ namespace dxvk {
     DxsoCodeIter iter(pixelShader.tokens + 1);
     while (decoder.getCtabInfo().m_size == 0 && decoder.decodeInstruction(iter)) {
     }
-    const AnchorSources anchorSources = collectAnchorSources(decoder.getCtabInfo());
-
-    DxsoColorTermInputs inputs;
+    DxsoColorTermInputs inputs = collectAnchorSources(decoder.getCtabInfo());
     inputs.trackedSamplerMask = (1u << kDxsoColorTermMaxSamplers) - 1u;
-    inputs.lightmapSamplerMask = anchorSources.lightmapSamplerMask;
-    for (uint32_t reg = 0; reg < kDxsoMaxPsFloatConstants && reg < kDxsoColorTermMaxConstRegs; reg++) {
-      inputs.lightingConstRegs[reg] = anchorSources.lightingConstRegs[reg];
-    }
     return analyzeDxsoColorTerms(pixelShader.tokens, pixelShader.tokenCount, inputs);
   }
 
@@ -1799,7 +1771,7 @@ namespace dxvk {
     if ((laneFacts.samplerReach[samplerIdx] & DxsoColorTermReach_Color) == 0) {
       ruledOut |= kPsSamplerExprReachesOutputColor;
     }
-    if ((laneFacts.samplerTerms[samplerIdx] & anchoredTermSignatures()) == 0) {
+    if ((laneFacts.samplerTerms[samplerIdx] & kAnchoredTerms) == 0) {
       ruledOut |= kPsSamplerExprDiffuseAnchor;
     }
     return uint16_t(inferred.expressionFlags & ruledOut);

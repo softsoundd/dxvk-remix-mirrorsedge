@@ -68,37 +68,21 @@ namespace dxvk {
 
   namespace {
 
-    bool setHasFactor(const DxsoColorTermSet set, const uint8_t factors) {
-      for (uint32_t signature = 0; signature < kDxsoColorTermSignatureCount; signature++) {
-        if (((set >> signature) & 1u) != 0 && (signature & factors) != 0) {
-          return true;
-        }
-      }
-      return false;
-    }
-
-    // Returns whether a term carries the lighting constant and no other factor, as UE3's DiffuseColor * AmbientColor does.
-    // Only the compiles that are not simple-lightmapped emit one. Sky light terms carry the view as well.
+    // DiffuseColor * AmbientColor has no view, sky or lightmap factor.
     bool setHasPureAmbientTerm(const DxsoColorTermSet set) {
-      return ((set >> uint32_t(DxsoColorTermFactor_LightConst)) & 1u) != 0;
+      return ((set >> uint32_t(DxsoColorTermFactor_Ambient)) & 1u) != 0;
     }
 
-    constexpr uint8_t kLitFactors =
-      DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_LightConst | DxsoColorTermFactor_Interpolant;
+    constexpr auto kLitTerms = dxsoColorTermsWithFactor(kDxsoLightingFactors);
 
     bool setHasLitTerm(const DxsoColorTermSet set) {
-      return setHasFactor(set, kLitFactors);
+      return (set & kLitTerms) != 0;
     }
 
     // Returns whether a term carries no lighting factor, as the emissive input's terms do.
     // The view may still weight it, as Fresnel weights a reflection.
     bool setHasUnlitTerm(const DxsoColorTermSet set) {
-      for (uint32_t signature = 0; signature < kDxsoColorTermSignatureCount; signature++) {
-        if (((set >> signature) & 1u) != 0 && (signature & kLitFactors) == 0) {
-          return true;
-        }
-      }
-      return false;
+      return (set & ~kLitTerms) != 0;
     }
 
     // Returns whether the opcode's destination token names the register it writes.
@@ -384,13 +368,13 @@ namespace dxvk {
       }
       if (containsToken(name, "ambientcolorandskyfactor")) {
         info.ambientColorAndSkyFactorRegister = int32_t(c.registerIndex);
-        inputs.lightingConstRegs.set(c.registerIndex);
+        inputs.ambientAndSkyFactorRegs.set(c.registerIndex);
       } else if (containsToken(name, "upperskycolor")) {
         info.upperSkyColorRegister = int32_t(c.registerIndex);
-        inputs.lightingConstRegs.set(c.registerIndex);
+        inputs.skyColorRegs.set(c.registerIndex);
       } else if (containsToken(name, "lowerskycolor")) {
         info.lowerSkyColorRegister = int32_t(c.registerIndex);
-        inputs.lightingConstRegs.set(c.registerIndex);
+        inputs.skyColorRegs.set(c.registerIndex);
       } else if (containsToken(name, "lightmapscale")) {
         info.lightMapScaleRegister = int32_t(c.registerIndex);
         info.lightMapScaleCount = c.registerCount;
@@ -445,9 +429,9 @@ namespace dxvk {
     bool anyColorLayer = false;
     auto noteColorSet = [&](const DxsoColorTermSet set) {
       info.hasEmissive |= setHasUnlitTerm(set);
-      info.viewDependent |= setHasFactor(set, DxsoColorTermFactor_View);
+      info.viewDependent |= (set & dxsoColorTermsWithFactor(DxsoColorTermFactor_View)) != 0;
       anyPureAmbientTerm |= setHasPureAmbientTerm(set);
-      anyVertexLightmapTerm |= setHasFactor(set, DxsoColorTermFactor_Interpolant);
+      anyVertexLightmapTerm |= (set & dxsoColorTermsWithFactor(DxsoColorTermFactor_Interpolant)) != 0;
     };
 
     uint32_t cubeSamplerMask = 0;
@@ -463,7 +447,7 @@ namespace dxvk {
       }
       const DxsoColorTermSet set = terms.samplerTerms[s];
       const uint8_t reach = terms.samplerReach[s];
-      const DxsoColorTermRole role = classifyDxsoColorTermSource(set, reach, terms.hasLightConstTerm);
+      const DxsoColorTermRole role = classifyDxsoColorTermSource(set, reach, terms);
       if (role == DxsoColorTermRole::Unused || role == DxsoColorTermRole::LightingOnly) {
         if (((materialSamplerMask >> s) & 1u) != 0 && samplerTypes[s] == DxsoTextureType::Texture2D &&
             terms.samplerSampleCount[s] > 0) {

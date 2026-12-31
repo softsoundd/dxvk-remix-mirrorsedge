@@ -43,6 +43,7 @@
 #include "../../../src/dxso/dxso_code.h"
 #include "../../../src/dxso/dxso_color_terms.h"
 #include "../../../src/dxso/dxso_decoder.h"
+#include "../../../src/dxso/dxso_opcode_util.h"
 #include "../../../src/util/log/log.h"
 
 #include "dxso_test_assembler.h"
@@ -90,32 +91,45 @@ namespace {
       if (s == 0) {
         out += "plain";
       } else {
-        if (s & DxsoColorTermFactor_Lightmap) out += "LM";
-        if (s & DxsoColorTermFactor_LightConst) out += "LC";
-        if (s & DxsoColorTermFactor_Interpolant) out += "IN";
-        if (s & DxsoColorTermFactor_View) out += "VIEW";
-        if (s & DxsoColorTermFactor_SpecularTransfer) out += "SPEC";
+        if (s & DxsoColorTermFactor_Lightmap) {
+          out += "LM";
+        }
+        if (s & DxsoColorTermFactor_Ambient) {
+          out += "AMBIENT";
+        }
+        if (s & DxsoColorTermFactor_Sky) {
+          out += "SKY";
+        }
+        if (s & DxsoColorTermFactor_Interpolant) {
+          out += "IN";
+        }
+        if (s & DxsoColorTermFactor_View) {
+          out += "VIEW";
+        }
+        if (s & DxsoColorTermFactor_SpecularTransfer) {
+          out += "SPEC";
+        }
       }
     }
     return out + "}";
   }
 
   void expectSampler(const DxsoColorTermResult& result, uint32_t sampler, DxsoColorTermRole expected, const char* label) {
-    const DxsoColorTermRole role = classifyDxsoColorTermSource(result.samplerTerms[sampler], result.samplerReach[sampler], result.hasLightConstTerm);
+    const DxsoColorTermRole role = classifyDxsoColorTermSource(result.samplerTerms[sampler], result.samplerReach[sampler], result);
     if (role != expected) {
       std::cerr << label << ": sampler s" << sampler << " classified " << roleName(role)
-                << " (terms " << describeSet(result.samplerTerms[sampler]) << ", hasLC="
-                << result.hasLightConstTerm << "), expected " << roleName(expected) << std::endl;
+                << " (terms " << describeSet(result.samplerTerms[sampler]) << ", hasAmbientTerm="
+                << result.hasAmbientTerm << "), expected " << roleName(expected) << std::endl;
       throw std::runtime_error(label);
     }
   }
 
   void expectConst(const DxsoColorTermResult& result, uint32_t reg, DxsoColorTermRole expected, const char* label) {
-    const DxsoColorTermRole role = classifyDxsoColorTermSource(result.constTerms[reg], result.constReach[reg], result.hasLightConstTerm);
+    const DxsoColorTermRole role = classifyDxsoColorTermSource(result.constTerms[reg], result.constReach[reg], result);
     if (role != expected) {
       std::cerr << label << ": constant c" << reg << " classified " << roleName(role)
-                << " (terms " << describeSet(result.constTerms[reg]) << ", hasLC="
-                << result.hasLightConstTerm << "), expected " << roleName(expected) << std::endl;
+                << " (terms " << describeSet(result.constTerms[reg]) << ", hasAmbientTerm="
+                << result.hasAmbientTerm << "), expected " << roleName(expected) << std::endl;
       throw std::runtime_error(label);
     }
   }
@@ -157,6 +171,7 @@ namespace {
       test_blendWeightTextureReachesColor();
       test_texturelessLiterals();
       test_noLightMapPolicySpecularVector();
+      test_skyFactors();
       test_desaturationKeepsColor();
       test_coordinateConstantDependenciesArePerLane();
       test_plainReadIgnoresPackedLightmapMath();
@@ -165,6 +180,33 @@ namespace {
     }
 
   private:
+    static void test_skyFactors() {
+      std::cout << "  test_skyFactors" << std::endl;
+      DxsoColorTermInputs in;
+      in.setUe3LightingConstant("upperskycolor", 0, 1);
+      in.setUe3LightingConstant("lowerskycolor", 1, 1);
+      in.setUe3LightingConstant("ambientcolorandskyfactor", 2, 1);
+      in.trackedSamplerMask = 0x3u;
+
+      // Test each factor independently. A product of all three would hide a missing factor.
+      for (uint32_t reg = 0; reg < 3; reg++) {
+        PsBuilder ps;
+        ps.dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+          .dclInput(DxsoUsage::Texcoord, 2, 1, MaskXYZ)
+          .dclSampler(0).dclSampler(1)
+          .texld(rd(0), v(0), 0)
+          .texld(rd(1), v(0), 1)
+          .op2(DxsoOpcode::Mul, rd(1, MaskXYZ), r(1), reg == 2 ? c(2, kWWWW) : c(reg))
+          .op3(DxsoOpcode::Mad, oC0(MaskXYZ), r(0), v(1), r(1));
+
+        const auto result = ps.analyze(in);
+        expectFlag(result.hasAmbientTerm, false, "hasAmbientTerm", "sky with vertex lightmap");
+        expectFlag(result.hasLightmapTerm, true, "hasLightmapTerm", "sky with vertex lightmap");
+        expectSampler(result, 0, DxsoColorTermRole::Color, "vertex lightmap diffuse");
+        expectSampler(result, 1, DxsoColorTermRole::LightingOnly, "sky factor");
+      }
+    }
+
     static void expectCoordRegs(const DxsoColorTermResult& res, uint32_t sampler, std::initializer_list<uint32_t> expected, const char* label) {
       std::bitset<kDxsoColorTermMaxConstRegs> want;
       for (const uint32_t reg : expected) {
@@ -302,7 +344,7 @@ namespace {
       in.trackLiterals = true;
       const DxsoColorTermResult res = ps.analyze(in);
       expectFlag(res.analyzed, true, "analyzed", "simple vertex lightmap");
-      expectFlag(res.hasLightConstTerm, false, "hasLightConstTerm", "simple vertex lightmap");
+      expectFlag(res.hasAmbientTerm, false, "hasAmbientTerm", "simple vertex lightmap");
       expectSampler(res, 0, DxsoColorTermRole::Color, "simple vertex lightmap: diffuse");
       expectConst(res, 0, DxsoColorTermRole::Color, "simple vertex lightmap: emissive/diffuse factor");
       expectConst(res, 2, DxsoColorTermRole::Color, "simple vertex lightmap: tint");
@@ -378,10 +420,10 @@ namespace {
       in.trackedSamplerMask = 0x7u;
       in.trackedConstRegs.set(0);
       in.trackedConstRegs.set(2);
-      in.lightingConstRegs.set(3);
+      in.ambientAndSkyFactorRegs.set(3);
       in.trackLiterals = true;
       const DxsoColorTermResult res = ps.analyze(in);
-      expectFlag(res.hasLightConstTerm, true, "hasLightConstTerm", "directional vertex lightmap");
+      expectFlag(res.hasAmbientTerm, true, "hasAmbientTerm", "directional vertex lightmap");
       expectSampler(res, 0, DxsoColorTermRole::Unused, "directional vertex lightmap: normal map");
       expectSampler(res, 1, DxsoColorTermRole::Color, "directional vertex lightmap: diffuse");
       expectSampler(res, 2, DxsoColorTermRole::LightingOnly, "directional vertex lightmap: specular texture");
@@ -422,7 +464,7 @@ namespace {
       in.trackedConstRegs.set(0);
       in.trackedConstRegs.set(2);
       const DxsoColorTermResult res = ps.analyze(in);
-      expectFlag(res.hasLightConstTerm, false, "hasLightConstTerm", "simple texture lightmap");
+      expectFlag(res.hasAmbientTerm, false, "hasAmbientTerm", "simple texture lightmap");
       expectSampler(res, 0, DxsoColorTermRole::Color, "simple texture lightmap: diffuse+mask texture");
       expectConst(res, 0, DxsoColorTermRole::Color, "simple texture lightmap: emissive");
       expectConst(res, 2, DxsoColorTermRole::Color, "simple texture lightmap: tint");
@@ -499,10 +541,10 @@ namespace {
       in.trackedConstRegs.set(0);
       in.trackedConstRegs.set(5);
       in.trackedConstRegs.set(6);
-      in.lightingConstRegs.set(7);
+      in.ambientAndSkyFactorRegs.set(7);
       in.trackLiterals = true;
       const DxsoColorTermResult res = ps.analyze(in);
-      expectFlag(res.hasLightConstTerm, true, "hasLightConstTerm", "directional texture lightmap");
+      expectFlag(res.hasAmbientTerm, true, "hasAmbientTerm", "directional texture lightmap");
       expectSampler(res, 3, DxsoColorTermRole::Color, "directional texture lightmap: diffuse texture");
       expectConst(res, 0, DxsoColorTermRole::Color, "directional texture lightmap: emissive");
       expectConst(res, 5, DxsoColorTermRole::Color, "directional texture lightmap: tint");
@@ -614,9 +656,8 @@ namespace {
       expectLiteral(res, 9.99999975e-005f, false, "textureless: eps");
     }
 
-    // FNoLightMapPolicy folds the lightmap to zero: only `Emissive + Diffuse * Ambient` is
-    // left, and a specular vector is gone with the transfer. What remains classifies as
-    // colour, so a movable mesh shares its lightmapped self's identity.
+    // With sky lighting disabled, FNoLightMapPolicy leaves Emissive + Diffuse * Ambient.
+    // The compiler removes the specular vector along with the lightmap transfer.
     static void test_noLightMapPolicySpecularVector() {
       std::cout << "  test_noLightMapPolicySpecularVector" << std::endl;
       PsBuilder ps;
@@ -630,9 +671,9 @@ namespace {
       in.trackedSamplerMask = 1u;
       in.trackedConstRegs.set(0);
       in.trackedConstRegs.set(1);
-      in.lightingConstRegs.set(3);
+      in.ambientAndSkyFactorRegs.set(3);
       const DxsoColorTermResult res = ps.analyze(in);
-      expectFlag(res.hasLightConstTerm, true, "hasLightConstTerm", "no lightmap policy");
+      expectFlag(res.hasAmbientTerm, true, "hasAmbientTerm", "no lightmap policy");
       expectSampler(res, 0, DxsoColorTermRole::Color, "no lightmap policy: diffuse");
       expectConst(res, 1, DxsoColorTermRole::Color, "no lightmap policy: tint");
       expectConst(res, 0, DxsoColorTermRole::Color, "no lightmap policy: emissive");
@@ -720,8 +761,8 @@ namespace {
     std::vector<Named> named;
     for (const DxsoCtab::Constant& k : ctab.m_constantData) {
       const std::string name = toLower(k.name);
-      if (k.registerSet == 3) {
-        for (uint32_t s = k.registerIndex; s < k.registerIndex + k.registerCount && s < 16; s++) {
+      if (k.registerSet == kD3dxRegisterSetSampler) {
+        for (uint32_t s = k.registerIndex; s < k.registerIndex + k.registerCount && s < kDxsoColorTermMaxSamplers; s++) {
           if (name.find("lightmap") != std::string::npos) {
             in.lightmapSamplerMask |= 1u << s;
           } else if (name.rfind("texture2d_", 0) == 0 || name.rfind("texturecube_", 0) == 0 || name.rfind("texture3d_", 0) == 0) {
@@ -729,14 +770,11 @@ namespace {
             named.push_back({ k.name, s, true });
           }
         }
-      } else if (k.registerSet <= 2 && k.registerIndex < kDxsoColorTermMaxConstRegs) {
-        if (name.find("ambientcolorandskyfactor") != std::string::npos ||
-            name.find("upperskycolor") != std::string::npos ||
-            name.find("lowerskycolor") != std::string::npos) {
-          for (uint32_t r = k.registerIndex; r < k.registerIndex + k.registerCount && r < kDxsoColorTermMaxConstRegs; r++) {
-            in.lightingConstRegs.set(r);
-          }
-        } else if (name.find("uniformvector_") != std::string::npos) {
+      } else if (k.registerSet <= kD3dxRegisterSetFloat4 && k.registerIndex < kDxsoColorTermMaxConstRegs) {
+        if (k.registerSet == kD3dxRegisterSetFloat4 && in.setUe3LightingConstant(name, k.registerIndex, k.registerCount)) {
+          continue;
+        }
+        if (name.find("uniformvector_") != std::string::npos) {
           in.trackedConstRegs.set(k.registerIndex);
           named.push_back({ k.name, k.registerIndex, false });
         }
@@ -744,13 +782,14 @@ namespace {
     }
 
     const DxsoColorTermResult res = analyzeDxsoColorTerms(tokens, tokenCount, in);
-    std::cout << "== " << path << "\n   analyzed=" << res.analyzed << " hasLightConstTerm=" << res.hasLightConstTerm
+    std::cout << "== " << path << "\n   analyzed=" << res.analyzed << " hasAmbientTerm=" << res.hasAmbientTerm
+              << " hasLightmapTerm=" << res.hasLightmapTerm
               << " lightmapSamplers=0x" << std::hex << in.lightmapSamplerMask << std::dec << "\n";
     for (const Named& n : named) {
       const DxsoColorTermSet set = n.sampler ? res.samplerTerms[n.reg] : res.constTerms[n.reg];
       const uint8_t reach = n.sampler ? res.samplerReach[n.reg] : res.constReach[n.reg];
       std::cout << "   " << (n.sampler ? "s" : "c") << n.reg << " " << n.name << ": "
-                << roleName(classifyDxsoColorTermSource(set, reach, res.hasLightConstTerm)) << " " << describeSet(set)
+                << roleName(classifyDxsoColorTermSource(set, reach, res)) << " " << describeSet(set)
                 << " reach=" << uint32_t(reach) << "\n";
     }
     for (const DxsoColorTermLiteral& lit : res.literals) {
@@ -778,7 +817,7 @@ namespace {
           }
           std::cout << " c" << reg;
           for (const DxsoCtab::Constant& c : ctab.m_constantData) {
-            if (c.registerSet <= 2 && reg >= c.registerIndex && reg < c.registerIndex + c.registerCount) {
+            if (c.registerSet == kD3dxRegisterSetFloat4 && reg >= c.registerIndex && reg < c.registerIndex + c.registerCount) {
               std::cout << "=" << c.name;
               break;
             }

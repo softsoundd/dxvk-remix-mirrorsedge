@@ -140,21 +140,14 @@ namespace dxvk {
         continue;
       }
 
-      if (c.registerSet > 2u || c.registerCount == 0) {
+      if (c.registerSet > kD3dxRegisterSetFloat4 || c.registerCount == 0) {
         continue;
       }
       if (c.registerIndex + c.registerCount > kDxsoMaxPsFloatConstants) {
         continue;
       }
 
-      // BasePassPixelShader.usf scales unlit and dynamic diffuse by AmbientColorAndSkyFactor.rgb,
-      // and sky-lit diffuse by UpperSkyColor and LowerSkyColor.
-      if (name.find("ambientcolorandskyfactor") != std::string::npos ||
-          name.find("upperskycolor") != std::string::npos ||
-          name.find("lowerskycolor") != std::string::npos) {
-        for (uint32_t r = c.registerIndex; r < c.registerIndex + c.registerCount && r < kDxsoColorTermMaxConstRegs; r++) {
-          colorTermInputs.lightingConstRegs.set(r);
-        }
+      if (c.registerSet == kD3dxRegisterSetFloat4 && colorTermInputs.setUe3LightingConstant(name, c.registerIndex, c.registerCount)) {
         continue;
       }
 
@@ -244,7 +237,7 @@ namespace dxvk {
         bool keep = true, keepIfNothingElse = false;
         if (colorTerms.analyzed) {
           const DxsoColorTermRole role = classifyDxsoColorTermSource(
-            colorTerms.samplerTerms[s], colorTerms.samplerReach[s], colorTerms.hasLightConstTerm);
+            colorTerms.samplerTerms[s], colorTerms.samplerReach[s], colorTerms);
           // See the Opacity and Coordinate roles under "Identity" in UE3Compatibility.md.
           keep = role == DxsoColorTermRole::Color || role == DxsoColorTermRole::Opacity;
           keepIfNothingElse = role == DxsoColorTermRole::Coordinate;
@@ -327,12 +320,10 @@ namespace dxvk {
         continue;
       }
 
-      // A lighting-only vector exists in the directional compile alone, and a coordinate-only one
-      // is a texture transform whatever the volatile scan found.
+      // Lighting permutations can strip lighting-only vectors. Coordinate-only vectors drive texture transforms.
       if (colorTerms.analyzed && uniform.registerIndex < kDxsoColorTermMaxConstRegs) {
         const DxsoColorTermRole role = classifyDxsoColorTermSource(
-          colorTerms.constTerms[uniform.registerIndex], colorTerms.constReach[uniform.registerIndex],
-          colorTerms.hasLightConstTerm);
+          colorTerms.constTerms[uniform.registerIndex], colorTerms.constReach[uniform.registerIndex], colorTerms);
         if (role == DxsoColorTermRole::LightingOnly || role == DxsoColorTermRole::Unused ||
             role == DxsoColorTermRole::Coordinate) {
           roleExcludedUniformNames.push_back(uniform.name);

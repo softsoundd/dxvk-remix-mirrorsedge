@@ -486,6 +486,31 @@ namespace {
     }
   }
 
+  void testSkyLightingLayer() {
+    DxsoTestShader ps(kPs30Header);
+    ps.ctab({
+        { "Texture2D_0", kSampler, 0 },
+        { "Texture2D_1", kSampler, 1 },
+        { "UpperSkyColor", kFloat4, 0 },
+        { "LowerSkyColor", kFloat4, 1 },
+        { "AmbientColorAndSkyFactor", kFloat4, 2 },
+      })
+      .dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+      .dclSampler(0).dclSampler(1)
+      .texld(rd(0), v(0), 0)
+      .texld(rd(1), v(0), 1)
+      .op3(DxsoOpcode::Lrp, rd(1, MaskXYZ), r(1), c(0), c(1))
+      .op2(DxsoOpcode::Mul, rd(1, MaskXYZ), r(1), c(2, kWWWW))
+      .op3(DxsoOpcode::Mad, oC0(MaskXYZ), r(0), c(2), r(1));
+    const auto info = analyzeDxsoUe3CompositeShader(ps.view());
+    check(info.refusal == DxsoUe3CompositeRefusal::None, "sky-lit diffuse bakes");
+    check(info.lighting == DxsoUe3CompositeLighting::AmbientConstant && info.ambientColorAndSkyFactorRegister == 2,
+          "ambient RGB supplies the white pass");
+    check(info.upperSkyColorRegister == 0 && info.lowerSkyColorRegister == 1, "the bake can zero both sky colours");
+    check(info.layers.size() == 1 && info.layers[0].sampler == 0 && info.layers[0].diffuse, "only diffuse is baked");
+    check(info.lightingLayers.size() == 1 && info.lightingLayers[0].sampler == 1, "the sky mask is a lighting layer");
+  }
+
   void testLightingLayers() {
     // A white paint material in its directional lightmap compile weights the lightmap by a normal map at 1x and
     // tints its paint at 2x. The normal map only feeds the lighting, so the bake leaves it out of what it renders.
@@ -1009,6 +1034,7 @@ int main(int argc, char** argv) {
     testMaskLayers();
     testDetail();
     testLightingLayers();
+    testSkyLightingLayer();
     testTexcoordInColor();
     testCubeOnlyCoordinateLayers();
     testTranslucentDecal();

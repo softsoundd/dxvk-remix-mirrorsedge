@@ -273,9 +273,10 @@ namespace dxvk {
           continue;
         }
         DxsoColorTermSet shifted = 0;
-        for (uint32_t s = 0; s < kDxsoColorTermSignatureCount; s++) {
-          if ((set >> s) & 1u) {
-            shifted |= DxsoColorTermSet(1u << (s | factor));
+        uint32_t s = 0;
+        for (auto remaining = set; remaining; remaining >>= 1, s++) {
+          if (remaining & 1u) {
+            shifted |= DxsoColorTermSet{1} << (s | factor);
           }
         }
         set = shifted;
@@ -323,7 +324,8 @@ namespace dxvk {
 
       void finish(DxsoColorTermResult& result) const {
         result.analyzed = true;
-        result.hasLightConstTerm = (m_outputFactor & DxsoColorTermFactor_LightConst) != 0;
+        result.hasAmbientTerm = (m_outputFactor & DxsoColorTermFactor_Ambient) != 0;
+        result.hasLightmapTerm = (m_outputFactor & kDxsoLightmapFactors) != 0;
         for (uint32_t s = 0; s < kDxsoColorTermMaxSamplers; s++) {
           result.samplerTerms[s] = m_colorTerms[s];
           result.samplerReach[s] = m_reach[s];
@@ -427,8 +429,10 @@ namespace dxvk {
             }
             break;
           }
-          if (m_inputs.lightingConstRegs.test(reg)) {
-            v.factor |= DxsoColorTermFactor_LightConst;
+          if (m_inputs.skyColorRegs.test(reg)) {
+            v.factor |= DxsoColorTermFactor_Sky;
+          } else if (m_inputs.ambientAndSkyFactorRegs.test(reg)) {
+            v.factor |= comp == 3 ? DxsoColorTermFactor_Sky : DxsoColorTermFactor_Ambient;
           }
           if (m_constSourceIndex[reg] >= 0) {
             v.terms[size_t(m_constSourceIndex[reg])] |= 1u;
@@ -933,6 +937,19 @@ namespace dxvk {
 
   }
 
+  bool DxsoColorTermInputs::setUe3LightingConstant(const std::string_view name, const uint32_t first, const uint32_t count) {
+    const bool ambient = name.find("ambientcolorandskyfactor") != std::string_view::npos;
+    if (!ambient && name.find("upperskycolor") == std::string_view::npos && name.find("lowerskycolor") == std::string_view::npos) {
+      return false;
+    }
+
+    auto& regs = ambient ? ambientAndSkyFactorRegs : skyColorRegs;
+    for (uint32_t reg = first; reg < kDxsoColorTermMaxConstRegs && reg - first < count; reg++) {
+      regs.set(reg);
+    }
+    return true;
+  }
+
   DxsoColorTermResult analyzeDxsoColorTerms(
     const uint32_t*             tokens,
     const size_t                tokenCount,
@@ -962,50 +979,36 @@ namespace dxvk {
   }
 
   bool isDxsoColorTermSetSpecularOnly(const DxsoColorTermSet set) {
-    if (set == 0) {
-      return false;
-    }
-    constexpr uint8_t kLit = DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_LightConst | DxsoColorTermFactor_Interpolant;
-    for (uint32_t s = 0; s < kDxsoColorTermSignatureCount; s++) {
-      if (((set >> s) & 1u) == 0) {
-        continue;
-      }
-      if ((s & DxsoColorTermFactor_SpecularTransfer) == 0 || (s & kLit) == 0) {
-        return false;
-      }
-    }
-    return true;
+    constexpr auto kSpecular = dxsoColorTermsWithFactor(DxsoColorTermFactor_SpecularTransfer)
+                             & dxsoColorTermsWithFactor(kDxsoLightingFactors);
+    return set && !(set & ~kSpecular);
   }
 
-  bool isDxsoColorTermSetTransferOnly(const DxsoColorTermSet set) {
-    if (set == 0) {
-      return false;
+  bool isDxsoColorTermSetTransferOnly(const DxsoColorTermSet set, const DxsoColorTermResult& shader) {
+    constexpr auto kSky = dxsoColorTermsWithFactor(DxsoColorTermFactor_Sky);
+    constexpr auto kLightmap = dxsoColorTermsWithFactor(kDxsoLightmapFactors);
+    constexpr auto kAmbient = dxsoColorTermsWithFactor(DxsoColorTermFactor_Ambient);
+    if (shader.hasAmbientTerm) {
+      // Diffuse inputs also occur in DiffuseColor * AmbientColor.
+      constexpr auto kTransfer = (kLightmap | kSky) & ~kAmbient;
+      return set && !(set & ~kTransfer);
     }
-    constexpr uint8_t kLightmapLike = DxsoColorTermFactor_Lightmap | DxsoColorTermFactor_Interpolant;
-    for (uint32_t s = 0; s < kDxsoColorTermSignatureCount; s++) {
-      if (((set >> s) & 1u) == 0) {
-        continue;
-      }
-      if ((s & kLightmapLike) == 0 || (s & DxsoColorTermFactor_LightConst) != 0) {
-        return false;
-      }
-    }
-    return true;
+    // A simple lightmap carries the diffuse colour. fxc can factor out a shared
+    // texture as Diffuse * (LightMap + Sky), giving one term both factors.
+    constexpr auto kSkyOnly = kSky & ~kLightmap;
+    return shader.hasLightmapTerm && set && !(set & ~kSkyOnly);
   }
 
   bool dxsoColorTermSetHasUnlitTerm(const DxsoColorTermSet set) {
     return (set & 1u) != 0;
   }
 
-  DxsoColorTermRole classifyDxsoColorTermSource(const DxsoColorTermSet set, const uint8_t reach, const bool shaderHasLightConstTerm) {
-    const bool lightingOnly =
-      set != 0 &&
-      (isDxsoColorTermSetSpecularOnly(set) || (shaderHasLightConstTerm && isDxsoColorTermSetTransferOnly(set)));
+  DxsoColorTermRole classifyDxsoColorTermSource(const DxsoColorTermSet set, const uint8_t reach, const DxsoColorTermResult& shader) {
+    const bool lightingOnly = isDxsoColorTermSetSpecularOnly(set) || isDxsoColorTermSetTransferOnly(set, shader);
     if (set != 0 && !lightingOnly) {
       return DxsoColorTermRole::Color;
     }
-    // No policy-stable colour path. The simple-lightmap compile of the same material sees no
-    // colour path at all here, so both compiles land on the same reach-based role.
+    // Removing optional lighting leaves any opacity or coordinate use intact.
     if (reach & DxsoColorTermReach_Opacity) {
       return DxsoColorTermRole::Opacity;
     }
