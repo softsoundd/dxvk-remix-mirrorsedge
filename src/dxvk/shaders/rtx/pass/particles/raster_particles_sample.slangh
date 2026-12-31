@@ -1,0 +1,90 @@
+#pragma once
+
+#include "rtx/pass/common_bindings.slangh"
+#include "rtx/pass/particles/raster_particles_draw.h"
+#include "rtx/pass/particles/raster_particles_visibility.slangh"
+#include "rtx/utility/common.slangh"
+#include "rtx/concept/surface_material/opaque_surface_material_blending.slangh"
+
+layout(binding = RASTER_PARTICLES_BINDING_HOST_ARGS)
+ConstantBuffer<RasterHostParticleArgs> hostArgs;
+
+layout(binding = RASTER_PARTICLES_BINDING_HOST_TEXTURE)
+Sampler2D<float4> HostTexture;
+
+// Apply the same texture arguments and operations as opaqueSurfaceMaterialApplyTextureStageOps.
+vec4 rasterParticleAlbedo(vec4 texel, vec4 vertex)
+{
+  const uint ops = hostDraw.textureOps;
+  const vec4 factor = unorm4x8ToFloat4x32(hostDraw.tFactor).bgra;
+  if ((ops & LEGACY_SURFACE_FLAG_VERTEX_COLOR_BAKED_LIGHTING) != 0)
+  {
+    vertex.rgb = max(vertex.rgb, vec3(1.0f / 255.0f));
+    vertex.rgb /= max(vertex.r, max(vertex.g, vertex.b));
+    vertex.rgb = mix(vec3(1.0f), vertex.rgb, float(cb.vertexColorStrength));
+  }
+
+  vec3 color1;
+  vec3 color2;
+  chooseTextureArgument(color1, ops & 3u, texel.rgb, vertex.rgb, factor.rgb, vec3(1.0f));
+  chooseTextureArgument(color2, (ops >> 2) & 3u, texel.rgb, vertex.rgb, factor.rgb, vec3(1.0f));
+  chooseTextureOperationColor(texel.rgb, uint8_t((ops >> 4) & 7u), color1, color2);
+  if ((ops & LEGACY_SURFACE_FLAG_TEXTURE_FACTOR_BLEND) != 0)
+  {
+    texel.rgb *= factor.rgb;
+  }
+
+  float alpha1;
+  float alpha2;
+  chooseTextureArgument(alpha1, (ops >> 7) & 3u, texel.a, vertex.a, factor.a, texel.a);
+  chooseTextureArgument(alpha2, (ops >> 9) & 3u, texel.a, vertex.a, factor.a, 1.0f);
+  chooseTextureOperationAlpha(texel.a, uint8_t((ops >> 11) & 7u), alpha1, alpha2);
+  return texel;
+}
+
+// Use the same clip, alpha, depth and soft-particle tests for color and picking.
+vec4 sampleRasterParticle(RasterTaggedParticleVertexOutput input, out vec3 toParticle, out float viewDistance)
+{
+  vec4 albedo = rasterParticleAlbedo(HostTexture.Sample(input.texcoord), input.color);
+  const float reference = float((hostDraw.alphaTest >> 8) & 0xffu) * (1.0f / 255.0f);
+  if (!alphaTestPasses(hostDraw.alphaTest & 0xffu, albedo.a, reference) ||
+      ((hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_CLIP_PLANE) != 0 && dot(hostDraw.clipPlane, vec4(input.world, 1.0f)) < 0.0f))
+  {
+    discard;
+  }
+
+  if ((hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_IGNORE_ALPHA) != 0)
+  {
+    albedo.a = 1.0f;
+  }
+  else if ((hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_INVERT_ALPHA) != 0)
+  {
+    albedo.a = 1.0f - albedo.a;
+  }
+
+  const bool additive = (hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_ADDITIVE) != 0;
+  float alpha = saturate(albedo.a * hostDraw.fadeCoverage);
+  if (alpha <= 0.0f || (cb.wboitEnabled && !additive && alpha <= cb.unorderedResolveSkipOpacityThreshold))
+  {
+    discard;
+  }
+
+  // A large sprite can be in front of a mirror even when all its corners are farther away.
+  toParticle = input.world - hostArgs.cameraPosition.xyz;
+  viewDistance = length(toParticle);
+  if ((hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_RENDER_RESOLUTION) != 0)
+  {
+    // The sprite and the G-buffer share a jittered sample position.
+    alpha *= rasterParticleTapVisibility(ivec2(input.position.xy), abs(input.viewZ), viewDistance, hostArgs.softness);
+  }
+  else
+  {
+    alpha *= rasterParticleSceneVisibility(input.position.xy, abs(input.viewZ), viewDistance, hostArgs.softness,
+      hostArgs.resolution, hostArgs.jitter);
+  }
+  if (alpha <= 0.0f)
+  {
+    discard;
+  }
+  return vec4(albedo.rgb, alpha);
+}

@@ -291,6 +291,7 @@ public:
   using SamplerIndex = uint32_t;
 
   std::shared_ptr<const LegacyMaterialData> resolveRasterParticleMaterial(const DrawCallState& input, float& metallic);
+  void trackRasterParticle(const DrawCallState& input, XXH64_hash_t meshHash);
 
   void trackTexture(const TextureRef& inputTexture,
                     uint32_t& textureIndex,
@@ -299,9 +300,7 @@ public:
                     uint16_t* inout_samplerFeedbackStamp = nullptr);
   [[nodiscard]] SamplerIndex trackSampler(Rc<DxvkSampler> sampler);
 
-  std::optional<XXH64_hash_t> findLegacyTextureHashByObjectPickingValue(uint32_t objectPickingValue);
-  std::optional<XXH64_hash_t> findGeometryHashByObjectPickingValue(uint32_t objectPickingValue);
-  std::vector<ObjectPickingValue> gatherObjectPickingValuesByTextureHash(XXH64_hash_t texHash);
+  ObjectPickingMap& getObjectPickingMap() { return m_objectPickingMap; }
 
   // Replacement material hash tracking
   void trackReplacementMaterialHash(XXH64_hash_t materialHash);
@@ -310,7 +309,6 @@ public:
   void clearFrameReplacementMaterialHashes();
 
   // Mesh hash tracking
-  void trackMeshHash(XXH64_hash_t meshHash);
   bool isMeshHashUsedThisFrame(XXH64_hash_t meshHash) const;
   uint32_t getMeshHashUsageCount(XXH64_hash_t meshHash) const;
   void clearFrameMeshHashes();
@@ -335,6 +333,9 @@ public:
   bool isAntiCullingSupported() const { return m_isAntiCullingSupported; }
 
 private:
+  void trackMeshHash(XXH64_hash_t meshHash);
+  void trackObjectPickingMeta(const DrawCallState& drawCallState, ObjectPickingValue objectPickingValue);
+
   enum class ObjectCacheState
   {
     kUpdateInstance = 0,
@@ -454,8 +455,6 @@ private:
       const std::shared_ptr<const ReplacementBucket>& pReplacements,
       ReplacementInstance* replacementInstance);
 
-  void trackObjectPickingMeta(const DrawCallState& drawCallState, ObjectPickingValue objectPickingValue);
-
   // Refreshes BlasEntry::input and per-instance draw state on the preserve path (matches drawReplacements'
   // DrawCallState wiring).
   void syncPreservedReplacementMeshesState(
@@ -552,19 +551,7 @@ private:
   
   float m_uniqueObjectSearchDistance = 1.f;
 
-  struct DrawCallMetaInfo {
-    XXH64_hash_t legacyTextureHash { kEmptyHash };
-    XXH64_hash_t legacyTextureHash2 { kEmptyHash };
-    // Topology-stable geometry hash used for geometry category tagging in the UI.
-    XXH64_hash_t geometryHash { kEmptyHash };
-  };
-  struct DrawCallMeta {
-    constexpr static inline uint8_t MaxTicks = 2;
-    std::unordered_map<ObjectPickingValue, DrawCallMetaInfo> infos[MaxTicks] {};
-    bool ready[MaxTicks] {};
-    uint8_t ticker {};
-    dxvk::mutex mutex {};
-  } m_drawCallMeta {};
+  ObjectPickingMap m_objectPickingMap;
 
   // TODO: expand to many different
   Rc<DxvkSampler> m_externalSampler = nullptr;

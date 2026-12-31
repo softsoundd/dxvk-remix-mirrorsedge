@@ -95,8 +95,7 @@ namespace dxvk {
 
         BEGIN_PARAMETER()
         TEXTURE2D(POST_FX_HIGHLIGHT_INPUT)
-        RW_TEXTURE2D(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT)
-        TEXTURE2D(POST_FX_HIGHLIGHT_PRIMARY_LINEAR_VIEW_Z_INPUT)
+        TEXTURE2D(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT)
         RW_TEXTURE2D(POST_FX_HIGHLIGHT_OUTPUT)
         STRUCTURED_BUFFER(POST_FX_HIGHLIGHT_VALUES)
         END_PARAMETER()
@@ -441,28 +440,19 @@ namespace dxvk {
 
     uint32_t valuesToHighlightCountPow;
     {
-      // deduplicate and sort to perform binary search in the shader
+      // The shader searches a sorted list padded to a power of two.
       std::vector<uint32_t>& sorted = objectPickingValuesToHighlight;
-      {
-        if (sorted.size() > POST_FX_HIGHLIGHTING_MAX_VALUES) {
-          sorted.resize(POST_FX_HIGHLIGHTING_MAX_VALUES);
-          ONCE(Logger::warn("Too many values to highlight, some objects will be omitted."));
-        }
-        auto newEnd = std::unique(sorted.begin(), sorted.end());
-        sorted.erase(newEnd, sorted.end());
-        std::sort(sorted.begin(), sorted.end());
+      if (sorted.size() > POST_FX_HIGHLIGHTING_MAX_VALUES) {
+        sorted.resize(POST_FX_HIGHLIGHTING_MAX_VALUES);
+        ONCE(Logger::warn("Too many values to highlight, some objects will be omitted."));
       }
-
+      std::sort(sorted.begin(), sorted.end());
+      sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
       valuesToHighlightCountPow = bitCeilPow2(static_cast<uint32_t>(sorted.size()));
 
-      // fill invalid values as POST_FX_HIGHLIGHTING_INVALID_VALUE
-      {
-        const size_t validCount = sorted.size();
-        sorted.resize(1 << valuesToHighlightCountPow);
-        for (size_t i = validCount; i < sorted.size(); i++) {
-          sorted[i] = POST_FX_HIGHLIGHTING_INVALID_VALUE;
-        }
-      }
+      // Repeat the largest ID so padding cannot match an unselected object.
+      const uint32_t padding = sorted.empty() ? rtOutput.m_raytraceArgs.clearColorPicking : sorted.back();
+      sorted.resize(1u << valuesToHighlightCountPow, padding);
 
       if (m_highlightingValues == nullptr) {
         auto info = DxvkBufferCreateInfo {};
@@ -483,7 +473,7 @@ namespace dxvk {
     auto args = PostFxHighlightingArgs {};
     {
       args.imageSize = { inputSize.width, inputSize.height };
-      args.desaturateNonHighlighted = desaturateOthersOnHighlight() ? 1 : 0;
+      args.desaturateNonHighlighted = desaturateOthersOnHighlight();
       args.timeSinceStartMS = (float)GlobalTime::get().absoluteTimeMs();
       args.pixel = pixelToHighlight ? int2 { pixelToHighlight->x, pixelToHighlight->y } : int2 { -1, -1 };
       args.highlightColorPacked =
@@ -492,7 +482,7 @@ namespace dxvk {
         color == HighlightColor::FromVariable ? packColor(g_customHighlightColor[0], g_customHighlightColor[1], g_customHighlightColor[2]) :
         packColor(255, 255, 255);
       args.valuesToHighlightCountPow = valuesToHighlightCountPow;
-      args.missLinearViewZ = rtOutput.m_raytraceArgs.primaryDirectMissLinearViewZ;
+      args.clearColorPicking = rtOutput.m_raytraceArgs.clearColorPicking;
     }
 
     ctx->pushConstants(0, sizeof(args), &args);
@@ -502,7 +492,6 @@ namespace dxvk {
 
     ctx->bindResourceView(POST_FX_HIGHLIGHT_INPUT, inOutColorTexture.view, nullptr);
     ctx->bindResourceView(POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT, rtOutput.m_downscaled.primaryObjectPicking.view, nullptr);
-    ctx->bindResourceView(POST_FX_HIGHLIGHT_PRIMARY_LINEAR_VIEW_Z_INPUT, rtOutput.m_downscaled.primaryLinearViewZ.view, nullptr);
     ctx->bindResourceView(POST_FX_HIGHLIGHT_OUTPUT, lastOutput->view, nullptr);
     ctx->bindResourceBuffer(POST_FX_HIGHLIGHT_VALUES, DxvkBufferSlice(m_highlightingValues, 0, m_highlightingValues->info().size));
 

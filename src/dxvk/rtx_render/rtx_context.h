@@ -276,7 +276,7 @@ namespace dxvk {
     void dispatchPathTracing(const Resources::RaytracingOutput& rtOutput);
     void dispatchDemodulate(const Resources::RaytracingOutput& rtOutput);
     void dispatchNeeCache(const Resources::RaytracingOutput& rtOutput);
-    enum class ParticlePass { Tagged, Dust };
+    enum class ParticlePass { Tagged, Picking, Dust };
     void dispatchRasterParticles(const Resources::RaytracingOutput& rtOutput, ParticlePass pass);
     void dispatchDLSS(const Resources::RaytracingOutput& rtOutput);
     void dispatchRayReconstruction(const Resources::RaytracingOutput& rtOutput);

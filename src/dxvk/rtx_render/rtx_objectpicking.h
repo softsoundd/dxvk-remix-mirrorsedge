@@ -26,7 +26,10 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <unordered_map>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include "rtx_constants.h"
 #include "rtx_utils.h"
@@ -43,14 +46,56 @@ namespace dxvk {
 
   extern bool g_allowMappingLegacyHashToObjectPickingValue;
 
-  class SceneManager;
+  // Draw IDs are local to a frame. The readback owns the map for the image it copied.
+  class ObjectPickingMap {
+  public:
+    struct Hashes {
+      XXH64_hash_t texture = kEmptyHash;
+      XXH64_hash_t secondaryTexture = kEmptyHash;
+      XXH64_hash_t geometry = kEmptyHash;
+    };
+
+    bool track(ObjectPickingValue id, const Hashes& hashes) {
+      // Several replacement meshes can refer to the same original draw.
+      const auto [it, inserted] = m_draws.emplace(id, hashes);
+      const Hashes& first = it->second;
+      return inserted || (first.texture == hashes.texture && first.secondaryTexture == hashes.secondaryTexture &&
+                          first.geometry == hashes.geometry);
+    }
+
+    Hashes getHashes(ObjectPickingValue id) const {
+      const auto it = m_draws.find(id);
+      return it != m_draws.end() ? it->second : Hashes {};
+    }
+
+    std::vector<ObjectPickingValue> getValuesForTexture(XXH64_hash_t texture) const {
+      std::vector<ObjectPickingValue> values;
+      if (texture != kEmptyHash) {
+        for (const auto& [id, hashes] : m_draws) {
+          if (texture == hashes.texture || texture == hashes.secondaryTexture) {
+            values.push_back(id);
+          }
+        }
+      }
+      return values;
+    }
+
+    ObjectPickingMap take() {
+      return std::exchange(*this, ObjectPickingMap {});
+    }
+
+    void clear() { m_draws.clear(); }
+
+  private:
+    std::unordered_map<ObjectPickingValue, Hashes> m_draws;
+  };
 
   struct ObjectPicking {
 
     using Callback = std::function<
       void(std::vector<ObjectPickingValue>&& /* objectPickingValues */,
-           std::optional<XXH64_hash_t>       /* legacyTextureHash -- corresponding to objectPickingValues[0] */,
-           std::optional<XXH64_hash_t>       /* geometryHash -- corresponding to objectPickingValues[0] */)
+           std::optional<XXH64_hash_t>       /* legacy texture hash at the first requested pixel */,
+           std::optional<XXH64_hash_t>       /* geometry hash at the first requested pixel */)
     >;
 
     struct Request {
@@ -161,19 +206,25 @@ namespace dxvk {
                              HighlightColor color,
                              uint32_t frameId);
 
-    std::optional<std::pair<Vector2i, HighlightColor>> accessPixelToHighlight(uint32_t frameId);
-    std::pair<std::vector<ObjectPickingValue>, HighlightColor> accessObjectPickingValueToHighlight(SceneManager &sceneManager, uint32_t frameId);
+    struct Request {
+      std::optional<Vector2i> pixel;
+      std::vector<ObjectPickingValue> values;
+      HighlightColor color {};
+    };
+
+    Request getRequest(const ObjectPickingMap& draws, uint32_t frameId) const;
 
     bool active(uint32_t currentFrameId) const;
   private:
+    bool activeLocked(uint32_t currentFrameId) const;
+
     mutable dxvk::mutex m_mutex {};
     uint32_t m_lastUpdateFrameId { kInvalidFrameIndex };
     HighlightColor m_color {};
     std::variant<
       std::monostate,   // None
       XXH64_hash_t,     // Legacy texture hash
-      Vector2i,         // If 'objectPickingValue' need to be fetched from this pixel at GPU time,
-                        // so there's no GPU->CPU->GPU latency
+      Vector2i,         // The GPU reads the ID under the cursor without a round trip to the CPU.
       std::vector<ObjectPickingValue> // Object picking values
     > m_type {};
   };

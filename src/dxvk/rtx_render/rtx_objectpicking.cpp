@@ -22,19 +22,6 @@
 
 #include "rtx_objectpicking.h"
 
-#include "rtx_scene_manager.h"
-
-namespace {
-  bool keepHighlightRequest(uint32_t frameIdOfRequest, uint32_t curFrameId) {
-    constexpr auto numFramesConsiderHighlighting = dxvk::kMaxFramesInFlight * 2;
-    return std::abs(int64_t { frameIdOfRequest } - int64_t { curFrameId }) < numFramesConsiderHighlighting;
-  }
-
-  int frameDiff(uint32_t pastFrame, uint32_t currentFrame) {
-    return static_cast<int>(std::abs(int64_t { currentFrame } - int64_t { pastFrame }));
-  }
-}
-
 namespace dxvk {
   bool g_allowMappingLegacyHashToObjectPickingValue = true;
 }
@@ -45,56 +32,45 @@ void dxvk::Highlighting::requestHighlighting(std::variant<XXH64_hash_t, Vector2i
   std::lock_guard lock { m_mutex };
   if (auto objectPickingValues = std::get_if<const std::vector<ObjectPickingValue>*>(&type)) {
     m_type = std::vector<ObjectPickingValue> { (*objectPickingValues)->begin(), (*objectPickingValues)->end() };
-    m_lastUpdateFrameId = frameId;
   } else if (auto legacyTextureHash = std::get_if<XXH64_hash_t>(&type)) {
     m_type = *legacyTextureHash;
-    m_lastUpdateFrameId = frameId;
   } else if (auto pixel = std::get_if<Vector2i>(&type)) {
     m_type = *pixel;
-    m_lastUpdateFrameId = frameId;
   }
+  m_lastUpdateFrameId = frameId;
   m_color = color;
 }
 
-std::optional<std::pair<dxvk::Vector2i, dxvk::HighlightColor>> dxvk::Highlighting::accessPixelToHighlight(uint32_t frameId) {
+dxvk::Highlighting::Request dxvk::Highlighting::getRequest(const ObjectPickingMap& draws, uint32_t frameId) const {
   std::lock_guard lock { m_mutex };
-  if (keepHighlightRequest(m_lastUpdateFrameId, frameId)) {
-    if (auto pixel = std::get_if<Vector2i>(&m_type)) {
-      return std::make_pair(*pixel, m_color);
-    }
-  }
-  return {};
-}
-
-
-std::pair<std::vector<dxvk::ObjectPickingValue>, dxvk::HighlightColor>
-dxvk::Highlighting::accessObjectPickingValueToHighlight(SceneManager& sceneManager, uint32_t frameId) {
-  std::lock_guard lock { m_mutex };
-  if (!keepHighlightRequest(m_lastUpdateFrameId, frameId)) {
+  if (!activeLocked(frameId)) {
     return {};
   }
 
-  if (auto objectPickingValues = std::get_if<std::vector<ObjectPickingValue>>(&m_type)) {
-    return std::make_pair(*objectPickingValues, m_color);
+  Request request;
+  request.color = m_color;
+  if (const auto* pixel = std::get_if<Vector2i>(&m_type)) {
+    request.pixel = *pixel;
+  } else if (const auto* values = std::get_if<std::vector<ObjectPickingValue>>(&m_type)) {
+    request.values = *values;
+  } else if (const auto* texture = std::get_if<XXH64_hash_t>(&m_type)) {
+    request.values = draws.getValuesForTexture(*texture);
   }
-  if (auto texHashToFind = std::get_if<XXH64_hash_t>(&m_type)) {
-    if (!g_allowMappingLegacyHashToObjectPickingValue) {
-      assert(0);
-      return {};
-    }
-    if (*texHashToFind == kEmptyHash) {
-      return std::make_pair(std::vector<ObjectPickingValue>{}, m_color);
-    }
-    return std::make_pair(sceneManager.gatherObjectPickingValuesByTextureHash(*texHashToFind), m_color);
-  }
-  return {};
+  return request;
 }
 
 bool dxvk::Highlighting::active(uint32_t currentFrameId) const {
   std::lock_guard lock { m_mutex };
-  if (m_lastUpdateFrameId == kInvalidFrameIndex) {
+  return activeLocked(currentFrameId);
+}
+
+bool dxvk::Highlighting::activeLocked(uint32_t currentFrameId) const {
+  if (std::holds_alternative<std::monostate>(m_type)) {
     return false;
   }
-  // enough frames has passed since highlighting request
-  return frameDiff(m_lastUpdateFrameId, currentFrameId) < 128;
+  // The classifier refreshes its hover every frame, sometimes after the picking pass.
+  // Only explicit ID lists from the Remix API need the longer in-flight window.
+  const bool apiRequest = std::holds_alternative<std::vector<ObjectPickingValue>>(m_type);
+  const uint32_t lifetime = apiRequest ? kMaxFramesInFlight * 2 : 2;
+  return currentFrameId - m_lastUpdateFrameId < lifetime;
 }

@@ -21,6 +21,7 @@
 */
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 
@@ -31,13 +32,14 @@ namespace dxvk {
   struct LegacyMaterialData;
 
   namespace frontend {
-    // The queued draw retains its geometry and texture until HDR composition.
+    // The color and picking passes share the captured geometry and texture until the frame ends.
     struct RasterParticleDraw {
       std::shared_ptr<const RasterGeometry> geometry;
       std::shared_ptr<const LegacyMaterialData> material;
       Matrix4 objectToWorld;
       Matrix4 textureTransform;
       std::optional<Vector4> clipPlane;
+      uint32_t objectPickingValue = 0;
       float metallic = 0.f;
     };
   }

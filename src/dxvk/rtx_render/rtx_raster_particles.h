@@ -38,7 +38,8 @@ namespace dxvk {
   public:
     RTX_OPTION_ARGS("rtx.rasterParticles", bool, enabled, false,
       "Rasterize supported game particles tagged with Particle Texture to reduce the cost of overlapping sprites. "
-      "They blend in game draw order and do not appear in reflections, refractions, indirect lighting or object picking. "
+      "They blend in game draw order. The texture classifier selects the last visible particle drawn at the cursor. "
+      "Rasterized particles do not appear in reflections, refractions or indirect lighting. "
       "Scene capture and unsupported draws use the ray tracer.",
       args.flags = RtxOptionFlags::InvalidatesDrawcallTranslation);
     RTX_OPTION("rtx.rasterParticles", bool, renderBeforeUpscaling, true,
@@ -52,11 +53,13 @@ namespace dxvk {
     bool drawsBeforeUpscaling() const { return m_beforeUpscaling; }
     bool hasQueuedMaterial(uint64_t hash) const;
     bool hasDraws() const { return !m_draws.empty(); }
-    void dispatch(RtxContext& ctx, const Resources::RaytracingOutput& output);
+    void dispatch(RtxContext& ctx, const Resources::RaytracingOutput& output, bool picking);
     void onFrameEnd();
     void onDestroy();
 
   private:
+    void gatherVertices(RtxContext& ctx);
+
     struct Draw {
       frontend::RasterParticleDraw input;
       uint32_t firstVertex;
@@ -66,6 +69,7 @@ namespace dxvk {
     std::vector<Draw> m_draws;
     bool m_rasterActive = false;
     bool m_beforeUpscaling = true;
+    bool m_verticesReady = false;
     uint32_t m_vertexCount = 0;
     Rc<DxvkBuffer> m_vertices;
     Rc<DxvkBuffer> m_args;

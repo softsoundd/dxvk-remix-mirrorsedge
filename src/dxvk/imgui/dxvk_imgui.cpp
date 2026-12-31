@@ -2249,7 +2249,7 @@ namespace dxvk {
       if (texHashToHighlight) {
         common->metaDebugView().Highlighting.requestHighlighting(*texHashToHighlight, highlightColor, ctx->getDevice()->getCurrentFrameId());
       } else {
-        // if no hash to highlight: world -- highlight under a mouse cursor, ui - just desaturate
+        // Outside the grid, highlight the object under the cursor. An empty hover clears the highlight.
         if (isWorldTextureSelectionAllowed()) {
           common->metaDebugView().Highlighting.requestHighlighting(tovec2i(ImGui::GetMousePos()), highlightColor, ctx->getDevice()->getCurrentFrameId());
         } else {

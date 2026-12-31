@@ -169,8 +169,9 @@ namespace dxvk {
     loState.logicOp = VK_LOGIC_OP_NO_OP;
     ctx->setLogicOpState(loState);
 
+    // Integer picking targets require unblended writes.
     DxvkBlendMode blendMode;
-    blendMode.enableBlending = VK_TRUE;
+    blendMode.enableBlending = source != VK_BLEND_FACTOR_ONE || destination != VK_BLEND_FACTOR_ZERO;
     blendMode.colorSrcFactor = source;
     blendMode.colorDstFactor = destination;
     blendMode.colorBlendOp = VK_BLEND_OP_ADD;

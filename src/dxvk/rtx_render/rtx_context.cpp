@@ -1227,6 +1227,7 @@ namespace dxvk {
 
     // A frame without a present can skip injection entirely.
     m_common->metaRasterParticles().onFrameEnd();
+    getSceneManager().getObjectPickingMap().clear();
 
     // Sky draws still waiting for a main camera must not leak into the next frame.
     m_delayedRayTracedSky.clear();
@@ -1242,8 +1243,20 @@ namespace dxvk {
     GlobalTime::get().update();
   }
 
+  static bool needsObjectPickingImage(const DebugView& debugView, uint32_t frameId) {
+    return g_forceKeepObjectPickingImage || debugView.ObjectPicking.containsRequests() ||
+           debugView.Highlighting.active(frameId);
+  }
+
   // Called right before D3D9 present
   void RtxContext::onPresent(Rc<DxvkImage> targetImage) {
+    // ImGui has now submitted this frame's hover. Release the image before the next
+    // frame starts collecting draw hashes and writing IDs in the G-buffer.
+    auto& picking = getResourceManager().getRaytracingOutput().m_downscaled.primaryObjectPicking;
+    if (picking.isValid() && !needsObjectPickingImage(m_common->metaDebugView(), m_device->getCurrentFrameId() + 1)) {
+      picking = {};
+    }
+
     {
       static bool s_firstFrameDone = false;
       if (!s_firstFrameDone) {
@@ -1491,12 +1504,13 @@ namespace dxvk {
     draw.geometry = std::move(geometry);
     draw.objectToWorld = transforms.objectToWorld;
     draw.textureTransform = transforms.textureTransform;
+    draw.objectPickingValue = state.drawCallID;
     if (transforms.enableClipPlane) {
       draw.clipPlane = transforms.clipPlane;
     }
     const Reason reason = ctx.getCommonObjects()->metaRasterParticles().queueTaggedDraw(std::move(draw));
     if (reason == Reason::None) {
-      scene.trackMeshHash(mesh);
+      scene.trackRasterParticle(state, mesh);
     }
     return reason;
   }
@@ -2581,7 +2595,7 @@ namespace dxvk {
     const DxvkContextState saved = m_state;
     const auto layouts = m_rtLayouts;
 
-    // The particle shaders read captured vertices, depth and lighting before blending into HDR.
+    // The particle shaders read captured vertices and scene depth before writing HDR color or picking IDs.
     emitMemoryBarrier(0,
       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2592,8 +2606,12 @@ namespace dxvk {
 
     if (isDust) {
       m_common->metaDustParticles().simulateAndDraw(this, rtOutput);
+    } else if (pass == ParticlePass::Picking) {
+      ScopedGpuProfileZone(this, "Raster Particle Picking");
+      m_common->metaRasterParticles().dispatch(*this, rtOutput, true);
     } else {
-      m_common->metaRasterParticles().dispatch(*this, rtOutput);
+      ScopedGpuProfileZone(this, "Raster Tagged Particles");
+      m_common->metaRasterParticles().dispatch(*this, rtOutput, false);
     }
     spillRenderPass(false);
 
@@ -3061,50 +3079,30 @@ namespace dxvk {
     SceneManager& sceneManager = m_common->getSceneManager();
     const uint32_t frameIdx = m_device->getCurrentFrameId();
 
-
-    auto enoughTimeHasPassedToDestroy = [&]() {
-      if (g_forceKeepObjectPickingImage) {
-        return false;
-      }
-      // there are object picking / highlighting requests, so don't destroy
-      if (debugView.ObjectPicking.containsRequests() || 
-          debugView.Highlighting.active(frameIdx) || 
-          !m_objectPickingReadback.asyncTasks.empty()) {
-        return false;
-      }
-      return true;
-    };
-
     dispatchFirstHitSurfaceIndexReadback(rtOutput, srcExtent);
 
-    if (rtOutput.m_downscaled.primaryObjectPicking.isValid()) {
-      if (enoughTimeHasPassedToDestroy()) {
-        rtOutput.m_downscaled.primaryObjectPicking = {};
-        Logger::debug("Object picking image was destroyed");
-        return;
-      }
-    } else {
-      // if object picking image exist
-      // and it should be alive
-      if (!enoughTimeHasPassedToDestroy()) {
-        // create and schedule picking to the next frame
+    // A pending callback owns its readback buffer and draw hashes, so it needs no further ID writes.
+    erase_if(m_objectPickingReadback.asyncTasks, [](std::future<void>& f) {
+      return !f.valid() || f.wait_for(std::chrono::duration<int> { 0 }) == std::future_status::ready;
+    });
+
+    auto& objectPickingSrc = rtOutput.m_downscaled.primaryObjectPicking;
+    const bool keepImage = needsObjectPickingImage(debugView, frameIdx);
+    if (!objectPickingSrc.isValid()) {
+      // Leave the request queued until the next G-buffer pass has populated the new image.
+      if (keepImage) {
         auto thisRef = Rc<DxvkContext> { this };
-        rtOutput.m_downscaled.primaryObjectPicking = Resources::createObjectPickingImage(thisRef, srcExtent);
+        objectPickingSrc = Resources::createObjectPickingImage(thisRef, srcExtent);
         Logger::debug("Object picking image was created");
       }
       return;
     }
+    if (!keepImage) {
+      objectPickingSrc = {};
+      Logger::debug("Object picking image was destroyed");
+      return;
+    }
 
-    erase_if(m_objectPickingReadback.asyncTasks, [](std::future<void>& f) {
-      if (!f.valid()) {
-        return true;
-      }
-      // check status with minimal wait; safe to delete, if it has completed
-      return f.wait_for(std::chrono::duration<int>{0}) == std::future_status::ready;
-    });
-
-
-    const Resources::Resource& objectPickingSrc = rtOutput.m_downscaled.primaryObjectPicking;
     assert(srcExtent == objectPickingSrc.image->info().extent);
     const float downscale[] = {
       srcExtent.width / static_cast<float>(targetExtent.width),
@@ -3112,13 +3110,30 @@ namespace dxvk {
     };
     constexpr static VkDeviceSize onePixelInBytes = sizeof(ObjectPickingValue);
 
+    const Vector2i offset { targetOffset.x, targetOffset.y };
+    auto& draws = sceneManager.getObjectPickingMap();
+    auto highlight = debugView.Highlighting.getRequest(draws, frameIdx);
+    if (highlight.pixel) {
+      // The cursor and click coordinates include the letterbox bars.
+      const auto pixel = *highlight.pixel;
+      if (pixel.x < offset.x || pixel.y < offset.y ||
+          uint32_t(pixel.x - offset.x) >= targetExtent.width || uint32_t(pixel.y - offset.y) >= targetExtent.height) {
+        highlight.pixel.reset();
+      } else {
+        highlight.pixel = rescale(downscale, pixel - offset);
+      }
+    }
 
-    // process one request per frame, to readback in the future
-    if (auto request = debugView.ObjectPicking.popRequest()) {
-      const Vector2i offset { targetOffset.x, targetOffset.y };
-      if (auto pixRegion = nonzero(clamp(srcExtent, rescale(downscale,
-                                                            PixRegion { request->pixelFrom - offset, request->pixelTo - offset })))) {
-        assert(objectPickingSrc.isValid());
+    // An empty UI hover keeps the image ready without drawing particle IDs.
+    auto request = debugView.ObjectPicking.popRequest();
+    if (request || highlight.pixel || !highlight.values.empty() || g_forceKeepObjectPickingImage) {
+      dispatchRasterParticles(rtOutput, ParticlePass::Picking);
+    }
+
+    if (request) {
+      // Clip before downscaling so a click in a letterbox bar cannot round onto the first scene pixel.
+      const auto region = clamp(targetExtent, PixRegion { request->pixelFrom - offset, request->pixelTo - offset });
+      if (auto pixRegion = nonzero(clamp(srcExtent, rescale(downscale, region)))) {
         assert(objectPickingSrc.image->formatInfo()->elementSize == onePixelInBytes);
         assert(getSceneManager().getGlobals().clearColorPicking <= (1ull << (8 * onePixelInBytes)) - 1);
 
@@ -3153,7 +3168,6 @@ namespace dxvk {
           readbackDst, 0, onePixelInBytes, onePixelInBytes,
           objectPickingSrc.image, subres, vkoffset(*pixRegion), copyExtent);
 
-
         this->emitMemoryBarrier(0,
           VK_PIPELINE_STAGE_TRANSFER_BIT,
           VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -3163,14 +3177,15 @@ namespace dxvk {
         const uint64_t syncValue = ++m_objectPickingReadback.signalValue;
         this->signal(m_objectPickingReadback.signal, syncValue);
 
+        // Draw IDs can be reused before the GPU finishes copying this frame's image.
         m_objectPickingReadback.asyncTasks.push_back(std::async(
           std::launch::async,
-          [this,
+          [cSignal = m_objectPickingReadback.signal,
+          cDraws = draws.take(),
           cReadbackDst = std::move(readbackDst),
           cSyncValueToWait = syncValue,
           cCallback = std::move(request->callback)]() {
-            // async wait
-            this->m_objectPickingReadback.signal->wait(cSyncValueToWait);
+            cSignal->wait(cSyncValueToWait);
 
             const uint32_t* readback = mapAs<const uint32_t*>(cReadbackDst);
             if (!readback || cReadbackDst->info().size < onePixelInBytes) {
@@ -3179,28 +3194,15 @@ namespace dxvk {
               return;
             }
 
-            auto values = std::vector<ObjectPickingValue> {};
-            auto primaryValue = ObjectPickingValue { 0 };
-            {
-              size_t count = cReadbackDst->info().size / onePixelInBytes;
-              values.resize(count);
+            // Resolve the first pixel in the requested region before sorting the IDs.
+            const auto hashes = cDraws.getHashes(readback[0]);
+            const size_t count = cReadbackDst->info().size / onePixelInBytes;
+            std::vector<ObjectPickingValue> values(readback, readback + count);
+            std::sort(values.begin(), values.end());
+            values.erase(std::unique(values.begin(), values.end()), values.end());
 
-              memcpy(values.data(), readback, count * onePixelInBytes);
-              primaryValue = values[0];
-
-              // sort
-              std::sort(values.begin(), values.end());
-              // remove consecutive duplicates
-              auto endNew = std::unique(values.begin(), values.end());
-              values.erase(endNew, values.end());
-            }
-
-            auto legacyHashForPrimaryValue = g_allowMappingLegacyHashToObjectPickingValue ?
-              m_common->getSceneManager().findLegacyTextureHashByObjectPickingValue(primaryValue) :
-              std::optional<XXH64_hash_t>{};
-            auto geometryHashForPrimaryValue = g_allowMappingLegacyHashToObjectPickingValue ?
-              m_common->getSceneManager().findGeometryHashByObjectPickingValue(primaryValue) :
-              std::optional<XXH64_hash_t>{};
+            const auto legacyHashForPrimaryValue = hashes.texture != kEmptyHash ? std::optional { hashes.texture } : std::nullopt;
+            const auto geometryHashForPrimaryValue = hashes.geometry != kEmptyHash ? std::optional { hashes.geometry } : std::nullopt;
 
             cCallback(std::move(values), legacyHashForPrimaryValue, geometryHashForPrimaryValue);
           }
@@ -3216,23 +3218,7 @@ namespace dxvk {
       }
     }
 
-    if (auto pixelAndColor = debugView.Highlighting.accessPixelToHighlight(frameIdx)) {
-      pixelAndColor->first = rescale(downscale, pixelAndColor->first);
-      m_common->metaPostFx().dispatchHighlighting(this,
-        rtOutput,
-        {},
-        pixelAndColor->first,
-        pixelAndColor->second);
-      return;
-    }
-
-    auto [objectPickingValues, color] = debugView.Highlighting.accessObjectPickingValueToHighlight(sceneManager,frameIdx);
-    m_common->metaPostFx().dispatchHighlighting(
-      this,
-      rtOutput,
-      std::move(objectPickingValues),
-      {},
-      color);
+    m_common->metaPostFx().dispatchHighlighting(this, rtOutput, std::move(highlight.values), highlight.pixel, highlight.color);
   }
 
   void RtxContext::dispatchDLFG() {

@@ -27,11 +27,8 @@
 layout(binding = POST_FX_HIGHLIGHT_INPUT)
 Texture2D<float4> InColorTexture;
 
-layout(r16ui, binding = POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT)
-RWTexture2D<uint> ObjectPickingTexture;
-
-layout(binding = POST_FX_HIGHLIGHT_PRIMARY_LINEAR_VIEW_Z_INPUT)
-Texture2D<float> PrimaryLinearViewZ;
+layout(binding = POST_FX_HIGHLIGHT_OBJECT_PICKING_INPUT)
+Texture2D<uint> ObjectPickingTexture;
 
 layout(binding = POST_FX_HIGHLIGHT_OUTPUT)
 RWTexture2D<float4> OutColorTexture;
@@ -42,105 +39,30 @@ StructuredBuffer<uint> InValues;
 layout(push_constant)
 ConstantBuffer<PostFxHighlightingArgs> cb;
 
-// size is based on makeEncodedForBilinear
-groupshared uint s_objectPickingValue[1 + POST_FX_TILE_SIZE + 2][1 + POST_FX_TILE_SIZE + 2];
+// The outline filter reads one pixel beyond each edge of the tile.
+static const uint kPaddedSize = POST_FX_TILE_SIZE + 2;
+groupshared uint s_objectPickingValue[kPaddedSize][kPaddedSize];
 
-uint loadInput(const int2 downscaledPix)
+void preload(int2 pixel, uint groupIndex)
 {
-  return ObjectPickingTexture[downscaledPix];
-}
-
-void preload(int2 pix)
-{
-  const int2 offsetInShared = pix % int2(POST_FX_TILE_SIZE, POST_FX_TILE_SIZE);
-
-  // center
-  s_objectPickingValue[1 + offsetInShared.x][1 + offsetInShared.y] = loadInput(pix);
-
-  // top 
-  if (offsetInShared.y == 0)
+  const int2 origin = pixel / POST_FX_TILE_SIZE * POST_FX_TILE_SIZE - 1;
+  for (uint i = groupIndex; i < kPaddedSize * kPaddedSize; i += POST_FX_TILE_SIZE * POST_FX_TILE_SIZE)
   {
-    s_objectPickingValue[1 + offsetInShared.x][0] = loadInput(int2(pix.x, pix.y - 1));
+    const uint x = i % kPaddedSize;
+    const uint y = i / kPaddedSize;
+    const int2 tap = origin + int2(x, y);
+    uint value = cb.clearColorPicking;
+    if (all(uint2(tap) < cb.imageSize))
+    {
+      value = ObjectPickingTexture[tap];
+    }
+    s_objectPickingValue[y][x] = value;
   }
-  // bottom 
-  else if (offsetInShared.y == POST_FX_TILE_SIZE - 1)
-  {
-    s_objectPickingValue[1 + offsetInShared.x][POST_FX_TILE_SIZE + 1] = loadInput(int2(pix.x, pix.y + 1));
-  }
-  // bottom 2 
-  else if (offsetInShared.y == POST_FX_TILE_SIZE - 2)
-  {
-    s_objectPickingValue[1 + offsetInShared.x][POST_FX_TILE_SIZE + 2] = loadInput(int2(pix.x, pix.y + 2));
-  }
-
-  // left
-  if (offsetInShared.x == 0)
-  {
-    s_objectPickingValue[0][1 + offsetInShared.y] = loadInput(int2(pix.x - 1, pix.y));
-  }
-  // right
-  else if (offsetInShared.x == POST_FX_TILE_SIZE - 1)
-  {
-    s_objectPickingValue[POST_FX_TILE_SIZE + 1][1 + offsetInShared.y] = loadInput(int2(pix.x + 1, pix.y));
-  }
-  // right 2
-  else if (offsetInShared.x == POST_FX_TILE_SIZE - 2)
-  {
-    s_objectPickingValue[POST_FX_TILE_SIZE + 2][1 + offsetInShared.y] = loadInput(int2(pix.x + 2, pix.y));
-  }
-
-  // top-left corner
-  if (offsetInShared.x == 0 && offsetInShared.y == 0)
-  {
-    s_objectPickingValue[0][0] = loadInput(int2(pix.x - 1, pix.y - 1));
-  }
-  // top-right corner
-  else if (offsetInShared.x == POST_FX_TILE_SIZE - 1 && offsetInShared.y == 0)
-  {
-    s_objectPickingValue[POST_FX_TILE_SIZE + 1][0] = loadInput(int2(pix.x + 1, pix.y - 1));
-    s_objectPickingValue[POST_FX_TILE_SIZE + 2][0] = loadInput(int2(pix.x + 2, pix.y - 1));
-  }
-  // bottom-left corner
-  else if (offsetInShared.x == 0 && offsetInShared.y == POST_FX_TILE_SIZE - 1)
-  {
-    s_objectPickingValue[0][POST_FX_TILE_SIZE + 1] = loadInput(int2(pix.x - 1, pix.y + 1));
-    s_objectPickingValue[0][POST_FX_TILE_SIZE + 2] = loadInput(int2(pix.x - 1, pix.y + 2));
-  }
-  // bottom-right corner
-  else if (offsetInShared.x == POST_FX_TILE_SIZE - 1 && offsetInShared.y == POST_FX_TILE_SIZE - 1)
-  {
-    s_objectPickingValue[POST_FX_TILE_SIZE + 1][POST_FX_TILE_SIZE + 1] = loadInput(int2(pix.x + 1, pix.y + 1));
-    s_objectPickingValue[POST_FX_TILE_SIZE + 1][POST_FX_TILE_SIZE + 2] = loadInput(int2(pix.x + 1, pix.y + 2));
-    s_objectPickingValue[POST_FX_TILE_SIZE + 2][POST_FX_TILE_SIZE + 1] = loadInput(int2(pix.x + 2, pix.y + 1));
-    s_objectPickingValue[POST_FX_TILE_SIZE + 2][POST_FX_TILE_SIZE + 2] = loadInput(int2(pix.x + 2, pix.y + 2));
-  }
-}
-
-uint accessObjectPickingValue(const int2 base, const int2 offset)
-{
-  int2 offsetInShared = base % int2(POST_FX_TILE_SIZE, POST_FX_TILE_SIZE);
-
-  offsetInShared += offset;
-  offsetInShared = clamp(offsetInShared, int2(-1, -1), int2(POST_FX_TILE_SIZE + 2, POST_FX_TILE_SIZE + 2));
-
-  return s_objectPickingValue[1 + offsetInShared.x][1 + offsetInShared.y];
-}
-
-// Tests linear view Z rather than the cone radius that gbuffer_helpers.slangh tests,
-// because sparse rendering compacts the cone radius while linear view Z is written at every pixel.
-bool isGBufferMiss(const uint2 position)
-{
-  return PrimaryLinearViewZ[position] == cb.missLinearViewZ;
 }
 
 bool findValueInArray(uint target)
 {
-  if (target == POST_FX_HIGHLIGHTING_INVALID_VALUE)
-  {
-    return false;
-  }
-
-  // binary search with a uniform memory access pattern
+  // Search the padded list with a uniform number of steps.
   uint foundIndex = 0;
 
   for (int power = int(cb.valuesToHighlightCountPow) - 1; power >= 0; power--)
@@ -156,13 +78,14 @@ bool findValueInArray(uint target)
 
 bool requiresHighlight(const int2 basePixInOutput, const int2 offsetInOutput)
 {
-  const int2 outputPix = basePixInOutput + offsetInOutput;
-  if (isGBufferMiss(basePixInOutput + offsetInOutput))
+  // A particle can supply a picking ID even when the primary ray missed the scene.
+  const int2 tap = basePixInOutput % POST_FX_TILE_SIZE + 1 + offsetInOutput;
+  const uint valueAtPixel = s_objectPickingValue[tap.y][tap.x];
+  if (valueAtPixel == cb.clearColorPicking)
   {
     return false;
   }
 
-  const uint valueAtPixel = accessObjectPickingValue(basePixInOutput, offsetInOutput);
   if (cb.pixel.x >= 0)
   {
     return valueAtPixel == ObjectPickingTexture[cb.pixel];
@@ -210,21 +133,21 @@ uint makeEncodedForSobel(int2 basePix, bool valueAtCenter)
 
 [shader("compute")]
 [numthreads(POST_FX_TILE_SIZE, POST_FX_TILE_SIZE, 1)]
-void main(uint2 pixelPos : SV_DispatchThreadID)
+void main(uint2 pixelPos : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
+  // Threads outside the image still fill the border of a partial tile.
+  preload(int2(pixelPos), groupIndex);
+  GroupMemoryBarrierWithGroupSync();
+
   if (any(pixelPos >= cb.imageSize))
   {
     return;
   }
 
-  preload(int2(pixelPos));
-  GroupMemoryBarrierWithGroupSync();
-
   float4 result = InColorTexture[pixelPos];
   const bool toHighlight = requiresHighlight(pixelPos, int2(0, 0));
 
-  // deaturate if not highlighted
-  if (cb.desaturateNonHighlighted != 0)
+  if (cb.desaturateNonHighlighted)
   {
     if (!toHighlight)
     {

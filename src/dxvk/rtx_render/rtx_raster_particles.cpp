@@ -37,6 +37,7 @@
 #include <rtx_shaders/raster_particles_tagged_gather.h>
 #include <rtx_shaders/raster_particles_tagged_vertex.h>
 #include <rtx_shaders/raster_particles_tagged_fragment.h>
+#include <rtx_shaders/raster_particles_tagged_picking.h>
 
 namespace dxvk {
   namespace {
@@ -195,6 +196,7 @@ namespace dxvk {
     // Release the captured game buffers even when the frame skipped RTX injection.
     m_draws.clear();
     m_vertexCount = 0;
+    m_verticesReady = false;
   }
 
   void RtxRasterParticles::onDestroy() {
@@ -203,12 +205,7 @@ namespace dxvk {
     m_args = nullptr;
   }
 
-  void RtxRasterParticles::dispatch(RtxContext& ctx, const Resources::RaytracingOutput& output) {
-    ScopedCpuProfileZone();
-    ScopedGpuProfileZone(&ctx, "Raster Tagged Particles");
-    ONCE(Logger::info(str::format("[RasterParticles] First rasterized frame with ", m_draws.size(), " draws.")));
-
-    ctx.setPushConstantBank(DxvkPushConstantBank::RTX);
+  void RtxRasterParticles::gatherVertices(RtxContext& ctx) {
     m_vertices = deviceBuffer(ctx, m_vertices, VkDeviceSize(m_vertexCount) * sizeof(RasterHostParticleVertex),
                               "Raster Particle Vertices");
     ctx.bindShader(VK_SHADER_STAGE_COMPUTE_BIT, RasterParticlesTaggedGatherShader::getShader());
@@ -262,15 +259,30 @@ namespace dxvk {
       ctx.dispatch((gather.cornerCount / 3 + 63) / 64, 1, 1);
     }
     ctx.bindResourceBuffer(RASTER_PARTICLES_BINDING_GATHER_OUTPUT, DxvkBufferSlice());
+    m_verticesReady = true;
+  }
+
+  void RtxRasterParticles::dispatch(RtxContext& ctx, const Resources::RaytracingOutput& output, bool picking) {
+    ScopedCpuProfileZone();
+    ONCE(Logger::info(str::format("[RasterParticles] First rasterized frame with ", m_draws.size(), " draws.")));
+
+    ctx.setPushConstantBank(DxvkPushConstantBank::RTX);
+
+    // Picking can run before or after color. Both passes share the same vertices.
+    if (!m_verticesReady) {
+      gatherVertices(ctx);
+    }
 
     const RtCamera& camera = ctx.getSceneManager().getCamera();
     const RtxGlobalVolumetrics& volumes = ctx.getCommonObjects()->metaGlobalVolumetrics();
     const auto& y = volumes.getCurrentVolumeAccumulatedRadianceY();
     const auto& coCg = volumes.getCurrentVolumeAccumulatedRadianceCoCg();
-    const auto& target = m_beforeUpscaling
-      ? output.m_downscaled.compositeOutput.resource(Resources::AccessType::ReadWrite)
-      : output.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const auto& render = output.m_downscaled;
+    const auto& target = picking
+      ? render.primaryObjectPicking
+      : m_beforeUpscaling
+        ? render.compositeOutput.resource(Resources::AccessType::ReadWrite)
+        : output.m_finalOutput.resource(Resources::AccessType::ReadWrite);
     const auto& extent = target.image->info().extent;
     const auto& internal = render.primaryLinearViewZ.image->info().extent;
     const Vector3 position = camera.getPosition();
@@ -296,11 +308,13 @@ namespace dxvk {
     std::memcpy(slice.mapPtr, &args, sizeof(args));
     ctx.invalidateBuffer(m_args, slice);
 
-    // Both additive and alpha particles output premultiplied radiance. Additive particles write zero alpha.
+    // The last visible fragment replaces the picking ID. Color draws blend premultiplied radiance.
     setupParticleRasterState(&ctx, target, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_TRUE,
-                             VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
+                             VK_BLEND_FACTOR_ONE, picking ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA);
     ctx.bindShader(VK_SHADER_STAGE_VERTEX_BIT, RasterParticlesTaggedVertexShader::getShader());
-    ctx.bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, RasterParticlesTaggedFragmentShader::getShader());
+    ctx.bindShader(VK_SHADER_STAGE_FRAGMENT_BIT, picking
+      ? GET_SHADER_VARIANT(VK_SHADER_STAGE_FRAGMENT_BIT, RasterParticlesTaggedFragmentShader, raster_particles_tagged_picking)
+      : RasterParticlesTaggedFragmentShader::getShader());
     ctx.bindResourceBuffer(BINDING_CONSTANTS, DxvkBufferSlice(ctx.getResourceManager().getConstantsBuffer()));
     ctx.bindResourceBuffer(RASTER_PARTICLES_BINDING_HOST_ARGS, DxvkBufferSlice(m_args));
     ctx.bindResourceBuffer(RASTER_PARTICLES_BINDING_HOST_VERTICES, DxvkBufferSlice(m_vertices));
@@ -328,7 +342,7 @@ namespace dxvk {
         : ctx.getResourceManager().getSampler(VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR, VK_SAMPLER_ADDRESS_MODE_REPEAT));
 
       RasterTaggedParticleDrawArgs drawArgs {};
-      drawArgs.firstVertex = range.firstVertex;
+      drawArgs.objectPickingValue = draw.objectPickingValue;
       drawArgs.flags = (blend.additive ? RASTER_HOST_PARTICLES_FLAG_ADDITIVE : 0u) |
                        (blend.invertAlpha ? RASTER_HOST_PARTICLES_FLAG_INVERT_ALPHA : 0u) |
                        (blend.ignoreAlpha ? RASTER_HOST_PARTICLES_FLAG_IGNORE_ALPHA : 0u) |
@@ -336,7 +350,7 @@ namespace dxvk {
       if (material.colorTextureIsSrgb) {
         drawArgs.flags |= RASTER_HOST_PARTICLES_FLAG_TEXTURE_LINEAR;
       }
-      if (m_beforeUpscaling) {
+      if (picking || m_beforeUpscaling) {
         drawArgs.flags |= RASTER_HOST_PARTICLES_FLAG_RENDER_RESOLUTION;
       }
       drawArgs.tFactor = material.tFactor;
@@ -352,7 +366,7 @@ namespace dxvk {
       drawArgs.alphaTest = uint32_t(material.alphaTestEnabled ? material.alphaTestCompareOp : VK_COMPARE_OP_ALWAYS) |
                            (uint32_t(material.alphaTestReferenceValue) << 8);
       ctx.pushConstants(0, sizeof(drawArgs), &drawArgs);
-      ctx.draw(range.corners, 1, 0, 0);
+      ctx.draw(range.corners, 1, range.firstVertex, 0);
     }
   }
 }

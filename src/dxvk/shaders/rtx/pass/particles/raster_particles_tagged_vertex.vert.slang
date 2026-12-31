@@ -5,14 +5,15 @@
 layout(binding = RASTER_PARTICLES_BINDING_HOST_VERTICES)
 StructuredBuffer<RasterHostParticleVertex> HostVertices;
 
+// Include the draw's firstVertex offset into the shared gather buffer.
 [shader("vertex")]
-RasterTaggedParticleVertexOutput main(uint vertexIndex : SV_VertexID)
+RasterTaggedParticleVertexOutput main(uint vertexIndex : SV_VulkanVertexID)
 {
-  const RasterHostParticleVertex vertex = HostVertices[hostDraw.firstVertex + vertexIndex];
+  const RasterHostParticleVertex vertex = HostVertices[vertexIndex];
   const vec4 view = mul(cb.camera.worldToView, vec4(vertex.position.xyz, 1.0f));
 
   RasterTaggedParticleVertexOutput output;
-  // Match the jittered G-buffer only when the upscaler will resolve this draw.
+  // Picking and pre-upscale color both use the jittered G-buffer grid.
   output.position = (hostDraw.flags & RASTER_HOST_PARTICLES_FLAG_RENDER_RESOLUTION) != 0
     ? mul(cb.camera.viewToProjectionJittered, view)
     : mul(cb.camera.viewToProjection, view);

@@ -33,7 +33,7 @@ struct RasterHostParticleArgs {
 };
 
 struct RasterTaggedParticleDrawArgs {
-  uint firstVertex;
+  uint objectPickingValue;
   uint flags;
   float metallic;
   uint tFactor;

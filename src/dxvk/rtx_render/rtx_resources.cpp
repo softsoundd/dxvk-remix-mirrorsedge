@@ -135,7 +135,9 @@ namespace dxvk {
   }
 
   Resources::Resource Resources::createObjectPickingImage(Rc<DxvkContext>& ctx, const VkExtent3D& extent) {
-    return createImageResource(ctx, "primary object picking", extent, VK_FORMAT_R32_UINT);
+    return createImageResource(ctx, "primary object picking", extent, VK_FORMAT_R32_UINT,
+                               1, VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, 0,
+                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
   }
 
   Resources::SharedResource::SharedResource(Resources::Resource&& _resource)

@@ -246,6 +246,12 @@ namespace dxvk {
               "The UV-bounds image survived the render resolution change");
       require(output.m_downscaled.primaryObjectPicking.isValid() && output.m_downscaled.primaryObjectPicking.image->info().extent == higherRenderExtent,
               "The object-picking image was not recreated at the new render resolution");
+      const auto& picking = output.m_downscaled.primaryObjectPicking;
+      constexpr VkImageUsageFlags pickingUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      require(picking.view->info().format == VK_FORMAT_R32_UINT &&
+              (picking.view->info().usage & pickingUsage) == pickingUsage &&
+              (picking.image->info().usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT),
+              "The resized picking image must support ray tracing, raster particles, highlighting and readback");
 
       // A window resize changes both resolutions.
       resizeWithoutOverlap(testDevice, { 1280, 720, 1 }, { 2560, 1440, 1 }, "Output resolution change");

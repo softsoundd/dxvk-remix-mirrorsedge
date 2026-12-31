@@ -810,6 +810,7 @@ namespace dxvk {
 
     // Light conversions use replacements and rtx options, which change at frame end
     m_convertedD3DLights.clear();
+    m_objectPickingMap.clear();
 
     if (m_gpuResidentScene != nullptr) {
       manageTextureVram();
@@ -871,18 +872,6 @@ namespace dxvk {
     }
     m_instanceManager.onFrameEnd();
     m_previousFrameSceneAvailable = raytracedThisFrame && !sceneCleared && RtxOptions::enablePreviousTLAS();
-
-    if (raytracedThisFrame) {
-      std::lock_guard lock { m_drawCallMeta.mutex };
-      const uint8_t curTick = m_drawCallMeta.ticker;
-      const uint8_t nextTick = (m_drawCallMeta.ticker + 1) % m_drawCallMeta.MaxTicks;
-
-      m_drawCallMeta.ready[curTick] = true;
-
-      m_drawCallMeta.infos[nextTick].clear();
-      m_drawCallMeta.ready[nextTick] = false;
-      m_drawCallMeta.ticker = nextTick;
-    }
 
     m_terrainBaker->onFrameEnd(ctx);
     m_ue3CompositeBaker->onFrameEnd(ctx, m_device->getCurrentFrameId());
@@ -2675,41 +2664,43 @@ namespace dxvk {
     return instance; 
   }
 
-  // Maps objectPickingValue to its draw's texture hashes for the texture UI. The map clears every frame,
-  // so both the dynamic path (processDrawCallState) and the preserve path must insert every instance.
-  void SceneManager::trackObjectPickingMeta(
+  // The texture UI needs the original draw's hashes each frame, including preserved instances and raster particles.
+  static void trackObjectPickingHashes(
+      ObjectPickingMap& draws,
       const DrawCallState& drawCallState,
       ObjectPickingValue objectPickingValue) {
-    const bool objectPickingActive = m_device->getCommon()->getResources().getRaytracingOutput()
-      .m_downscaled.primaryObjectPicking.isValid();
-    if (!objectPickingActive || !g_allowMappingLegacyHashToObjectPickingValue) {
-      return;
+    const auto& material = drawCallState.getMaterialData();
+    ObjectPickingMap::Hashes hashes;
+    hashes.texture = material.getColorTexture().getImageHash();
+    hashes.secondaryTexture = material.getColorTexture2().getImageHash();
+
+    // Constant-color materials appear in the texture list under their material hash.
+    if (hashes.texture == kEmptyHash) {
+      hashes.texture = material.getHash();
     }
 
-    auto meta = DrawCallMetaInfo {};
-    XXH64_hash_t h = drawCallState.getMaterialData().getColorTexture().getImageHash();
-    // texture-less (constant-color) materials have no albedo texture; fall back to
-    // the material hash so clicking the surface resolves to its texture-UI entry
-    if (h == kEmptyHash) {
-      h = drawCallState.getMaterialData().getHash();
-    }
-    if (h != kEmptyHash) {
-      meta.legacyTextureHash = h;
-    }
-    h = drawCallState.getMaterialData().getColorTexture2().getImageHash();
-    if (h != kEmptyHash) {
-      meta.legacyTextureHash2 = h;
-    }
-    meta.geometryHash = drawCallState.getGeometryData().getHashForRule(HashRule(rules::TopologicalHash));
-    if (meta.geometryHash == kEmptyHash) {
-      meta.geometryHash = drawCallState.getGeometryData().getHashForRule(RtxOptions::geometryAssetHashRule());
+    // All parts of a mesh replacement share the original draw's ID and geometry categories.
+    const auto& geometry = drawCallState.isReplacementMesh ? drawCallState.getOriginalGeometryData() : drawCallState.getGeometryData();
+    hashes.geometry = geometry.getHashForRule(HashRule(rules::TopologicalHash));
+    if (hashes.geometry == kEmptyHash) {
+      hashes.geometry = geometry.getHashForRule(RtxOptions::geometryAssetHashRule());
     }
 
-    std::lock_guard lock { m_drawCallMeta.mutex };
-    auto [iter, isNew] = m_drawCallMeta.infos[m_drawCallMeta.ticker].emplace(objectPickingValue, meta);
-    ONCE_IF_FALSE(isNew, Logger::warn(
-      "Found multiple draw calls with the same \'objectPickingValue\'. "
-      "Ignoring further MetaInfo-s, some objects might be not be available through object picking"));
+    const bool consistent = draws.track(objectPickingValue, hashes);
+    ONCE_IF_FALSE(consistent, Logger::warn(str::format(
+      "Conflicting texture or geometry hashes for picking ID ", objectPickingValue, ". Keeping the first draw.")));
+  }
+
+  void SceneManager::trackObjectPickingMeta(const DrawCallState& input, ObjectPickingValue objectPickingValue) {
+    const auto& picking = m_device->getCommon()->getResources().getRaytracingOutput().m_downscaled.primaryObjectPicking;
+    if (picking.isValid() && g_allowMappingLegacyHashToObjectPickingValue) {
+      trackObjectPickingHashes(m_objectPickingMap, input, objectPickingValue);
+    }
+  }
+
+  void SceneManager::trackRasterParticle(const DrawCallState& input, XXH64_hash_t meshHash) {
+    trackMeshHash(meshHash);
+    trackObjectPickingMeta(input, input.drawCallID);
   }
 
   RtSurfaceMaterial SceneManager::createSurfaceMaterial(const MaterialData& renderMaterialData,
@@ -3279,89 +3270,6 @@ namespace dxvk {
     std::lock_guard lock { m_startInMediumMaterialMutex };
     m_pendingStartInMediumMaterial.reset();
     m_pendingClearStartInMediumMaterial = true;
-  }
-
-  std::optional<XXH64_hash_t> SceneManager::findLegacyTextureHashByObjectPickingValue(uint32_t objectPickingValue) {
-    std::lock_guard lock { m_drawCallMeta.mutex };
-
-    auto tryFindIn = [](const std::unordered_map<ObjectPickingValue, DrawCallMetaInfo>& table, ObjectPickingValue toFind)
-      -> std::optional<XXH64_hash_t> {
-      auto found = table.find(toFind);
-      if (found != table.end()) {
-        const DrawCallMetaInfo& meta = found->second;
-        if (meta.legacyTextureHash != kEmptyHash) {
-          return meta.legacyTextureHash;
-        }
-      }
-      return std::nullopt;
-    };
-
-    const int ticksToCheck[] = {
-      m_drawCallMeta.ticker, // current tick
-      (m_drawCallMeta.ticker + m_drawCallMeta.MaxTicks - 1) % m_drawCallMeta.MaxTicks, // prev tick
-    };
-    for (int tick : ticksToCheck) {
-      if (m_drawCallMeta.ready[tick]) {
-        if (auto h = tryFindIn(m_drawCallMeta.infos[tick], objectPickingValue)) {
-          return h;
-        }
-      }
-    }
-    return std::nullopt;
-  }
-
-  std::optional<XXH64_hash_t> SceneManager::findGeometryHashByObjectPickingValue(uint32_t objectPickingValue) {
-    std::lock_guard lock { m_drawCallMeta.mutex };
-
-    auto tryFindIn = [](const std::unordered_map<ObjectPickingValue, DrawCallMetaInfo>& table, ObjectPickingValue toFind)
-      -> std::optional<XXH64_hash_t> {
-      auto found = table.find(toFind);
-      if (found != table.end()) {
-        const DrawCallMetaInfo& meta = found->second;
-        if (meta.geometryHash != kEmptyHash) {
-          return meta.geometryHash;
-        }
-      }
-      return std::nullopt;
-    };
-
-    const int ticksToCheck[] = {
-      m_drawCallMeta.ticker,
-      (m_drawCallMeta.ticker + m_drawCallMeta.MaxTicks - 1) % m_drawCallMeta.MaxTicks,
-    };
-    for (int tick : ticksToCheck) {
-      if (m_drawCallMeta.ready[tick]) {
-        if (auto h = tryFindIn(m_drawCallMeta.infos[tick], objectPickingValue)) {
-          return h;
-        }
-      }
-    }
-    return std::nullopt;
-  }
-
-  std::vector<ObjectPickingValue> SceneManager::gatherObjectPickingValuesByTextureHash(XXH64_hash_t texHash) {
-    std::lock_guard lock { m_drawCallMeta.mutex };
-    assert(texHash != kEmptyHash);
-
-    const int ticksToCheck[] = {
-      m_drawCallMeta.ticker, // current tick
-      (m_drawCallMeta.ticker + m_drawCallMeta.MaxTicks - 1) % m_drawCallMeta.MaxTicks, // prev tick
-    };
-
-    auto correspondingValues = std::vector<ObjectPickingValue> {};
-    for (int tick : ticksToCheck) {
-      if (m_drawCallMeta.ready[tick]) {
-        for (const auto& [pickingValue, meta] : m_drawCallMeta.infos[tick]) {
-          if (texHash == meta.legacyTextureHash) {
-            correspondingValues.push_back(pickingValue);
-          } else if (texHash == meta.legacyTextureHash2) {
-            correspondingValues.push_back(pickingValue);
-          }
-        }
-        break;
-      }
-    }
-    return correspondingValues;
   }
 
   SceneManager::SamplerIndex SceneManager::trackSampler(Rc<DxvkSampler> sampler) {
