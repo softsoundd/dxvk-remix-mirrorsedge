@@ -24,6 +24,13 @@
 #include "rtx/concept/surface/surface.h"
 #include "rtx/concept/surface_material/hair_card.slangh"
 
+bool testFallback(uint flags, bool isViewModel, bool hasMap, float amount, float expected)
+{
+  float fallback;
+  const bool sampleMap = hairCardUseStrandMap(flags, isViewModel, hasMap, amount, fallback);
+  return !sampleMap && fallback == expected;
+}
+
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void testHairCard(uniform RWStructuredBuffer<uint> results)
@@ -45,6 +52,10 @@ void testHairCard(uniform RWStructuredBuffer<uint> results)
   results[1] = abs(hairCardAnisotropy(faded) - 0.3f) < 1e-6f &&
     !hairCardFrame(surface, normal, vec2(0.5f), 0.6f) &&
     !hairCardFrame(surface, normal, vec2(0.5f, 1.0f), 0.0f);
+
+  // Neutral falls halfway between two UNORM8 values.
+  results[7] = !hairCardFrame(surface, normal, vec2(127.0f / 255.0f), 0.7f) &&
+    !hairCardFrame(surface, normal, vec2(128.0f / 255.0f), 0.7f);
 
   surface.rawTangent = normal;
   const uint16_t parallel = hairCardFrame(surface, normal, vec2(1.0f, 0.5f), 0.6f);
@@ -75,4 +86,15 @@ void testHairCard(uniform RWStructuredBuffer<uint> results)
     hairCardBlendDecal(frame, 0.32f, 0.5f) == faded;
   results[6] = !hairCardBlendDecal(0, 0.3f, 0.5f) && !hairCardBlendDecal(frame, -0.2f, 0.5f) &&
     !hairCardBlendDecal(frame, 0.0f, 0.5f) && !hairCardBlendDecal(frame, 0.3f, 1.0f);
+
+  const uint kCard = OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
+  const uint kStrands = OPAQUE_SURFACE_MATERIAL_FLAG_USE_STRAND_TANGENTS;
+  float fallback;
+  results[8] = testFallback(0, false, true, 0.5f, 0.5f) && testFallback(0, false, true, -0.5f, -0.5f) &&
+    hairCardUseStrandMap(kCard, false, true, 0.5f, fallback) &&
+    hairCardUseStrandMap(kStrands, false, true, 0.5f, fallback) &&
+    testFallback(kCard, false, true, 0.0f, 0.0f);
+  results[9] = testFallback(kCard, false, false, 0.5f, 0.5f) && testFallback(kCard, true, true, 0.5f, 0.5f);
+  results[10] = testFallback(kStrands, false, false, 0.5f, 0.0f) && testFallback(kStrands, true, true, 0.5f, 0.0f) &&
+    testFallback(kCard | kStrands, false, false, 0.5f, 0.0f);
 }

@@ -1393,16 +1393,20 @@ namespace dxvk {
         RtInstance* existingInstance = (replacementInstance->prims.size() > 0)
             ? replacementInstance->prims[0].getInstance() : nullptr;
 
-        // Keep the game's mesh identity for lookups and pose tracking. Only the
-        // ray-traced draw uses the optional geometry bound to its animated vertices.
+        // Keep the game's mesh identity for lookups and pose tracking.
+        // Only the ray-traced draw uses the replacement geometry.
         std::unique_ptr<DrawCallState> pHairDraw;
-        if (!hasMeshReplacement && input.testCategoryFlags(InstanceCategories::HairCards) &&
-            renderMaterialData.getType() == MaterialDataType::Opaque && !renderMaterialData.getIgnored() &&
-            RtxOptions::getEnableReplacementMeshes()) {
-          if (!m_pHairGeometry) {
-            m_pHairGeometry = std::make_unique<HairGeometry>();
+        if (!hasMeshReplacement && renderMaterialData.getType() == MaterialDataType::Opaque && !renderMaterialData.getIgnored()) {
+          const auto& opaque = renderMaterialData.getOpaqueMaterialData();
+
+          // Shared atlases opt in without applying hair card rules to the other sections.
+          const bool hasHair = input.testCategoryFlags(InstanceCategories::HairCards) || opaque.getStrandAnisotropy() > 0.f;
+          if (hasHair && RtxOptions::getEnableReplacementMeshes()) {
+            if (!m_pHairGeometry) {
+              m_pHairGeometry = std::make_unique<HairGeometry>();
+            }
+            pHairDraw = m_pHairGeometry->deform(ctx, input, opaque.getAlbedoOpacityTexture());
           }
-          pHairDraw = m_pHairGeometry->deform(ctx, input, renderMaterialData.getOpaqueMaterialData().getAlbedoOpacityTexture());
         }
 
         RtInstance* instance = processDrawCallState(ctx, pHairDraw ? *pHairDraw : input, renderMaterialData,
@@ -2870,7 +2874,6 @@ namespace dxvk {
       uint32_t subsurfaceThicknessTextureIndex = kSurfaceMaterialInvalidTextureIndex;
       uint32_t subsurfaceSingleScatteringAlbedoTextureIndex = kSurfaceMaterialInvalidTextureIndex;
 
-      float anisotropy;
       float emissiveIntensity;
       Vector4 albedoOpacityConstant;
       float roughnessConstant;
@@ -2923,8 +2926,11 @@ namespace dxvk {
       emissiveIntensity = opaqueMaterialData.getEmissiveIntensity() * RtxOptions::emissiveIntensity();
       emissiveColorConstant = opaqueMaterialData.getEmissiveColorConstant();
       enableEmissive = opaqueMaterialData.getEnableEmission();
-      anisotropy = opaqueMaterialData.getAnisotropyConstant();
-        
+
+      const float strandAnisotropy = opaqueMaterialData.getStrandAnisotropy();
+      const bool useStrandTangents = strandAnisotropy > 0.f;
+      const float anisotropy = useStrandTangents ? strandAnisotropy : opaqueMaterialData.getAnisotropyConstant();
+
       thinFilmEnable = opaqueMaterialData.getEnableThinFilm();
       alphaIsThinFilmThickness = opaqueMaterialData.getAlphaIsThinFilmThickness();
       thinFilmThicknessConstant = opaqueMaterialData.getThinFilmThicknessConstant();
@@ -3055,7 +3061,7 @@ namespace dxvk {
         samplerFeedbackStamp,
         secondaryTextureIndex, albedoOpacityIsRenderTarget,
         maskLayerIndex, flowLayerIndex,
-        isGlassPanel, glassPaneMapTextureIndex
+        isGlassPanel, glassPaneMapTextureIndex, useStrandTangents
       };
 
       surfaceMaterial.emplace(opaqueSurfaceMaterial);

@@ -56,6 +56,7 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 // Is set when the material's mirror-like parts are distorted as glass panels (rtx.glassPanelTextures).
 // glassPaneMapTextureIndex then names its pane map, or is invalid while the pane map is not baked.
 #define OPAQUE_SURFACE_MATERIAL_FLAG_IS_GLASS_PANEL (1 << COMMON_MATERIAL_FLAG_TYPE_OFFSET(10))
+#define OPAQUE_SURFACE_MATERIAL_FLAG_USE_STRAND_TANGENTS (1 << COMMON_MATERIAL_FLAG_TYPE_OFFSET(11))
 
 // FlowLayerMaterial::flags holds the sample count in its low bits and these flags above it.
 #define FLOW_LAYER_MATERIAL_SAMPLE_COUNT_MASK 0x3

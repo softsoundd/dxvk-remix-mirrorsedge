@@ -91,17 +91,18 @@ foreach name, entry : {
       '-I', submodules_include_path_string, '-I', volumetrics_include_path_string,
       '-target', 'cpp', '-entry', entry, '-zero-initialize', '-Wno-30081',
       '-depfile', '@DEPFILE@', '-o', '@OUTPUT@'])
-  # The Game Tiling test passes the runtime's packed USD material data to the shader.
-  if name == 'ue3_game_tiling'
+  # Slang's CPU prelude lacks the 8-bit and 16-bit min functions used by the packing helpers.
+  packing_args = {
+    'hair_card' : ['-DU8_min=U32_min'],
+    'restir_pt' : ['-DU16_min=U32_min'],
+  }
+  # These tests also exercise USD loading and GPU material packing.
+  if name in ['hair_card', 'ue3_game_tiling']
     exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
       include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with : [ dxvk_lib ],
+      cpp_args : packing_args.get(name, []),
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
   else
-    # Slang's CPU prelude lacks the 8-bit and 16-bit min functions used by the packing helpers.
-    packing_args = {
-      'hair_card' : ['-DU8_min=U32_min'],
-      'restir_pt' : ['-DU16_min=U32_min'],
-    }
     exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
       cpp_args : packing_args.get(name, []),
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])

@@ -1974,17 +1974,16 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialInteraction.albedo = surface.isMatte ? vec3(0) : albedoToAdjustedAlbedo(albedo, metallic, opacity);
   opaqueSurfaceMaterialInteraction.baseReflectivity = surface.isMatte ? vec3(0) : calcBaseReflectivity(albedo, metallic, opacity);
    
-  // Only world-space hair with a strand map replaces the material's signed anisotropy.
-  float anisotropy = opaqueSurfaceMaterial.anisotropy;
-  if (isHairCardMaterial && !surface.isViewModel && anisotropy > 0.0f &&
-    opaqueSurfaceMaterial.tangentTextureIndex != BINDING_INDEX_INVALID)
+  float anisotropy;
+  if (hairCardUseStrandMap(opaqueSurfaceMaterial.flags, surface.isViewModel,
+    opaqueSurfaceMaterial.tangentTextureIndex != BINDING_INDEX_INVALID, opaqueSurfaceMaterial.anisotropy, anisotropy))
   {
     vec4 tangentSample;
     if (surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.tangentTextureIndex,
       opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, tangentSample, materialLodBias))
     {
       opaqueSurfaceMaterialInteraction.hairFrame = hairCardFrame(surfaceInteraction,
-        opaqueSurfaceMaterialInteraction.shadingNormal, tangentSample.xy, anisotropy);
+        opaqueSurfaceMaterialInteraction.shadingNormal, tangentSample.xy, opaqueSurfaceMaterial.anisotropy);
     }
     anisotropy = hairCardAnisotropy(opaqueSurfaceMaterialInteraction.hairFrame);
   }

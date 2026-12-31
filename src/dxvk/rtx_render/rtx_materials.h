@@ -790,7 +790,8 @@ struct RtOpaqueSurfaceMaterial {
     uint32_t maskLayerIndex = SURFACE_INDEX_INVALID,
     uint32_t flowLayerIndex = SURFACE_INDEX_INVALID,
     bool isGlassPanel = false,
-    uint32_t glassPaneMapTextureIndex = kSurfaceMaterialInvalidTextureIndex
+    uint32_t glassPaneMapTextureIndex = kSurfaceMaterialInvalidTextureIndex,
+    bool useStrandTangents = false
   ) :
     m_albedoOpacityTextureIndex{ albedoOpacityTextureIndex }, m_secondaryTextureIndex{secondaryTextureIndex}, m_normalTextureIndex{ normalTextureIndex },
     m_tangentTextureIndex { tangentTextureIndex }, m_heightTextureIndex { heightTextureIndex }, m_roughnessTextureIndex{ roughnessTextureIndex },
@@ -807,7 +808,8 @@ struct RtOpaqueSurfaceMaterial {
     m_dlssControlMaskToneStrength{ dlssControlMaskToneStrength },
     m_dlssControlMaskStructuralStrength{ dlssControlMaskStructuralStrength },
     m_subsurfaceMaterialIndex(subsurfaceMaterialIndex), m_isRaytracedRenderTarget(isRaytracedRenderTarget),
-    m_isHairCard(isHairCard), m_isGlassPanel(isGlassPanel), m_samplerFeedbackStamp{ samplerFeedbackStamp }, m_maskLayerIndex{ maskLayerIndex },
+    m_isHairCard(isHairCard), m_useStrandTangents(useStrandTangents), m_isGlassPanel(isGlassPanel),
+    m_samplerFeedbackStamp{ samplerFeedbackStamp }, m_maskLayerIndex{ maskLayerIndex },
     m_flowLayerIndex{ flowLayerIndex }, m_glassPaneMapTextureIndex{ glassPaneMapTextureIndex }
   {
     updateCachedData();
@@ -849,6 +851,10 @@ struct RtOpaqueSurfaceMaterial {
 
     if (m_isHairCard) {
       flags |= OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
+    }
+
+    if (m_useStrandTangents) {
+      flags |= OPAQUE_SURFACE_MATERIAL_FLAG_USE_STRAND_TANGENTS;
     }
 
     if (m_isGlassPanel) {
@@ -1087,6 +1093,7 @@ private:
       uint32_t subsurfaceMaterialIndex;
       uint32_t isRaytracedRenderTarget;   // NOTE: uint32_t to avoid padding
       uint32_t isHairCard;                // NOTE: uint32_t to avoid padding
+      uint32_t useStrandTangents;
       uint32_t samplerFeedbackStamp;      // NOTE: uint32_t to avoid padding
       uint32_t secondaryTextureIndex;
       uint32_t albedoOpacityIsRenderTarget;
@@ -1122,6 +1129,7 @@ private:
       m_subsurfaceMaterialIndex,
       m_isRaytracedRenderTarget,
       m_isHairCard,
+      m_useStrandTangents,
       m_samplerFeedbackStamp,
       m_secondaryTextureIndex,
       m_albedoOpacityIsRenderTarget,
@@ -1156,6 +1164,7 @@ private:
       &HashStruct::subsurfaceMaterialIndex,
       &HashStruct::isRaytracedRenderTarget,
       &HashStruct::isHairCard,
+      &HashStruct::useStrandTangents,
       &HashStruct::samplerFeedbackStamp,
       &HashStruct::secondaryTextureIndex,
       &HashStruct::albedoOpacityIsRenderTarget,
@@ -1220,6 +1229,7 @@ private:
 
   bool m_isRaytracedRenderTarget;
   bool m_isHairCard;
+  bool m_useStrandTangents;
   bool m_isGlassPanel;
 
   uint16_t m_samplerFeedbackStamp;

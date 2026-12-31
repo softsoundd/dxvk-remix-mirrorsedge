@@ -391,7 +391,8 @@ namespace {
           src.getRoughnessGameTiling(),
           src.getMetallicGameTiling(),
           src.getEmissiveColorGameTiling(),
-          src.getEmissiveFromCompositeBake()
+          src.getEmissiveFromCompositeBake(),
+          src.getStrandAnisotropy()
         } });
       }
       case MaterialDataType::Translucent: 
@@ -505,7 +506,7 @@ namespace {
           extOpaque->textureScale_hasvalue ? tovec2(extOpaque->textureScale_value) : Vector2(1.f),
           tovec2(extOpaque->textureOffset),
           extOpaque->textureRotation,
-          // The API has no flow layer, game tiling or composite emission parameters, so these are the defaults.
+          // Use the material defaults for parameters the API does not expose.
           true, // EnableFlowLayer
           0, 0, // FlowNormalEncoding, FlowMaskChannel
           Vector2(1.f), Vector2(0.f), // FlowMaskScale, FlowMaskOffset
@@ -516,6 +517,7 @@ namespace {
           false, false, // HeightGameTiling, RoughnessGameTiling
           false, false, // MetallicGameTiling, EmissiveColorGameTiling
           false, // EmissiveFromCompositeBake
+          0.f, // StrandAnisotropy
         } };
       }
       if (auto extTranslucent = pnext::find<remixapi_MaterialInfoTranslucentEXT>(&info)) {

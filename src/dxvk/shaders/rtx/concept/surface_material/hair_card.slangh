@@ -27,6 +27,16 @@ static const float kHairCardAnisotropyStep = 0.1f;
 static const uint kHairCardMaxLevel = OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_MASK >> OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT;
 static const uint kHairCardLevelOffset = 24u + OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT;
 
+// Explicit strand strength occupies the ordinary anisotropy slot.
+// Without a map, applying that strength would stretch highlights across the entire atlas.
+bool hairCardUseStrandMap(uint flags, bool isViewModel, bool hasMap, float amount, out float fallbackAnisotropy)
+{
+  const bool useStrandTangents = flags & OPAQUE_SURFACE_MATERIAL_FLAG_USE_STRAND_TANGENTS;
+  const bool isHairCard = flags & OPAQUE_SURFACE_MATERIAL_FLAG_IS_HAIR_CARD;
+  fallbackAnisotropy = useStrandTangents ? 0.0f : amount;
+  return (isHairCard || useStrandTangents) && !isViewModel && hasMap && amount > 0.0f;
+}
+
 float hairCardAnisotropy(uint16_t frame)
 {
   return float(frame >> 8) * kHairCardAnisotropyStep;

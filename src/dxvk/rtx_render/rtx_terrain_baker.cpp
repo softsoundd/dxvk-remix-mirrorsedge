@@ -704,7 +704,8 @@ namespace dxvk {
       false, false, // AlbedoOpacityGameTiling, NormalGameTiling
       false, false, // HeightGameTiling, RoughnessGameTiling
       false, false, // MetallicGameTiling, EmissiveColorGameTiling
-      false // EmissiveFromCompositeBake
+      false, // EmissiveFromCompositeBake
+      0.f // StrandAnisotropy
     ));
 
     m_hasInitializedMaterialDataThisFrame = true;
