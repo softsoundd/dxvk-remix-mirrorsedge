@@ -590,7 +590,7 @@ export material AperturePBR_Opacity(
   uniform texture_2d subsurface_radius_texture = texture_2d("", tex::gamma_linear)
   [[
     anno::display_name("Subsurface Scattering Radius Map"),
-    anno::description("Subsurface Scattering Radius but defined as a texture."),
+    anno::description("Linear RGB scattering radius. Black texels use ordinary opaque shading when the diffusion profile is enabled."),
     anno::in_group("Subsurface"),
     anno::unused()
   ]],

@@ -47,6 +47,7 @@
 #include "rtx_glass_panels.h"
 #include "rtx_xess.h"
 #include "rtx_geometry_initializer.h"
+#include "rtx_hair_geometry.h"
 
 #include <assert.h>
 
@@ -470,6 +471,7 @@ namespace dxvk {
     textureManager.clear();
     m_textureCacheGenerationValidForPreserve = textureManager.getTextureCacheGeneration();
     m_glassPanels->clear(m_device->getCurrentFrameId());
+    m_pHairGeometry.reset();
 
     m_previousFrameSceneAvailable = false;
     m_startInMediumMaterialIndex = SURFACE_INDEX_INVALID;
@@ -568,6 +570,7 @@ namespace dxvk {
     // texture manager, and DxvkObjects destroys both before it destroys us. This is
     // the only point on the teardown path where everything they touch is still alive.
     m_pReplacer->onDestroy();
+    m_pHairGeometry.reset();
 
     m_accelManager.onDestroy();
     if (m_opacityMicromapManager) {
@@ -851,6 +854,7 @@ namespace dxvk {
       clear(ctx, true);
       m_enqueueDelayedClear = false;
     } else if (appliedRebuild) {
+      m_pHairGeometry.reset();
       invalidateChangedReplacements(changes);
     }
 
@@ -1208,6 +1212,8 @@ namespace dxvk {
     const uint32_t currentFrameId = m_device->getCurrentFrameId();
     const bool secondSubmissionThisFrame = (replacementInstance->frameLastSeen == currentFrameId);
 
+    // A pending USD mesh also takes precedence over a hair binding.
+    const bool hasMeshReplacement = pReplacements != nullptr;
     if (pReplacements && !pReplacements->stale) {
       auto& geometryInitializer = m_device->getCommon()->getGeometryInitializer();
 
@@ -1387,7 +1393,19 @@ namespace dxvk {
         RtInstance* existingInstance = (replacementInstance->prims.size() > 0)
             ? replacementInstance->prims[0].getInstance() : nullptr;
 
-        RtInstance* instance = processDrawCallState(ctx, input, renderMaterialData,
+        // Keep the game's mesh identity for lookups and pose tracking. Only the
+        // ray-traced draw uses the optional geometry bound to its animated vertices.
+        std::unique_ptr<DrawCallState> pHairDraw;
+        if (!hasMeshReplacement && input.testCategoryFlags(InstanceCategories::HairCards) &&
+            renderMaterialData.getType() == MaterialDataType::Opaque && !renderMaterialData.getIgnored() &&
+            RtxOptions::getEnableReplacementMeshes()) {
+          if (!m_pHairGeometry) {
+            m_pHairGeometry = std::make_unique<HairGeometry>();
+          }
+          pHairDraw = m_pHairGeometry->deform(ctx, input, renderMaterialData.getOpaqueMaterialData().getAlbedoOpacityTexture());
+        }
+
+        RtInstance* instance = processDrawCallState(ctx, pHairDraw ? *pHairDraw : input, renderMaterialData,
             *replacementInstance, existingInstance, nullptr);
         if (instance != nullptr) {
           if (replacementInstance->root.getUntyped() == nullptr) {
@@ -2117,7 +2135,12 @@ namespace dxvk {
     } else if (replacementInstance->prims.size() > 0) {
       RtInstance* inst = replacementInstance->prims[0].getInstance();
       if (inst != nullptr && inst->getBlas() != nullptr) {
-        inst->getBlas()->input = input;
+        auto& cached = inst->getBlas()->input;
+        if (cached.hasBoundHair()) {
+          cached.refreshBoundHair(input);
+        } else {
+          cached = input;
+        }
       }
     }
 
@@ -2680,7 +2703,8 @@ namespace dxvk {
     }
 
     // All parts of a mesh replacement share the original draw's ID and geometry categories.
-    const auto& geometry = drawCallState.isReplacementMesh ? drawCallState.getOriginalGeometryData() : drawCallState.getGeometryData();
+    const auto& geometry = (drawCallState.isReplacementMesh || drawCallState.hasBoundHair())
+      ? drawCallState.getOriginalGeometryData() : drawCallState.getGeometryData();
     hashes.geometry = geometry.getHashForRule(HashRule(rules::TopologicalHash));
     if (hashes.geometry == kEmptyHash) {
       hashes.geometry = geometry.getHashForRule(RtxOptions::geometryAssetHashRule());

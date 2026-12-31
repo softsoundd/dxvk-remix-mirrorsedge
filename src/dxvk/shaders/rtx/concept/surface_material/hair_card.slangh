@@ -1,0 +1,98 @@
+/*
+* Copyright (c) 2023-2026, NVIDIA CORPORATION. All rights reserved.
+*
+* Permission is hereby granted, free of charge, to any person obtaining a
+* copy of this software and associated documentation files (the "Software"),
+* to deal in the Software without restriction, including without limitation
+* the rights to use, copy, modify, merge, publish, distribute, sublicense,
+* and/or sell copies of the Software, and to permit persons to whom the
+* Software is furnished to do so, subject to the following conditions:
+*
+* The above copyright notice and this permission notice shall be included in
+* all copies or substantial portions of the Software.
+*
+* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+* THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+* FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+* DEALINGS IN THE SOFTWARE.
+*/
+#pragma once
+
+// A hair frame stores a strength level above an eight-bit angle modulo half a turn.
+// Level zero leaves the G-buffer's signed anisotropy byte available to ordinary materials.
+static const float kHairCardAnisotropyStep = 0.1f;
+static const uint kHairCardMaxLevel = OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_MASK >> OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT;
+static const uint kHairCardLevelOffset = 24u + OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT;
+
+float hairCardAnisotropy(uint16_t frame)
+{
+  return float(frame >> 8) * kHairCardAnisotropyStep;
+}
+
+uint hairCardLevel(float amount, float coherence)
+{
+  return uint(round(clamp(amount / kHairCardAnisotropyStep, 0.0f, float(kHairCardMaxLevel)) * coherence));
+}
+
+// The G-buffer would otherwise restore the original strength over the decal.
+uint16_t hairCardBlendDecal(uint16_t frame, float anisotropy, float opacity)
+{
+  if (!frame || opacity <= 0.0f)
+  {
+    return frame;
+  }
+  const uint level = hairCardLevel(anisotropy, 1.0f);
+  return opacity < 1.0f && level ? uint16_t((level << 8) | (frame & 0xffu)) : uint16_t(0);
+}
+
+uint16_t hairCardFrame(SurfaceInteraction surface, vec3 normal, vec2 sampleRG, float amount)
+{
+  // Double angles filter continuously across a reversal. Crossing fibers in a mip cancel.
+  const vec2 axis = sampleRG * 2.0f - 1.0f;
+  const float coherence = saturate(length(axis));
+  const uint level = hairCardLevel(amount, coherence);
+  if (!level || !(surface.rawTangentScale > 0.0f))
+  {
+    return 0;
+  }
+
+  // The two derivatives share a scale and preserve UV stretch, skew and mirroring.
+  const float angle = 0.5f * atan2(axis.y, axis.x);
+  const vec3 strand = cos(angle) * vec3(surface.rawTangent) + sin(angle) * vec3(surface.rawBitangent);
+  const vec4 worldToLocal = quaternionInverse(quaternionCreateOrientation(materialTangentSpaceNormal, normal));
+  const vec2 projected = quaternionTransformVector(worldToLocal, strand).xy;
+  if (!(dot(projected, projected) > 1e-8f) || any(isinf(projected)))
+  {
+    return 0;
+  }
+
+  // Local Y follows the strand. The wider GGX axis lies across the strand on local X.
+  const float rotation = atan2(-projected.x, projected.y);
+  const uint bin = uint(round(fract(rotation / pi) * 256.0f)) & 0xffu;
+  return uint16_t((level << 8) | bin);
+}
+
+vec4 hairCardRotateFrame(vec4 tangentToWorld, uint16_t frame)
+{
+  if (!frame)
+  {
+    return tangentToWorld;
+  }
+  const float halfAngle = float(frame & 0xffu) * (0.5f * pi / 256.0f);
+  return quaternionMultiply(tangentToWorld, vec4(0.0f, 0.0f, sin(halfAngle), cos(halfAngle)));
+}
+
+// The angle occupies the anisotropy byte only when the level in the flag word is nonzero.
+uint hairCardPackAnisotropy(uint16_t frame, float anisotropy)
+{
+  return frame ? ((uint(frame >> 8) << kHairCardLevelOffset) | (uint(frame) & 0xffu)) : uint(f32ToSnorm8(anisotropy));
+}
+
+uint16_t hairCardFrameFromGBuffer(uint data0)
+{
+  const uint level = (data0 >> kHairCardLevelOffset) & kHairCardMaxLevel;
+  return level ? uint16_t((level << 8) | (data0 & 0xffu)) : uint16_t(0);
+}

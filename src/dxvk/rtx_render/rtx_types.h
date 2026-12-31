@@ -1136,6 +1136,25 @@ struct DrawCallState {
 
   void overrideGeometryData(std::shared_ptr<const RasterGeometry> overriddenGeometryData) {
     overrides.geometryData = std::move(overriddenGeometryData);
+    overrides.boundHair = false;
+  }
+
+  bool hasBoundHair() const {
+    return overrides.boundHair;
+  }
+
+  void bindHairGeometry(std::shared_ptr<const RasterGeometry> geometry) {
+    overrides.geometryData = std::move(geometry);
+    overrides.boundHair = true;
+    categories.clr(InstanceCategories::SmoothNormals);
+    categories.set(InstanceCategories::IgnoreOpacityMicromap);
+  }
+
+  // Keep the posed mesh and its authored normals while refreshing the game's draw state.
+  void refreshBoundHair(const DrawCallState& input) {
+    auto geometry = std::move(overrides.geometryData);
+    *this = input;
+    bindHairGeometry(std::move(geometry));
   }
 
   void overrideCullMode(VkCullModeFlags overriddenCullMode) {
@@ -1180,11 +1199,11 @@ private:
   CategoryFlags categories = 0;
 
   // Overridden geometry (replaced or external) and states.
-  // geometryData is an aliased shared pointer, and keeps the source MeshReplacement
-  // alive until the DrawCallState is released.
+  // The pointer owns a posed hair mesh or keeps the original replacement asset alive.
   struct {
     std::shared_ptr<const RasterGeometry> geometryData;
     VkCullModeFlags cullMode = VK_CULL_MODE_FLAG_BITS_MAX_ENUM;
+    bool boundHair = false;
   } overrides;
 };
 

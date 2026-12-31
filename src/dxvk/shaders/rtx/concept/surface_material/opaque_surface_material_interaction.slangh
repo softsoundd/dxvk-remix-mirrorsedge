@@ -25,6 +25,7 @@
 #include "mask_layer_blend.slangh"
 #include "rtx/external/simplex_noise.slangh"
 #include "glass_panel.slangh"
+#include "hair_card.slangh"
 
 // Opaque Surface Material Interaction Constants
 
@@ -576,6 +577,13 @@ SubsurfaceMaterialInteraction subsurfaceMaterialInteractionCreate(
   bool measurementDistanceLoaded = !isDiffusionProfile ? surfaceMaterialInteractionTextureReadHelper(subsurfaceMaterial.subsurfaceThicknessTextureIndex, samplerIndex, surfaceInteraction, subsurfaceMeasurementDistance) : false;
   bool transmittanceColorLoaded = surfaceMaterialInteractionTextureReadHelper(subsurfaceMaterial.subsurfaceTransmittanceTextureIndex, samplerIndex, surfaceInteraction, transmittanceColor);
   bool singleScatteringAlbedoLoaded = surfaceMaterialInteractionTextureReadHelper(subsurfaceMaterial.subsurfaceSingleScatteringAlbedoTextureIndex, samplerIndex, surfaceInteraction, subsurfaceSingleScatteringAlbedo);
+
+  // A black radius texel masks out diffusion on mixed materials. Clear the radius scale too,
+  // since a positive measurement distance without a profile would select thin opaque shading.
+  if (isDiffusionProfile && singleScatteringAlbedoLoaded && all(subsurfaceSingleScatteringAlbedo.rgb == 0.0f))
+  {
+    return (SubsurfaceMaterialInteraction)0;
+  }
 
   SubsurfaceMaterialInteraction subsurfaceMaterialInteraction;
 
@@ -1522,7 +1530,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   vec4 albedoOpacitySample;
   vec4 normalSample;
   vec4 secondNormalSample;
-  vec4 tangentSample;
   vec4 roughnessSample;
   vec4 metallicSample;
 
@@ -1567,7 +1574,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     surfaceInteraction.textureCoordinates = savedCoordinates;
   }
 
-  const bool tangentLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.tangentTextureIndex, opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, tangentSample, materialLodBias);
   const bool roughnessLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.roughnessTextureIndex, opaqueSurfaceMaterial.samplerIndex, roughnessInteraction, roughnessSample, materialLodBias);
   const bool metallicLoaded = surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.metallicTextureIndex, opaqueSurfaceMaterial.samplerIndex, metallicInteraction, metallicSample, materialLodBias);
 
@@ -1911,10 +1917,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
     storeColorOverlayedWithTextureResolutionCheckersInDebugView(normal, opaqueSurfaceMaterial.normalTextureIndex, normalInteraction);
   }
 #endif
-  // Load Tangent
-
-  // Todo
-
   // Load Roughness
 
   float roughness = opaqueSurfaceMaterial.roughnessConstant;
@@ -1964,7 +1966,6 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
 
   opaqueSurfaceMaterialInteraction.shadingNormal = getBentNormal(surfaceInteraction.geometryNormal, normal, -minimalRayInteraction.viewDirection);
   opaqueSurfaceMaterialInteraction.normalDetail = normalDetail;
-  // Todo: Shading tangent/bitangent for anisotropy?
   opaqueSurfaceMaterialInteraction.opacity = opacity;
   opaqueSurfaceMaterialInteraction.thinFilmThickness = thinFilmThickness;
 
@@ -1973,8 +1974,21 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   opaqueSurfaceMaterialInteraction.albedo = surface.isMatte ? vec3(0) : albedoToAdjustedAlbedo(albedo, metallic, opacity);
   opaqueSurfaceMaterialInteraction.baseReflectivity = surface.isMatte ? vec3(0) : calcBaseReflectivity(albedo, metallic, opacity);
    
-  // Note: Roughness loaded from texture is a perceptual roughness value (for optimal encoding), so this works as intended.
-  calcRoughness(roughness, opaqueSurfaceMaterial.anisotropy,
+  // Only world-space hair with a strand map replaces the material's signed anisotropy.
+  float anisotropy = opaqueSurfaceMaterial.anisotropy;
+  if (isHairCardMaterial && !surface.isViewModel && anisotropy > 0.0f &&
+    opaqueSurfaceMaterial.tangentTextureIndex != BINDING_INDEX_INVALID)
+  {
+    vec4 tangentSample;
+    if (surfaceMaterialInteractionTextureReadHelper(opaqueSurfaceMaterial.tangentTextureIndex,
+      opaqueSurfaceMaterial.samplerIndex, surfaceInteraction, tangentSample, materialLodBias))
+    {
+      opaqueSurfaceMaterialInteraction.hairFrame = hairCardFrame(surfaceInteraction,
+        opaqueSurfaceMaterialInteraction.shadingNormal, tangentSample.xy, anisotropy);
+    }
+    anisotropy = hairCardAnisotropy(opaqueSurfaceMaterialInteraction.hairFrame);
+  }
+  calcRoughness(roughness, anisotropy,
     opaqueSurfaceMaterialInteraction.isotropicRoughness,
     opaqueSurfaceMaterialInteraction.anisotropicRoughness);
 
@@ -2107,6 +2121,7 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(Polymorp
   opaqueSurfaceMaterialInteraction.anisotropicRoughness.x = polymorphicSurfaceMaterialInteraction.fdata2;
   opaqueSurfaceMaterialInteraction.anisotropicRoughness.y = polymorphicSurfaceMaterialInteraction.fdata3;
   opaqueSurfaceMaterialInteraction.normalDetail = polymorphicSurfaceMaterialInteraction.fdata4;
+  opaqueSurfaceMaterialInteraction.hairFrame = polymorphicSurfaceMaterialInteraction.idata1;
   opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction.measurementDistance = polymorphicSurfaceMaterialInteraction.fdata5;
   opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction.volumetricAnisotropy = polymorphicSurfaceMaterialInteraction.bdata1;
   opaqueSurfaceMaterialInteraction.subsurfaceMaterialInteraction.maxSampleRadius = polymorphicSurfaceMaterialInteraction.bdata2;
@@ -2131,7 +2146,10 @@ OpaqueSurfaceMaterialInteraction opaqueSurfaceMaterialInteractionCreate(
   const uint data1 = gBufferMemoryPolymorphicSurfaceMaterialInteraction.data1;
 
   const float perceptualRoughness = gBufferMemoryPolymorphicSurfaceMaterialInteraction.perceptualRoughness;
-  const float sourceAnisotropy = snorm8ToF16(uint8_t(data0 >> 0));
+  opaqueSurfaceMaterialInteraction.hairFrame = hairCardFrameFromGBuffer(data0);
+  const float sourceAnisotropy = opaqueSurfaceMaterialInteraction.hairFrame
+    ? hairCardAnisotropy(opaqueSurfaceMaterialInteraction.hairFrame)
+    : snorm8ToF16(uint8_t(data0 >> 0));
   const float opacityOrThinFilmThickness = unorm8ToF16(uint8_t(data0 >> 8));
   const uint8_t flagsAndType = uint8_t(data0 >> 24);
   const vec3 gammaEmissiveColor = vec3(
@@ -2748,7 +2766,8 @@ void opaqueSurfaceMaterialInteractionCalcSample(
     break;
   case uint(opaqueLobeTypeSpecularReflection):
     surfaceMaterialInteractionSample = opaqueSurfaceMaterialInteractionCalcSpecularReflectionSample(
-      opaqueSurfaceMaterialInteraction, randomState, tangentToWorldSpaceQuaternion, minimalRayInteraction);
+      opaqueSurfaceMaterialInteraction, randomState,
+      hairCardRotateFrame(tangentToWorldSpaceQuaternion, opaqueSurfaceMaterialInteraction.hairFrame), minimalRayInteraction);
 
     break;
   case uint(opaqueLobeTypeOpacityTransmission):
@@ -2957,8 +2976,9 @@ OpaqueTangentFrame opaqueSurfaceMaterialInteractionCalcTangentFrame(
   MinimalRayInteraction minimalRayInteraction,
   vec3 worldInputDirection)
 {
-  const vec4 tangentToWorldSpaceQuaternion =
-    quaternionCreateOrientation(materialTangentSpaceNormal, opaqueSurfaceMaterialInteraction.shadingNormal);
+  const vec4 tangentToWorldSpaceQuaternion = hairCardRotateFrame(
+    quaternionCreateOrientation(materialTangentSpaceNormal, opaqueSurfaceMaterialInteraction.shadingNormal),
+    opaqueSurfaceMaterialInteraction.hairFrame);
   const vec4 worldToTangentSpaceQuaternion = quaternionInverse(tangentToWorldSpaceQuaternion);
 
   OpaqueTangentFrame tangentFrame;
@@ -3118,7 +3138,14 @@ SurfaceMaterialInteractionSplitWeight opaqueSurfaceMaterialInteractionCalcApprox
 
   // Calculate the weight
   const vec3 fresnel = evalOpaqueSchlickFresnel(opaqueSurfaceMaterialInteraction.baseReflectivity, outputDirectionDotMicrofacetNormal);
-  const float normalDistributionFunction = evalGGXNormalDistributionIsotropic(opaqueSurfaceMaterialInteraction.isotropicRoughness, normalDotMicrofacetNormal);
+  float normalDistributionFunction = evalGGXNormalDistributionIsotropic(opaqueSurfaceMaterialInteraction.isotropicRoughness, normalDotMicrofacetNormal);
+  if (opaqueSurfaceMaterialInteraction.hairFrame)
+  {
+    const OpaqueTangentFrame frame = opaqueSurfaceMaterialInteractionCalcTangentFrame(
+      opaqueSurfaceMaterialInteraction, minimalRayInteraction, inputDirection);
+    normalDistributionFunction = evalGGXNormalDistribution(opaqueSurfaceMaterialInteraction.anisotropicRoughness,
+      frame.microfacetNormal.x, frame.microfacetNormal.y, frame.microfacetNormal.z);
+  }
   // Note: Actual shadowing/masking (G) function omitted from visibility calculation for a cheaper approximation.
   const float visibility = safePositiveDivide(float(1), float(4) * normalDotInputDirection * normalDotOutputDirection, materialEpsilon);
   const vec3 diffuseReflectionWeight = opaqueSurfaceMaterialInteraction.albedo;

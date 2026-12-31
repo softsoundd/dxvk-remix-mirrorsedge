@@ -62,7 +62,7 @@ GBufferMemoryPolymorphicSurfaceMaterialInteraction gBufferMemoryPolymorphicSurfa
                                (uint8_t(surfaceMaterialTypeOpaque) << 6);
 
   gBufferMemoryPolymorphicSurfaceMaterialInteraction.data0 =
-    (uint32_t(f32ToSnorm8(anisotropy)) << 0) |
+    hairCardPackAnisotropy(opaqueSurfaceMaterialInteraction.hairFrame, anisotropy) |
     (uint32_t(f32ToUnorm8(opacityOrThinFilmThickness)) << 8) |
     (uint32_t(f32ToUnorm8(gammaEmissiveColor.r)) << 16) |
     (uint32_t(flagsAndType) << 24);

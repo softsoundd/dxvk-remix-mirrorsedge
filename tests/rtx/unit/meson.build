@@ -73,6 +73,7 @@ foreach name, entry : {
   'atmosphere' : 'testAtmosphere',
   'bloom_fft_setup' : 'testBloomFftSetup',
   'cloud_march' : 'testCloudMarch',
+  'hair_card' : 'testHairCard',
   'translucent_psr' : 'testTranslucentPsr',
   'indirect_light_sampling' : 'testIndirectLightSampling',
   'restir_pt' : 'testRestirPT',
@@ -96,9 +97,13 @@ foreach name, entry : {
       include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with : [ dxvk_lib ],
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
   else
-    # The CPU prelude lacks the 16-bit min used by normal packing.
+    # Slang's CPU prelude lacks the 8-bit and 16-bit min functions used by the packing helpers.
+    packing_args = {
+      'hair_card' : ['-DU8_min=U32_min'],
+      'restir_pt' : ['-DU16_min=U32_min'],
+    }
     exe = executable('test_' + name, files('test_' + name + '.cpp'), shader,
-      cpp_args : name == 'restir_pt' ? ['-DU16_min=U32_min'] : [],
+      cpp_args : packing_args.get(name, []),
       win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
   endif
   test('test_' + name, exe, env : test_env)
@@ -307,6 +312,11 @@ tests += exe
 exe = executable('test_player_model_mesh_classifier',  files('test_player_model_mesh_classifier.cpp'),
   include_directories : test_include_path, dependencies : [ d3d9_dep, test_unit_deps ], link_with: [ dxvk_lib ] , win_subsystem : 'console', override_options: ['cpp_std='+dxvk_cpp_std])
 test('test_player_model_mesh_classifier', exe, env: test_env)
+tests += exe
+
+exe = executable('test_hair_binding', files('test_hair_binding.cpp'),
+  include_directories : test_include_path, dependencies : test_unit_deps, win_subsystem : 'console', override_options : ['cpp_std='+dxvk_cpp_std])
+test('test_hair_binding', exe, env: test_env)
 tests += exe
 
 exe = executable('test_ue3_view_layout',  files('test_ue3_view_layout.cpp'),

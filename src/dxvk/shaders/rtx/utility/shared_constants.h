@@ -103,8 +103,10 @@ static const uint8_t surfaceMaterialTypeMask = uint8_t(0x3u);
 #define OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_USE_THIN_FILM_LAYER (1 << 1)
 // Is set for glass panels (rtx.glassPanelTextures), whose mirror reflection takes PSR over the diffuse interior behind the glass.
 #define OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_IS_GLASS_PANEL (1 << 2)
-// flags overlap with type field when in gbuffer, which occupies last 2 bits.
-#define OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_MASK 0x3F
+// The opaque G-buffer byte holds flags in bits 0-2, hair strength in 3-5 and material type in 6-7.
+#define OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT 3
+#define OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_MASK (7 << OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT)
+#define OPAQUE_SURFACE_MATERIAL_INTERACTION_FLAG_MASK ((1 << OPAQUE_SURFACE_MATERIAL_INTERACTION_HAIR_SHIFT) - 1)
 
 
 // Note: Bits for flags field in TranslucentSurfaceMaterial and TranslucentSurfaceMaterialInteraction

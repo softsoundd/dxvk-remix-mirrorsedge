@@ -285,6 +285,7 @@ struct OpaqueSurfaceMaterialInteraction
   // Note: These roughness values are non-perceptual roughness.
   float isotropicRoughness;
   vec2 anisotropicRoughness;
+  uint16_t hairFrame; // Packed strand angle and strength. Zero uses the ordinary tangent frame.
   // Note: fp16 may not be sufficient here for high radiance values, potentially change if clamping
   vec3 emissiveRadiance;
   SubsurfaceMaterialInteraction subsurfaceMaterialInteraction;

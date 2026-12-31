@@ -69,6 +69,7 @@ class OpacityMicromapManager;
 class TerrainBaker;
 class Ue3CompositeBaker;
 class GlassPanels;
+class HairGeometry;
 class RtxSkyCompositor;
 
 // The resource cache can be *searched* by other users
@@ -500,6 +501,7 @@ private:
   VisibleSetExporter m_visibleSetExporter;
 
   std::unique_ptr<AssetReplacer> m_pReplacer;
+  std::unique_ptr<HairGeometry> m_pHairGeometry;
 
   std::unique_ptr<TerrainBaker> m_terrainBaker;
   std::unique_ptr<RtxSkyCompositor> m_skyCompositor;

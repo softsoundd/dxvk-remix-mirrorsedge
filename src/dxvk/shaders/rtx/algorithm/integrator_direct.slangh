@@ -173,6 +173,18 @@ void evalNEEPrimary(
         opaqueSurfaceMaterialInteraction.shadingNormal,
         lightDirection
       );
+
+      // A strand normal can still face the light as its supporting card turns away.
+      // Limit this excess projected area at grazing angles. The cubic joins the
+      // unmodified highlight with zero slope and never adds energy.
+      if (opaqueSurfaceMaterialInteraction.hairFrame)
+      {
+        const vec3 ng = minimalSurfaceInteraction.geometryNormal;
+        const vec3 ns = opaqueSurfaceMaterialInteraction.shadingNormal;
+        const float projected = saturate(dot(ns, lightDirection)) * saturate(dot(ng, ns));
+        const float ratio = saturate(dot(ng, lightDirection) / max(projected, 1e-5f));
+        splitWeight.specularReflectionWeight *= ratio * (1.0f + ratio * (1.0f - ratio));
+      }
     }
 
     // SSS is a generic version for diffuse, remove the diffuse lobe when SSS is enabled to avoid duplication.
