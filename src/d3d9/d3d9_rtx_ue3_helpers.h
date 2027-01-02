@@ -263,10 +263,10 @@ namespace dxvk {
       const D3D9CommonShader* pixelShader,
       const bool detectVolatileConstants);
 
-  // Multiplies each applying pair's tint into `tint` and adds its glow to `glow`; returns whether
+  // Composes each applying pair's tint and bias and adds its glow to `glow`. Returns whether
   // any pair applied. appliedLog, when given, receives the live values of those that did.
   bool evaluateUe3HighlightTints(const Ue3PsMaterialIdentityInfo& info, const Ue3HighlightTintDraw& draw,
-                                 Vector3& tint, Vector3& glow, std::string* appliedLog);
+                                 Vector3& tint, Vector3& bias, Vector3& glow, std::string* appliedLog);
 
   void logUe3HighlightPairsOnce(const XXH64_hash_t psHash, const XXH64_hash_t shaderIdentitySeed,
                                 const std::vector<uint8_t>& bytecode, const Ue3PsMaterialIdentityInfo& info);

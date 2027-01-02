@@ -1875,7 +1875,7 @@ namespace dxvk {
     facts.emissiveTexture = material.ue3HighlightGlowTexture.isValid() || material.ue3HighlightGlow != Vector3(0.f);
     facts.materialEffect = m_frameOptions.legacyParticleEffects || draw.ue3CompositeRequest != nullptr ||
                            material.ue3FlowLayer.isValid() || material.ue3HighlightTint != Vector3(1.f) ||
-                           material.textureFactorFade != TextureFactorFade::None;
+                           material.ue3PackedHighlightBias != 0 || material.textureFactorFade != TextureFactorFade::None;
 
     // Shader draws use the translated legacy operations. Only fixed-function draws use live D3D9 stage state.
     if (!m_parent->UseProgrammablePS()) {

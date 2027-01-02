@@ -32,9 +32,9 @@ namespace dxvk {
   /**
    * \brief Material highlight tint analysis of a pixel shader
    *
-   * Proves which material scalar parameters tint the colour output as lerp(X, X * V, S): the
-   * shape Mirror's Edge's Runner Vision highlight (LOI_Strength) compiles to in the world's master
-   * materials. Its weapon materials instead only add an unlit glow, which is proven as a glow-only
+   * Proves which material scalar parameters tint the colour output as lerp(X, (X + b) * V, S).
+   * Mirror's Edge's Runner Vision highlight (LOI_Strength) normally has zero bias b.
+   * Its weapon materials instead only add an unlit glow, which is proven as a glow-only
    * pair. The shader is evaluated symbolically, lane by lane, so the proof holds
    * however fxc scheduled the lerp - mad pairs in either operand order, lrp, or the lerp spread
    * over registers whose other lanes carry unrelated math. See documentation/UE3Compatibility.md,
@@ -75,6 +75,8 @@ namespace dxvk {
     // towards. A tint pair is only reported when every channel is tinted; a glow-only pair has none.
     std::array<int32_t, 3> colorReg = { -1, -1, -1 };
     std::array<uint8_t, 3> colorComponent = { 0, 0, 0 };
+    // Added to the colour at the highlighted endpoint before multiplying by the tint.
+    float colorBias = 0.0f;
     // Per output channel, the coefficient of an unlit copy of the colour scaled by the strength. The
     // Runner Vision network adds 0.1 * S * tinted diffuse on top of the lit surface; no other use
     // of a tint lerp has that shape, so it also identifies a tint pair as a highlight.

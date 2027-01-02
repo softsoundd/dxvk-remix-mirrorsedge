@@ -532,8 +532,8 @@ struct Surface
     set { data13.z = newValue ? packedFlagSet(data13.z, 1 << 24) : packedFlagUnset(data13.z, 1 << 24); }
   }
 
-  // Runner Vision (rtx.d3d9.ue3HighlightTints): a tint on the surface colour and the fraction of the
-  // tinted colour emitted as glow. They take the clip plane's slots, so a surface with a clip plane never has one.
+  // Runner Vision: the tint, its additive term and the fraction of the result emitted as glow.
+  // These share the clip plane's slots, so a surface with a clip plane goes untinted.
   property bool hasHighlightTint
   {
     get { return packedFlagGet(data13.z, 1 << 25); }
@@ -542,6 +542,11 @@ struct Surface
   property vec3 highlightTint
   {
     get { return vec3(f16tof32(data14.x), f16tof32(data14.x >> 16), f16tof32(data14.y)); }
+  }
+
+  property vec3 highlightBias
+  {
+    get { return vec3(data14.w & 1023u, (data14.w >> 10) & 1023u, (data14.w >> 20) & 1023u) / 1023.0f; }
   }
 
   property vec3 highlightGlow

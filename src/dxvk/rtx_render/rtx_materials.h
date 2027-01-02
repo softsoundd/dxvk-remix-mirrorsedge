@@ -417,7 +417,7 @@ struct RtSurface {
     // The highlight tint takes the clip plane's slots, so a surface with a clip plane keeps it and goes untinted.
     const bool hasHighlightTint = !isClipPlaneEnabled &&
       (highlightTint.x != 1.0f || highlightTint.y != 1.0f || highlightTint.z != 1.0f ||
-       highlightGlow.x > 0.0f || highlightGlow.y > 0.0f || highlightGlow.z > 0.0f);
+       packedHighlightBias != 0 || highlightGlow.x > 0.0f || highlightGlow.y > 0.0f || highlightGlow.z > 0.0f);
     textureFlags |= hasHighlightTint ? (1 << 25) : 0;
     textureFlags |= highlightGlowFromEmissiveTexture ? (1 << 26) : 0;
     textureFlags |= highlightGlowTextureIsLinear ? (1 << 27) : 0;
@@ -439,7 +439,7 @@ struct RtSurface {
       writeGPUHelper(data, offset, packHalves(highlightTint.x, highlightTint.y));
       writeGPUHelper(data, offset, packHalves(highlightTint.z, glow.x));
       writeGPUHelper(data, offset, packHalves(glow.y, glow.z));
-      writeGPUHelper(data, offset, uint32_t{});
+      writeGPUHelper(data, offset, packedHighlightBias);
     } else {
       writeGPUHelper(data, offset, clipPlane);
     }
@@ -516,21 +516,25 @@ struct RtSurface {
   DxvkRtTextureOperation textureAlphaOperation = DxvkRtTextureOperation::SelectArg1;
   uint32_t tFactor = 0xffffffff;   // Value for D3DRS_TEXTUREFACTOR, default value of is opaque white
   TexGenMode texgenMode = TexGenMode::None;
+  uint8_t spriteSheetRows = 1;
+  uint8_t spriteSheetCols = 1;
+  uint8_t spriteSheetFPS = 0;
   std::optional<RtEyeParams> eyeParams = {};
-  // Runner Vision (rtx.d3d9.ue3HighlightTints): multiplies the surface colour, whichever material
-  // supplies it, and emits highlightGlow times the tinted colour. Identity is (1,1,1) and 0.
+  // Runner Vision multiplies the surface colour, adds the bias (RGB10 unorm), then emits
+  // highlightGlow times the result. The same operation applies to replacement materials.
   Vector3 highlightTint = Vector3(1.0f, 1.0f, 1.0f);
+  uint32_t packedHighlightBias = 0;
   Vector3 highlightGlow = Vector3(0.0f, 0.0f, 0.0f);
   // Or the glow is of one channel of the material's emissive texture, the one the game glows
   // (LegacyMaterialData::ue3HighlightGlowTexture); linear when the game samples it without an sRGB decode.
   bool highlightGlowFromEmissiveTexture = false;
   bool highlightGlowTextureIsLinear = false;
   uint8_t highlightGlowTextureChannel = 0;
+  // CPU only: opacity micromaps bake without the vertex alpha (LegacyMaterialData::ue3AnimatedVertexOpacity).
+  bool hasAnimatedVertexOpacity = false;
   // rtx.d3d9.ue3MaterialFades: scales the opacity and emission the blend mode derives, whichever
   // material supplies them, fading the surface out towards 0. Identity is 1.
   float fadeCoverage = 1.0f;
-  // CPU only: opacity micromaps bake without the vertex alpha (LegacyMaterialData::ue3AnimatedVertexOpacity).
-  bool hasAnimatedVertexOpacity = false;
 
   bool doBuffersMatch(const RtSurface& surface) {
     return positionBufferIndex == surface.positionBufferIndex
@@ -670,9 +674,6 @@ struct RtSurface {
   Matrix4 textureTransform;
   Vector4 clipPlane;
 
-  uint8_t spriteSheetRows = 1;
-  uint8_t spriteSheetCols = 1;
-  uint8_t spriteSheetFPS = 0;
   Vector2 textureScrollSpeed = Vector2(0.f, 0.f);
 
   XXH64_hash_t associatedGeometryHash; // NOTE: This is used for the debug view
@@ -2665,12 +2666,10 @@ struct LegacyMaterialData {
   // conversion can use it as the albedo constant instead of rendering white.
   Vector4 ue3ConstantAlbedo = Vector4(1.0f, 1.0f, 1.0f, 1.0f);
   bool hasUe3ConstantAlbedo = false;
-  // Runner Vision (rtx.d3d9.ue3HighlightTints): the tint the game's highlight applies to this
-  // draw's surface colour, and the fraction of the tinted colour it emits as glow. Both animate
-  // with the highlight and are carried on the surface, so they stay out of both hashes: the
-  // material hash would re-mint the material and its replacement anchors through a fade, and the
-  // preserve path refreshes them from the draw rather than re-processing the instance.
+  // Keep the animated Runner Vision values out of both hashes so replacement anchors stay stable.
+  // The preserve path refreshes them on the surface every frame.
   Vector3 ue3HighlightTint = Vector3(1.0f, 1.0f, 1.0f);
+  uint32_t ue3PackedHighlightBias = 0;
   Vector3 ue3HighlightGlow = Vector3(0.0f, 0.0f, 0.0f);
   // The texture a glow-only highlight glows, as a unorm view, in place of the surface colour. The
   // material Remix renders carries it as its emissive texture, with emission left off (a replacement

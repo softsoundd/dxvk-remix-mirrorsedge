@@ -1325,6 +1325,7 @@ namespace dxvk {
         currentInstance.surface.texgenMode = drawCall.getTransformData().texgenMode; // NOTE: Make it material data...
         currentInstance.surface.tFactor = drawCall.getMaterialData().tFactor;
         currentInstance.surface.highlightTint = drawCall.getMaterialData().ue3HighlightTint;
+        currentInstance.surface.packedHighlightBias = drawCall.getMaterialData().ue3PackedHighlightBias;
         currentInstance.surface.highlightGlow = drawCall.getMaterialData().ue3HighlightGlow;
         currentInstance.surface.highlightGlowFromEmissiveTexture = drawCall.getMaterialData().ue3HighlightGlowTexture.isValid();
         currentInstance.surface.highlightGlowTextureIsLinear =
@@ -1689,6 +1690,7 @@ namespace dxvk {
     // uploaded every frame, so refreshing the values here is enough.
     if (instance.surface.isPreservePath) {
       instance.surface.highlightTint = drawCall.getMaterialData().ue3HighlightTint;
+      instance.surface.packedHighlightBias = drawCall.getMaterialData().ue3PackedHighlightBias;
       instance.surface.highlightGlow = drawCall.getMaterialData().ue3HighlightGlow;
       instance.surface.fadeCoverage = drawCall.getMaterialData().ue3FadeCoverage;
     }

@@ -148,7 +148,7 @@ namespace dxvk {
         ? str::format(pair.strengthName, "@c", pair.tint.scalarReg, " glow-only s", pair.tint.glowSampler, ".",
                       "rgba"[pair.tint.glowComponent], " glow=", glowText)
         : str::format(pair.strengthName, "@c", pair.tint.scalarReg, " -> ", pair.colorName, "@c", pair.tint.colorReg[0],
-                      " glow=", glowText);
+                      pair.tint.colorBias != 0.0f ? str::format(" bias=", pair.tint.colorBias) : std::string(), " glow=", glowText);
     }
 
     // Opacity-driven fades (rtx.d3d9.ue3MaterialFades, rtx.d3d9.ue3ParticleVertexColor). Analysed once
@@ -599,7 +599,7 @@ namespace dxvk {
   }
 
   bool evaluateUe3HighlightTints(const Ue3PsMaterialIdentityInfo& info, const Ue3HighlightTintDraw& draw,
-                                 Vector3& tint, Vector3& glow, std::string* appliedLog) {
+                                 Vector3& tint, Vector3& bias, Vector3& glow, std::string* appliedLog) {
     static Ue3StrengthMotion s_objectMotion;
     static Ue3StrengthMotion s_instanceMotion;
     static fast_unordered_set s_heldBackLogged;
@@ -642,7 +642,11 @@ namespace dxvk {
         }
         const float value = draw.fConsts[reg][pair.tint.colorComponent[lane]];
         color[lane] = std::isfinite(value) ? std::max(value, 0.0f) : 1.0f;
-        tint[lane] *= 1.0f + s * (color[lane] - 1.0f);
+
+        // In lerp(X, (X + b) * V, S), the scale also acts on any previous offset.
+        const float scale = 1.0f + s * (color[lane] - 1.0f);
+        tint[lane] *= scale;
+        bias[lane] = bias[lane] * scale + s * pair.tint.colorBias * color[lane];
       }
       for (uint32_t lane = 0; lane < 3; lane++) {
         glow[lane] += pair.tint.glowCoefficient[lane] * s * draw.glowIntensity;
@@ -1271,8 +1275,13 @@ namespace dxvk {
               static fast_unordered_set s_loggedHighlightMaterials;
               const bool logApplied = logHighlight && !lookupHash(s_loggedHighlightMaterials, materialData.getHash());
               std::string appliedLog;
+              Vector3 bias(0.f);
               const bool applied = evaluateUe3HighlightTints(identityInfo, draw, materialData.ue3HighlightTint,
-                                                             materialData.ue3HighlightGlow, logApplied ? &appliedLog : nullptr);
+                                                             bias, materialData.ue3HighlightGlow, logApplied ? &appliedLog : nullptr);
+
+              // The fourth word of the clip plane is spare on highlighted surfaces.
+              materialData.ue3PackedHighlightBias = glm::packUnorm3x10_1x2(glm::vec4(bias.x, bias.y, bias.z, 0.f));
+
               if (applied && logApplied) {
                 s_loggedHighlightMaterials.insert(materialData.getHash());
                 const Vector3& tint = materialData.ue3HighlightTint;
@@ -1292,6 +1301,7 @@ namespace dxvk {
         const Vector3& forcedHighlightTint = m_frameOptions.ue3HighlightDebugForceTint;
         if (forcedHighlightTint.x != 1.0f || forcedHighlightTint.y != 1.0f || forcedHighlightTint.z != 1.0f) {
           m_activeDrawCallState.materialData.ue3HighlightTint = forcedHighlightTint;
+          m_activeDrawCallState.materialData.ue3PackedHighlightBias = 0;
         }
 
         // Opacity-driven fades: UE3 hands its particle colour to the shader as an interpolant Remix

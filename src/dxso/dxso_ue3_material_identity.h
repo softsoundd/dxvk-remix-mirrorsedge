@@ -67,10 +67,9 @@ namespace dxvk {
     // rtx.d3d9.ue3LogMaterialInstanceHash.
     std::string identitySummary;
 
-    // Material scalars the shader proves tint its colour as lerp(X, X * V, S): Mirror's Edge's
-    // Runner Vision highlight (rtx.d3d9.ue3HighlightTints). nameKey hashes the strength's and
-    // colour's CTAB names, which are fixed per material while their registers move between
-    // lightmap policy compiles; it keys the at-rest evidence every compile shares.
+    // Runner Vision tints the surface as lerp(X, (X + b) * V, S).
+    // The strength and colour registers move between lightmap permutations.
+    // Hash their stable CTAB names so those permutations share the same motion history.
     struct HighlightPair {
       DxsoHighlightPair tint;
       XXH64_hash_t nameKey = kEmptyHash;

@@ -890,7 +890,7 @@ void opaqueSurfaceMaterialApplyTextureStageOps(
   // After the stage ops, which can replace albedo outright, and before linearisation, where the
   // game's own lerp operates.
   if (surface.hasHighlightTint) {
-    albedo *= surface.highlightTint;
+    albedo = albedo * surface.highlightTint + surface.highlightBias;
   }
 
   float textureAlphaArg1, textureAlphaArg2;

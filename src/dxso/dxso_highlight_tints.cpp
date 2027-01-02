@@ -59,6 +59,7 @@ namespace dxvk {
 
         struct PairBuild {
           DxsoHighlightPair pair;
+          std::array<double, 3> colorBias = {};
           double glowReference = 0.0;
           float glow = 0.0f;
         };
@@ -97,6 +98,7 @@ namespace dxvk {
             build.pair.scalarReg = reg;
             build.pair.colorReg[lane] = int32_t(m_eval.symbol(proof.color).reg);
             build.pair.colorComponent[lane] = m_eval.symbol(proof.color).component;
+            build.colorBias[lane] = proveColorBias(output, scalar, strengthFree, strengthLinear, proof);
             if (proof.glowReference > build.glowReference) {
               build.glowReference = proof.glowReference;
               build.glow = float(proof.glow);
@@ -112,6 +114,10 @@ namespace dxvk {
             it->second.pair.colorReg[0] >= 0 && it->second.pair.colorReg[1] >= 0 && it->second.pair.colorReg[2] >= 0;
           if (everyChannel) {
             DxsoHighlightPair pair = it->second.pair;
+            const auto& bias = it->second.colorBias;
+            if (dxso_symbolic::approxEqual(bias[0], bias[1]) && dxso_symbolic::approxEqual(bias[0], bias[2])) {
+              pair.colorBias = float(bias[0]);
+            }
             pair.glowCoefficient.fill(it->second.glow);
             result.pairs.push_back(pair);
           } else if (DxsoHighlightPair pair; proveGlowOnly(scalar, pair)) {
@@ -128,6 +134,7 @@ namespace dxvk {
         uint16_t color = 0;
         double   glow = 0.0;
         double   glowReference = 0.0;
+        Term     lighting;
       };
 
       // The output as P0 + S * Q + (higher powers of S, which only the glow's own lerp produces).
@@ -228,10 +235,39 @@ namespace dxvk {
             if (k > 0.0 && std::abs(m->coef) > proof.glowReference) {
               proof.glowReference = std::abs(m->coef);
               proof.glow = k;
+              proof.lighting = rest;
             }
           }
         }
         return proof;
+      }
+
+      // The landing mat lifts the highlighted endpoint before tinting it. In a lit copy of
+      // lerp(X, (X + b) * V, S) that adds b * S * V * L. The glow adds g * b * S^2 * V.
+      // Require both, with the very same lighting factor L that proved the glow coefficient g.
+      // A constant already in X also contributes to these terms but has a matching untinted L.
+      static double proveColorBias(const Poly& output, const uint16_t strength, const Poly& strengthFree,
+                                   const Poly& strengthLinear, const LaneProof& proof) {
+        if (proof.glow <= 0.0) {
+          return 0.0;
+        }
+
+        Term glowKey { 0.0, 3, { strength, strength, proof.color } };
+        std::sort(glowKey.syms.begin(), glowKey.syms.begin() + glowKey.count);
+        const Term* glow = dxso_symbolic::findMonomial(output, glowKey);
+        if (glow == nullptr || glow->coef <= 0.0 || dxso_symbolic::findMonomial(strengthFree, proof.lighting) != nullptr) {
+          return 0.0;
+        }
+
+        // L was obtained by dividing out a nonempty colour term, leaving room for V.
+        Term litKey = proof.lighting;
+        litKey.syms[litKey.count++] = proof.color;
+        std::sort(litKey.syms.begin(), litKey.syms.begin() + litKey.count);
+        const Term* lit = dxso_symbolic::findMonomial(strengthLinear, litKey);
+        if (lit == nullptr || !dxso_symbolic::approxEqual(lit->coef * proof.glow, glow->coef)) {
+          return 0.0;
+        }
+        return lit->coef;
       }
 
       // One channel gets k * S * T added, with k > 0 and T a channel of a material texture, and nothing

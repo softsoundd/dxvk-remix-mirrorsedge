@@ -30,6 +30,7 @@
 // the totals.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -100,7 +101,8 @@ namespace {
     const std::string texture = pair.glowOnly
       ? " glow-only s" + std::to_string(pair.glowSampler) + "." + "rgba"[pair.glowComponent]
       : "";
-    return out + texture + " glow=" + glow;
+    const std::string bias = pair.colorBias != 0.0f ? " bias=" + std::to_string(pair.colorBias) : "";
+    return out + texture + bias + " glow=" + glow;
   }
 
   [[noreturn]] void fail(const char* label, const std::string& why) {
@@ -155,6 +157,12 @@ namespace {
     expectGlow(pair, { expected, expected, expected }, label);
   }
 
+  void expectBias(const DxsoHighlightPair& pair, float expected, const char* label) {
+    if (!std::isfinite(pair.colorBias) || std::abs(pair.colorBias - expected) > 1.0e-4f) {
+      fail(label, "pair " + describePair(pair) + ", expected bias " + std::to_string(expected));
+    }
+  }
+
   void expectUnproven(const DxsoHighlightResult& res, uint32_t scalarReg, const char* label) {
     for (const uint32_t reg : res.unprovenScalarRegs) {
       if (reg == scalarReg) {
@@ -169,6 +177,7 @@ namespace {
     static void run() {
       std::cout << "Running DXSO highlight tint analysis tests..." << std::endl;
       test_simpleLightmapRunnerVision();
+      test_highlightColorBias();
       test_directionalSkyLitRunnerVision();
       test_maskedPartialWriteAfterLerp();
       test_lrpForm();
@@ -222,6 +231,49 @@ namespace {
       const DxsoHighlightPair& pair = findPair(res, 4, label);
       expectTint(pair, 3, label);
       expectGlow(pair, 0.1f, label);
+      expectBias(pair, 0.0f, label);
+    }
+
+    // The blue landing mat adds 0.5 to the diffuse colour only at the highlighted endpoint.
+    // Vary the terms independently to check that both lighting and glow prove the same lift.
+    static void test_highlightColorBias() {
+      std::cout << "  test_highlightColorBias" << std::endl;
+      auto check = [](const char* label, std::array<float, 3> bias, float base, float glow, float extraGlow, float expected) {
+        PsBuilder ps;
+        ps.def(1, bias[0], bias[1], bias[2], glow)
+          .def(6, base, extraGlow, 0.0f, 0.0f)
+          .dclInput(DxsoUsage::Texcoord, 0, 0, MaskXY)
+          .dclSampler(0)
+          .texld(rd(0), v(0), 0)
+          .op3(DxsoOpcode::Mad, rd(0, MaskXYZ), r(0), c(2), c(6, kXXXX))       // X
+          .op2(DxsoOpcode::Add, rd(1, MaskXYZ), r(0), c(1))                    // X + b
+          .op3(DxsoOpcode::Mad, rd(1, MaskXYZ), c(3), r(1), r(0, kXYZW, kModNeg))
+          .op3(DxsoOpcode::Mad, rd(1, MaskXYZ), c(4, kXXXX), r(1), r(0))       // D' = lerp(X, (X + b) * V, S)
+          .op2(DxsoOpcode::Mul, rd(2, MaskXYZ), c(3), c(6, kYYYY))
+          .op3(DxsoOpcode::Mad, rd(2, MaskXYZ), r(2), c(4, kXXXX), r(1))       // D' + extraGlow * S * V
+          .op2(DxsoOpcode::Mul, rd(2, MaskXYZ), r(2), c(4, kXXXX))
+          .op2(DxsoOpcode::Mul, rd(2, MaskXYZ), r(2), c(1, kWWWW))
+          .op3(DxsoOpcode::Mad, oC0(MaskXYZ), c(5), r(1), r(2));
+
+        const DxsoHighlightResult res = ps.analyze(makeInputs({ 4 }, { 2, 3 }, { 5 }, 0));
+        expectAnalyzed(res, label);
+        expectPairCount(res, 1, label);
+        const DxsoHighlightPair& pair = findPair(res, 4, label);
+        expectTint(pair, 3, label);
+        expectGlow(pair, glow, label);
+        expectBias(pair, expected, label);
+      };
+
+      const std::array<float, 3> lift = { 0.5f, 0.5f, 0.5f };
+      check("landing mat", lift, 0.0f, 0.1f, 0.0f, 0.5f);
+      check("different lift", { 0.2f, 0.2f, 0.2f }, 0.0f, 0.3f, 0.0f, 0.2f);
+      check("no glow", lift, 0.0f, 0.0f, 0.0f, 0.0f);
+      check("lit term without matching glow", lift, 0.0f, 0.1f, -0.5f, 0.0f);
+      check("negative bias", { -0.2f, -0.2f, -0.2f }, 0.0f, 0.1f, 0.0f, 0.0f);
+      check("unequal channels", { 0.5f, 0.5f, 0.2f }, 0.0f, 0.1f, 0.0f, 0.0f);
+      check("constant in base colour", {}, 0.5f, 0.1f, 0.0f, 0.0f);
+      check("extra glow only", {}, 0.0f, 0.1f, 0.5f, 0.0f);
+      check("mismatched glow", lift, 0.0f, 0.1f, 0.25f, 0.0f);
     }
 
     // The same network under the directional lightmap policy with sky lighting: the tinted
